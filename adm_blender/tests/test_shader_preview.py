@@ -11,6 +11,7 @@ import tempfile
 import traceback
 
 import numpy as np
+from mathutils import Matrix
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, REPO)
@@ -96,6 +97,53 @@ def bake_socket(obj, mat, socket, resolution=RES):
     return px
 
 
+def render_socket(obj, mat, socket, camera_distance, resolution=RES):
+    scene = bpy.context.scene
+    camera_data = bpy.data.cameras.new("detail_fade_camera")
+    camera = bpy.data.objects.new("detail_fade_camera", camera_data)
+    scene.collection.objects.link(camera)
+    camera.location = (0.0, 0.0, camera_distance)
+    camera.data.type = "ORTHO"
+    camera.data.ortho_scale = 2.5
+    scene.camera = camera
+    scene.render.resolution_x = resolution
+    scene.render.resolution_y = resolution
+    scene.render.resolution_percentage = 100
+    scene.render.image_settings.file_format = "PNG"
+    scene.render.image_settings.color_mode = "RGBA"
+    scene.view_settings.view_transform = "Standard"
+
+    nodes = mat.node_tree.nodes
+    output = next(n for n in nodes if n.type == "OUTPUT_MATERIAL" and n.is_active_output)
+    surface = output.inputs["Surface"]
+    original = [link.from_socket for link in surface.links]
+    for link in list(surface.links):
+        mat.node_tree.links.remove(link)
+    emission = nodes.new("ShaderNodeEmission")
+    mat.node_tree.links.new(socket, emission.inputs["Color"])
+    mat.node_tree.links.new(emission.outputs["Emission"], surface)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "detail_fade.png")
+            scene.render.filepath = path
+            bpy.ops.render.render(write_still=True)
+            rendered = bpy.data.images.load(path, check_existing=False)
+            try:
+                px = np.array(rendered.pixels[:], dtype=np.float32)
+                return px.reshape(resolution, resolution, 4)[resolution // 2, resolution // 2, :3]
+            finally:
+                bpy.data.images.remove(rendered)
+    finally:
+        for link in list(surface.links):
+            mat.node_tree.links.remove(link)
+        for source in original:
+            mat.node_tree.links.new(source, surface)
+        nodes.remove(emission)
+        scene.camera = None
+        bpy.data.objects.remove(camera, do_unlink=True)
+        bpy.data.cameras.remove(camera_data)
+
+
 def set_param(mat, name, value):
     v = mat.adm.params[name]
     if isinstance(value, bpy.types.Image):
@@ -132,8 +180,10 @@ def main():
     adm_blender.register()
     from adm_blender.core import constants as K
     from adm_blender.core.material_math import (
-        height_blend_weights, terrain_macro_color, terrain_macro_normal,
-        terrain_macro_normal_frame,
+        height_blend_weights, terrain_detail_albedo, terrain_detail_normal,
+        terrain_detail_roughness, terrain_layer_blend_softness, terrain_layer_normal_strength,
+        terrain_macro_color, terrain_macro_normal,
+        terrain_macro_normal_frame, terrain_triplanar_normal,
     )
     from adm_blender.blender import materials as M
     from adm_blender.blender import shader_preview as SP
@@ -185,6 +235,105 @@ def main():
     bsdf = preview_bsdf(mat, M)
     pixel = bake_socket(plane, mat, bsdf.inputs["Base Color"].links[0].from_socket)[8, 8, :3]
     check(close(pixel, (0.0, 1.0, 0.0)), f"TERRAIN_4: copied texture uses named UV1 ({pixel})")
+    mat.adm.terrain_triplanar_preview_enabled = True
+    bsdf = preview_bsdf(mat, M)
+    pixel = bake_socket(plane, mat, bsdf.inputs["Base Color"].links[0].from_socket)[8, 8, :3]
+    check(close(pixel, (1.0, 0.0, 0.0)),
+          f"TERRAIN_4: triplanar albedo uses object-space Z projection ({pixel})")
+    default_layer_scale = mat.adm.terrain_triplanar_preview_layer_scale[0]
+    bsdf = preview_bsdf(mat, M)
+    pixel = bake_socket(plane, mat, bsdf.inputs["Base Color"].links[0].from_socket)[8, 12, :3]
+    mat.adm.terrain_triplanar_preview_layer_scale = (0.5, 1.0, 1.0, 1.0)
+    bsdf = preview_bsdf(mat, M)
+    scaled_pixel = bake_socket(plane, mat, bsdf.inputs["Base Color"].links[0].from_socket)[8, 12, :3]
+    check(not close(pixel, scaled_pixel),
+          f"TERRAIN_4: per-layer triplanar scale changes sampled albedo ({pixel}, {scaled_pixel})")
+    mat.adm.terrain_triplanar_preview_layer_scale = (default_layer_scale, 1.0, 1.0, 1.0)
+    mat.adm.terrain_triplanar_preview_offset = (0.75, 0.0)
+    bsdf = preview_bsdf(mat, M)
+    pixel = bake_socket(plane, mat, bsdf.inputs["Base Color"].links[0].from_socket)[8, 8, :3]
+    check(close(pixel, (0.0, 1.0, 0.0)),
+          f"TERRAIN_4: triplanar albedo offset changes the sampled texel ({pixel})")
+    mat.adm.terrain_triplanar_preview_offset = (0.0, 0.0)
+    set_param(mat, "layer0_metallic", 1.0)
+    set_param(mat, "layer0_metallic_texture", split)
+    mat.adm.params["layer0_metallic_texture"].tex_coord = 1
+    mat.adm.terrain_triplanar_preview_enabled = False
+    bsdf = preview_bsdf(mat, M)
+    uv_metal = bake_socket(plane, mat, bsdf.inputs["Metallic"].links[0].from_socket)[8, 8, 0]
+    mat.adm.terrain_triplanar_preview_enabled = True
+    bsdf = preview_bsdf(mat, M)
+    tri_metal = bake_socket(plane, mat, bsdf.inputs["Metallic"].links[0].from_socket)[8, 8, 0]
+    check(abs(uv_metal - tri_metal) > 0.5,
+          f"TERRAIN_4: triplanar projection changes scalar map sampling ({uv_metal}, {tri_metal})")
+    original_coords = [vertex.co.copy() for vertex in plane.data.vertices]
+    rotation = Matrix.Rotation(math.radians(60.0), 3, "Y")
+    for vertex in plane.data.vertices:
+        vertex.co = rotation @ vertex.co
+    plane.data.update()
+    bpy.context.view_layer.update()
+    mat.adm.terrain_triplanar_preview_blend_power = 1
+    bsdf = preview_bsdf(mat, M)
+    linear_blend_pixel = bake_socket(
+        plane, mat, bsdf.inputs["Base Color"].links[0].from_socket)[8, 15, :3]
+    mat.adm.terrain_triplanar_preview_blend_power = 4
+    bsdf = preview_bsdf(mat, M)
+    sharp_blend_pixel = bake_socket(
+        plane, mat, bsdf.inputs["Base Color"].links[0].from_socket)[8, 15, :3]
+    check(not close(linear_blend_pixel, sharp_blend_pixel),
+          f"TERRAIN_4: triplanar blend power changes axis contribution "
+          f"({linear_blend_pixel}, {sharp_blend_pixel})")
+    set_param(mat, "blend_mask", image(
+        "triplanar_normal_layer_zero", lambda x, y: (1.0, 0.0, 0.0, 0.0)))
+    set_param(mat, "layer0_normal", image(
+        "triplanar_strength_normal", lambda x, y: (0.8, 0.5, 0.9, 1.0)))
+    mat.adm.terrain_triplanar_preview_blend_power = 1
+    mat.adm.terrain_layer_normal_strength_enabled = True
+    mat.adm.terrain_layer_normal_strengths = (0.5, 1.0, 1.0, 1.0)
+    bsdf = preview_bsdf(mat, M)
+    normal_socket = bsdf.inputs["Normal"].links[0].from_socket
+    normal_pixel = bake_socket(plane, mat, normal_socket)[8, 8, :3]
+    expected_normal = terrain_triplanar_normal(
+        ((0.6, 0.0, 0.8),) * 3, (math.sin(math.radians(60.0)), 0.0,
+                                math.cos(math.radians(60.0))), blend_power=1,
+        normal_strength=0.5)
+    check(close(normal_pixel, expected_normal, tol=0.02),
+          f"TERRAIN_4: normal strength applies before signed triplanar frame blending ({normal_pixel})")
+    mat.adm.terrain_layer_normal_strength_enabled = False
+    set_param(mat, "layer0_normal", image(
+        "triplanar_flat_normal", lambda x, y: (0.5, 0.5, 1.0, 1.0)))
+    for vertex, coordinate in zip(plane.data.vertices, original_coords):
+        vertex.co = coordinate
+    plane.data.update()
+    bpy.context.view_layer.update()
+    axis_cases = (
+        ("X+", Matrix.Rotation(math.pi / 2.0, 3, "Y"), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)),
+        ("X-", Matrix.Rotation(-math.pi / 2.0, 3, "Y"), (-1.0, 0.0, 0.0), (0.0, 1.0, 0.0)),
+        ("Y+", Matrix.Rotation(-math.pi / 2.0, 3, "X"), (0.0, 1.0, 0.0), (0.0, 1.0, 0.0)),
+        ("Y-", Matrix.Rotation(math.pi / 2.0, 3, "X"), (0.0, -1.0, 0.0), (0.0, 1.0, 0.0)),
+        ("Z+", Matrix.Identity(3), (0.0, 0.0, 1.0), (0.0, 1.0, 0.0)),
+        ("Z-", Matrix.Rotation(math.pi, 3, "X"), (0.0, 0.0, -1.0), (1.0, 0.0, 0.0)),
+    )
+    mat.adm.terrain_triplanar_preview_enabled = True
+    for label, rotation, expected_normal, expected_color in axis_cases:
+        for vertex, coordinate in zip(plane.data.vertices, original_coords):
+            vertex.co = rotation @ coordinate
+        plane.data.update()
+        bpy.context.view_layer.update()
+        bsdf = preview_bsdf(mat, M)
+        color_pixel = bake_socket(
+            plane, mat, bsdf.inputs["Base Color"].links[0].from_socket)[8, 12, :3]
+        normal_pixel = bake_socket(
+            plane, mat, bsdf.inputs["Normal"].links[0].from_socket)[8, 8, :3]
+        check(close(color_pixel, expected_color),
+              f"TERRAIN_4: signed {label} projection samples expected color ({color_pixel})")
+        check(close(normal_pixel, expected_normal, tol=0.02),
+              f"TERRAIN_4: signed {label} projection transforms flat normal ({normal_pixel})")
+    for vertex, coordinate in zip(plane.data.vertices, original_coords):
+        vertex.co = coordinate
+    plane.data.update()
+    bpy.context.view_layer.update()
+    mat.adm.terrain_triplanar_preview_enabled = False
 
     # Control Map weights replace COLOR_1 before layer color composition.
     control_mat = bpy.data.materials.new("terrain_control_map")
@@ -307,6 +456,9 @@ def main():
         plane, control_mat, bsdf.inputs["Base Color"].links[0].from_socket,
         resolution=filtering_resolution,
     )[..., :3]
+    parity_output = os.environ.get("ADM_CONTROL_MAP_CYCLES_ARRAY")
+    if parity_output:
+        np.save(parity_output, minified[..., :2], allow_pickle=False)
     check(np.all(np.abs(minified - CONTROL_MAP_FILTERING["expectedLinearAverage"][:3])
                  <= CONTROL_MAP_FILTERING["tolerance"]),
           f"TERRAIN_4: every minified linear Control Map pixel matches the shared vector "
@@ -330,6 +482,25 @@ def main():
     check(float(np.max(np.abs(left_edge - right_edge))) < 0.08,
           f"TERRAIN_4: shared world-XZ Control Map stays continuous across adjacent tiles "
           f"({left_edge}, {right_edge})")
+    control_mat.adm.control_map_image = filtering_image
+    control_mat.adm.control_map_scale = (1.0, 1.0)
+    control_mat.adm.control_map_offset = (0.0, 0.5)
+    M.refresh_shader_preview(control_mat)
+    bsdf = preview_bsdf(control_mat, M)
+    left_minified = bake_socket(
+        plane, control_mat, bsdf.inputs["Base Color"].links[0].from_socket,
+        resolution=filtering_resolution,
+    )[:, -1, :3]
+    right_minified = bake_socket(
+        seam_plane, control_mat, bsdf.inputs["Base Color"].links[0].from_socket,
+        resolution=filtering_resolution,
+    )[:, 0, :3]
+    expected_minified = np.broadcast_to(np.array([0.5, 0.5, 0.0]), left_minified.shape)
+    check(float(np.max(np.abs(left_minified - expected_minified))) <= CONTROL_MAP_FILTERING["tolerance"]
+          and float(np.max(np.abs(right_minified - expected_minified))) <= CONTROL_MAP_FILTERING["tolerance"]
+          and float(np.max(np.abs(left_minified - right_minified))) <= CONTROL_MAP_FILTERING["tolerance"],
+          "TERRAIN_4: adjacent world-planar tiles share minified Control Map samples "
+          f"({left_minified.mean(axis=0)}, {right_minified.mean(axis=0)})")
     bpy.data.objects.remove(seam_plane, do_unlink=True)
 
     control_mat.adm.control_map_mapping = "WORLD_PLANAR_XZ"
@@ -348,6 +519,18 @@ def main():
               and exported_control_mat["extensions"][K.TERRAIN_CONTROL_MAP_EXT]["mapping"] == "WORLD_PLANAR_XZ"
               and exported_control_mat["extensions"][K.TERRAIN_SURFACE_EXT]["surfaceIds"] == surface_ids,
               "TERRAIN_4: generated Control Map and stable layer IDs export")
+        control_mat.adm.terrain_triplanar_preview_enabled = True
+        preview_report = ModelExporter(
+            bpy.context, root, ExportOptions(vertex_controls=True)).export()[1]
+        preview_material = next(
+            material for material in preview_report.doc["materials"]
+            if material["name"] == control_mat.name
+        )
+        check(preview_report.ok
+              and K.TERRAIN_TRIPLANAR_EXT not in preview_material.get("extensions", {})
+              and K.TERRAIN_TRIPLANAR_EXT not in preview_report.doc.get("extensionsRequired", []),
+              "TERRAIN_4: preview-only triplanar setting is not exported as ADM support")
+        control_mat.adm.terrain_triplanar_preview_enabled = False
 
     # 1. every builder with every parameter overridden ------------------------------------------
     profile_cases = sorted(
@@ -1036,14 +1219,35 @@ def main():
     check(close(actual, expected),
           f"TERRAIN_4@2.1.0: Cycles bake applies height blending ({actual} vs {expected})")
 
+    set_param(mat, "layer0_height_texture", image(
+        "height_projection_split",
+        lambda x, y: (0.0, 0.0, 0.0, 1.0) if x < RES // 2 else (1.0, 1.0, 1.0, 1.0)))
+    mat.adm.terrain_triplanar_preview_enabled = False
+    bsdf = preview_bsdf(mat, M)
+    uv_height = bake_socket(plane, mat, bsdf.inputs["Base Color"].links[0].from_socket)[8, 8, :3]
+    mat.adm.terrain_triplanar_preview_enabled = True
+    bsdf = preview_bsdf(mat, M)
+    tri_height = bake_socket(plane, mat, bsdf.inputs["Base Color"].links[0].from_socket)[8, 8, :3]
+    check(not close(uv_height, tri_height),
+          f"TERRAIN_4@2.1.0: triplanar projection changes height blending ({uv_height}, {tri_height})")
+    mat.adm.terrain_triplanar_preview_enabled = False
+
     mat.adm.params["height_blend_enabled"].value_bool = False
-    set_param(mat, "layer0_ao_texture", image("ao_packed", lambda x, y: (0.2, 0.4, 0.6, 0.8)))
-    set_param(mat, "layer0_ao_channel", 1.0)
+    set_param(mat, "layer0_ao_texture", image(
+        "ao_projection_split",
+        lambda x, y: (1.0, 0.4, 0.6, 0.8) if x < RES // 3 else (0.0, 0.4, 0.6, 0.8)))
+    set_param(mat, "layer0_ao_channel", 0.0)
     set_param(mat, "layer1_ao_texture", image("ao_white", lambda x, y: (1.0, 1.0, 1.0, 1.0)))
     bsdf = preview_bsdf(mat, M)
     actual = bake_socket(plane, mat, bsdf.inputs["Base Color"].links[0].from_socket)[8, 8, :3]
-    check(close(actual, (0.35, 0.0, 0.35)),
+    check(close(actual, (0.25, 0.0, 0.25)),
           f"TERRAIN_4@2.1.0: selected AO channels affect the documented preview approximation ({actual})")
+    mat.adm.terrain_triplanar_preview_enabled = True
+    bsdf = preview_bsdf(mat, M)
+    tri_ao = bake_socket(plane, mat, bsdf.inputs["Base Color"].links[0].from_socket)[8, 8, :3]
+    check(not close(actual, tri_ao),
+          f"TERRAIN_4@2.1.0: triplanar projection changes AO sampling ({actual}, {tri_ao})")
+    mat.adm.terrain_triplanar_preview_enabled = False
 
     set_param(mat, "parallax_mode", "PARALLAX_OCCLUSION")
     set_param(mat, "layer0_parallax_scale", 0.025)
@@ -1242,6 +1446,231 @@ def main():
     check(surface is not None and surface.node.type == "MIX_SHADER",
           "layered preview wires vertex-controlled F0 output")
 
+    # Detail Maps blend into each visual layer without changing Control Map weights.
+    detail_mat = bpy.data.materials.new("terrain_detail_preview")
+    plane.data.materials.clear()
+    plane.data.materials.append(detail_mat)
+    M.convert_to_adm_material(detail_mat)
+    detail_mat.adm.shader = "TERRAIN_4"
+    detail_mat.adm.shader_version = K.SHADER_PROFILE_LAYERED_HEIGHT_V3
+    detail_mat.adm.terrain_detail_preview_enabled = True
+    color1_attr = plane.data.color_attributes.get("COLOR_1")
+    if color1_attr is None:
+        color1_attr = plane.data.color_attributes.new(
+            name="COLOR_1", type="FLOAT_COLOR", domain="CORNER")
+    color1_attr.data.foreach_set("color", np.tile((1.0, 0.0, 0.0, 0.0),
+                                                   len(color1_attr.data)).ravel())
+    set_param(detail_mat, "layer0_base_color", (0.2, 0.4, 0.6, 1.0))
+    set_param(detail_mat, "layer0_roughness", 0.8)
+    detail_layer = detail_mat.adm.terrain_detail_layers[0]
+    detail_layer.albedo_image = image(
+        "terrain_detail_albedo", lambda x, y: (0.5, 0.25, 0.75, 1.0), non_color=False)
+    detail_layer.albedo_blend_mode = "LERP"
+    detail_layer.albedo_scale = (2.0, 3.0)
+    detail_layer.albedo_offset = (0.25, -0.5)
+    detail_layer.albedo_tex_coord = 1
+    detail_layer.roughness_image = image(
+        "terrain_detail_roughness", lambda x, y: (0.5, 0.9, 0.1, 1.0))
+    bsdf = preview_bsdf(detail_mat, M)
+    detail_albedo = bake_socket(
+        plane, detail_mat, bsdf.inputs["Base Color"].links[0].from_socket)[8, 8, :3]
+    detail_roughness = bake_socket(
+        plane, detail_mat, bsdf.inputs["Roughness"].links[0].from_socket)[8, 8, 0]
+    expected_albedo = terrain_detail_albedo(
+        (0.2, 0.4, 0.6), (0.5, 0.25, 0.75), blend_mode="LERP")
+    expected_roughness = terrain_detail_roughness(0.8, (0.5, 0.9, 0.1, 1.0))
+    check(close(detail_albedo, expected_albedo, tol=0.02),
+          f"TERRAIN_4: Detail Albedo applies sRGB-to-linear LERP ({detail_albedo})")
+    check(abs(detail_roughness - expected_roughness) < 0.01,
+          f"TERRAIN_4: Detail Roughness uses the red channel before layer weighting "
+          f"({detail_roughness:.3f})")
+    detail_layer.albedo_blend_mode = "MULTIPLY"
+    bsdf = preview_bsdf(detail_mat, M)
+    multiply_albedo = bake_socket(
+        plane, detail_mat, bsdf.inputs["Base Color"].links[0].from_socket)[8, 8, :3]
+    expected_multiply_albedo = terrain_detail_albedo(
+        (0.2, 0.4, 0.6), (0.5, 0.25, 0.75), blend_mode="MULTIPLY")
+    check(close(multiply_albedo, expected_multiply_albedo, tol=0.02),
+          f"TERRAIN_4: Detail Albedo MULTIPLY matches reference math ({multiply_albedo})")
+    detail_layer.albedo_blend_mode = "LERP"
+    detail_layer.roughness_blend_mode = "LERP"
+    bsdf = preview_bsdf(detail_mat, M)
+    lerp_roughness = bake_socket(
+        plane, detail_mat, bsdf.inputs["Roughness"].links[0].from_socket)[8, 8, 0]
+    expected_lerp_roughness = terrain_detail_roughness(
+        0.8, (0.5, 0.9, 0.1, 1.0), blend_mode="LERP")
+    check(abs(lerp_roughness - expected_lerp_roughness) < 0.01,
+          f"TERRAIN_4: Detail Roughness LERP matches reference math ({lerp_roughness:.3f})")
+    detail_layer.roughness_blend_mode = "MULTIPLY"
+
+    detail_sample = (0.75, 0.5, 0.5, 1.0)
+    detail_layer.normal_image = image(
+        "terrain_detail_normal", lambda x, y: detail_sample)
+    bsdf = preview_bsdf(detail_mat, M)
+    detail_normal_socket = bsdf.inputs["Normal"].links[0].from_socket
+    detail_normal = bake_socket(plane, detail_mat, detail_normal_socket)[8, 8, :3]
+    expected_normal = terrain_detail_normal(None, detail_sample[:3])
+    check(close(detail_normal, expected_normal, tol=0.02),
+          f"TERRAIN_4: Detail Normal composes in the selected tangent frame ({detail_normal})")
+    detail_layer.normal_strength = 0.0
+    M.refresh_shader_preview(detail_mat)
+    bsdf = preview_bsdf(detail_mat, M)
+    neutral_normal = bake_socket(
+        plane, detail_mat, bsdf.inputs["Normal"].links[0].from_socket)[8, 8, :3]
+    check(close(neutral_normal, (0.0, 0.0, 1.0), tol=0.02),
+          f"TERRAIN_4: zero Detail Normal strength preserves the base ({neutral_normal})")
+    detail_layer.normal_strength = 1.0
+    authored_weights = np.array(
+        [tuple(item.color) for item in color1_attr.data], dtype=np.float32)
+    detail_layer.normal_scale = (-1.0, 1.0)
+    M.refresh_shader_preview(detail_mat)
+    bsdf = preview_bsdf(detail_mat, M)
+    mirrored_normal = bake_socket(
+        plane, detail_mat, bsdf.inputs["Normal"].links[0].from_socket)[8, 8, :3]
+    check(mirrored_normal[0] < -0.4 and mirrored_normal[1] > -0.02,
+          f"TERRAIN_4: negative detail UV scale mirrors only its tangent axis ({mirrored_normal})")
+    check(np.array_equal(authored_weights, np.array(
+        [tuple(item.color) for item in color1_attr.data], dtype=np.float32)),
+          "Terrain Detail Maps preview leaves authored Control Map weights unchanged")
+    detail_layer.normal_scale = (1.0, 1.0)
+    detail_layer.normal_image = None
+    layer_normal = image(
+        "terrain_base_layer_normal", lambda x, y: (0.8, 0.5, 0.9, 1.0))
+    set_param(detail_mat, "layer0_normal", layer_normal)
+    detail_mat.adm.terrain_layer_normal_strength_enabled = True
+    detail_mat.adm.terrain_layer_normal_strengths = (0.5, 1.0, 1.0, 1.0)
+    M.refresh_shader_preview(detail_mat)
+    bsdf = preview_bsdf(detail_mat, M)
+    layer_strength_normal = bake_socket(
+        plane, detail_mat, bsdf.inputs["Normal"].links[0].from_socket)[8, 8, :3]
+    expected_layer_normal = terrain_layer_normal_strength((0.6, 0.0, 0.8), 0.5)
+    check(close(layer_strength_normal, expected_layer_normal, tol=0.02),
+          f"Terrain Layer Normal Strength scales tangent XY before layer blending "
+          f"({layer_strength_normal})")
+    authored_weights_after_strength = np.array(
+        [tuple(item.color) for item in color1_attr.data], dtype=np.float32)
+    check(np.array_equal(authored_weights, authored_weights_after_strength),
+          "Terrain Layer Normal Strength leaves Control Map weights unchanged")
+    detail_mat.adm.terrain_layer_normal_strengths = (0.0, 1.0, 1.0, 1.0)
+    M.refresh_shader_preview(detail_mat)
+    bsdf = preview_bsdf(detail_mat, M)
+    zero_strength_normal = bake_socket(
+        plane, detail_mat, bsdf.inputs["Normal"].links[0].from_socket)[8, 8, :3]
+    check(close(zero_strength_normal, (0.0, 0.0, 1.0), tol=0.02),
+          f"Zero Terrain Layer Normal Strength returns the neutral tangent normal "
+          f"({zero_strength_normal})")
+    detail_mat.adm.terrain_layer_normal_strengths = (0.5, 1.0, 1.0, 1.0)
+    detail_mat.adm.terrain_detail_preview_enabled = False
+    detail_mat.adm.terrain_layer_blend_softness_enabled = True
+    detail_mat.adm.terrain_layer_blend_softnesses = (0.0, 1.0, 0.0, 0.0)
+    set_param(detail_mat, "layer0_base_color", (1.0, 0.0, 0.0, 1.0))
+    set_param(detail_mat, "layer1_base_color", (0.0, 0.0, 1.0, 1.0))
+    color1_attr.data.foreach_set(
+        "color", np.tile((0.25, 0.75, 0.0, 0.0), len(color1_attr.data)).ravel())
+    M.refresh_shader_preview(detail_mat)
+    bsdf = preview_bsdf(detail_mat, M)
+    softened_color = bake_socket(
+        plane, detail_mat, bsdf.inputs["Base Color"].links[0].from_socket)[8, 8, :3]
+    softened_weights = terrain_layer_blend_softness(
+        (0.25, 0.75, 0.0, 0.0), (0.0, 1.0, 0.0, 0.0))
+    check(close(softened_color, (softened_weights[0], 0.0, softened_weights[1]), tol=0.02),
+          f"TERRAIN_4@2.2.0: Blend Softness affects final weights after height blending "
+          f"({softened_color})")
+    detail_mat.adm.terrain_layer_porosity_enabled = True
+    detail_mat.adm.terrain_layer_porosities = (0.125, 0.25, 0.5, 0.75)
+    M.refresh_shader_preview(detail_mat)
+    bsdf = preview_bsdf(detail_mat, M)
+    porosity_color = bake_socket(
+        plane, detail_mat, bsdf.inputs["Base Color"].links[0].from_socket)[8, 8, :3]
+    check(close(porosity_color, softened_color, tol=0.001),
+          "Terrain Porosity metadata does not change rendered shader output")
+    softness_weights_unchanged = np.array(
+        [tuple(item.color) for item in color1_attr.data], dtype=np.float32)
+    check(np.allclose(softness_weights_unchanged,
+                      np.tile((0.25, 0.75, 0.0, 0.0), (len(color1_attr.data), 1))),
+          "Terrain Blend Softness does not modify authored Control Map or COLOR_1 weights")
+    detail_mat.adm.terrain_detail_preview_enabled = True
+    detail_layer.normal_image = image(
+        "terrain_detail_normal_roundtrip", lambda x, y: detail_sample)
+    detail_layer.fade_start_distance = 2.0
+    detail_layer.fade_end_distance = 4.0
+    detail_layer.fade_enabled = True
+    M.refresh_shader_preview(detail_mat)
+    bsdf = preview_bsdf(detail_mat, M)
+    close_detail = render_socket(
+        plane, detail_mat, bsdf.inputs["Base Color"].links[0].from_socket, 2.0)
+    bsdf = preview_bsdf(detail_mat, M)
+    distant_detail = render_socket(
+        plane, detail_mat, bsdf.inputs["Base Color"].links[0].from_socket, 4.0)
+    check(float(np.max(np.abs(close_detail - distant_detail))) > 0.05,
+          f"TERRAIN_4: camera-distance fade changes rendered detail ({close_detail}, {distant_detail})")
+
+    detail_exporter = ModelExporter(bpy.context, root, ExportOptions(vertex_controls=True))
+    detail_bytes, detail_report = detail_exporter.export()
+    check(detail_report.ok, "Terrain Detail Maps export validates")
+    imported_detail_material_name = None
+    if detail_report.ok:
+        detail_doc = detail_report.doc
+        detail_material = next(
+            material for material in detail_doc["materials"]
+            if K.TERRAIN_DETAIL_MAPS_EXT in material.get("extensions", {}))
+        detail_data = detail_material["extensions"][K.TERRAIN_DETAIL_MAPS_EXT]
+        check(detail_data["surfaceIds"] == [layer.surface_id for layer in detail_mat.adm.terrain_detail_layers]
+              and K.TERRAIN_DETAIL_MAPS_EXT in detail_doc["extensionsRequired"],
+              "Terrain Detail Maps export preserves four ordered IDs and required declaration")
+        layer_normal_data = detail_material["extensions"][
+            K.TERRAIN_LAYER_NORMAL_STRENGTH_EXT
+        ]
+        check(layer_normal_data["surfaceIds"] == detail_data["surfaceIds"]
+              and layer_normal_data["normalStrengths"] == [0.5, 1.0, 1.0, 1.0]
+              and K.TERRAIN_LAYER_NORMAL_STRENGTH_EXT in detail_doc["extensionsRequired"],
+              "Per-layer Normal Strength export preserves stable IDs and required declaration")
+        blend_softness_data = detail_material["extensions"][
+            K.TERRAIN_LAYER_BLEND_SOFTNESS_EXT
+        ]
+        check(blend_softness_data["surfaceIds"] == detail_data["surfaceIds"]
+              and blend_softness_data["softnesses"] == [0.0, 1.0, 0.0, 0.0]
+              and K.TERRAIN_LAYER_BLEND_SOFTNESS_EXT in detail_doc["extensionsRequired"],
+              "Per-layer Blend Softness export preserves ordered IDs and required declaration")
+        porosity_data = detail_material["extensions"][K.TERRAIN_LAYER_POROSITY_EXT]
+        check(porosity_data["surfaceIds"] == detail_data["surfaceIds"]
+              and porosity_data["porosities"] == [0.125, 0.25, 0.5, 0.75]
+              and K.TERRAIN_LAYER_POROSITY_EXT in detail_doc["extensionsUsed"]
+              and K.TERRAIN_LAYER_POROSITY_EXT not in detail_doc["extensionsRequired"],
+              "Per-layer Porosity exports as optional descriptive metadata")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "terrain_detail.adm")
+            with open(path, "wb") as stream:
+                stream.write(detail_bytes)
+            _, imported_detail_root = import_model(bpy.context, path, ImportOptions())
+            imported_detail_obj = next(
+                obj for obj in imported_detail_root.children_recursive if obj.type == "MESH")
+            imported_detail_mat = imported_detail_obj.active_material
+            imported_detail_material_name = imported_detail_mat.name
+            imported_detail_layer = imported_detail_mat.adm.terrain_detail_layers[0]
+            check(imported_detail_mat.adm.terrain_detail_preview_enabled
+                  and len(imported_detail_mat.adm.terrain_detail_layers) == 4
+                  and imported_detail_mat.adm.terrain_layer_normal_strength_enabled
+                  and tuple(imported_detail_mat.adm.terrain_layer_normal_strengths)
+                  == (0.5, 1.0, 1.0, 1.0)
+                  and imported_detail_mat.adm.terrain_layer_blend_softness_enabled
+                  and tuple(imported_detail_mat.adm.terrain_layer_blend_softnesses)
+                  == (0.0, 1.0, 0.0, 0.0)
+                  and imported_detail_mat.adm.terrain_layer_porosity_enabled
+                  and tuple(imported_detail_mat.adm.terrain_layer_porosities)
+                  == (0.125, 0.25, 0.5, 0.75)
+                  and imported_detail_layer.albedo_image is not None
+                  and imported_detail_layer.normal_image is not None
+                  and imported_detail_layer.roughness_image is not None
+                  and tuple(imported_detail_layer.albedo_scale) == (2.0, 3.0)
+                  and tuple(imported_detail_layer.albedo_offset) == (0.25, -0.5)
+                  and imported_detail_layer.albedo_tex_coord == 1
+                  and imported_detail_layer.albedo_blend_mode == "LERP"
+                  and imported_detail_layer.fade_enabled
+                  and imported_detail_layer.fade_start_distance == 2.0
+                  and imported_detail_layer.fade_end_distance == 4.0,
+                  "Terrain Detail Maps roles, UV transforms, blend mode, and fade round-trip")
+
     # Verify live drivers and COLOR_1 data survive a real save/reopen.
     saved = bpy.data.materials.new("reopen_preview")
     saved.use_nodes = True
@@ -1267,6 +1696,36 @@ def main():
         bpy.ops.wm.open_mainfile(filepath=path)
         plane = bpy.data.objects[plane_name]
         saved = bpy.data.materials["reopen_preview"]
+        reopened_detail = bpy.data.materials.get(imported_detail_material_name) \
+            if imported_detail_material_name else None
+        detail_survived_reopen = reopened_detail is not None
+        if detail_survived_reopen:
+            reopened_layers = reopened_detail.adm.terrain_detail_layers
+            detail_survived_reopen = (
+                reopened_detail.adm.terrain_detail_preview_enabled
+                and reopened_detail.adm.terrain_layer_normal_strength_enabled
+                and tuple(reopened_detail.adm.terrain_layer_normal_strengths)
+                == (0.5, 1.0, 1.0, 1.0)
+                and reopened_detail.adm.terrain_layer_blend_softness_enabled
+                and tuple(reopened_detail.adm.terrain_layer_blend_softnesses)
+                == (0.0, 1.0, 0.0, 0.0)
+                and reopened_detail.adm.terrain_layer_porosity_enabled
+                and tuple(reopened_detail.adm.terrain_layer_porosities)
+                == (0.125, 0.25, 0.5, 0.75)
+                and len(reopened_layers) == 4
+                and reopened_layers[0].albedo_image is not None
+                and reopened_layers[0].normal_image is not None
+                and reopened_layers[0].roughness_image is not None
+                and tuple(reopened_layers[0].albedo_scale) == (2.0, 3.0)
+                and tuple(reopened_layers[0].albedo_offset) == (0.25, -0.5)
+                and reopened_layers[0].albedo_tex_coord == 1
+                and reopened_layers[0].albedo_blend_mode == "LERP"
+                and reopened_layers[0].fade_enabled
+                and reopened_layers[0].fade_start_distance == 2.0
+                and reopened_layers[0].fade_end_distance == 4.0
+            )
+        check(detail_survived_reopen,
+              "Terrain Detail Maps authoring data survives Blender save/reload")
         bsdf = preview_bsdf(saved, M)
         rough_reopened = bake_socket(plane, saved, bsdf.inputs["Roughness"].links[0].from_socket)[8, 8, 0]
         check(close((rough_reopened,), (rough_changed,)), "COLOR_1 roughness preview survives save/reopen")

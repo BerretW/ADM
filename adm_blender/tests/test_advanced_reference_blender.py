@@ -46,8 +46,8 @@ def main():
             with open(os.path.join(texture_dir, filename), "rb") as stream:
                 assert source_blobs[kind] == stream.read(), kind
         expected = set(K.SHADER_LAYERED_HEIGHT_COUNTS)
-        assert len(doc["meshes"]) == 8
-        assert len(doc["materials"]) == 8
+        assert len(doc["meshes"]) == 10
+        assert len(doc["materials"]) == 10
         seen = set()
         for material in doc["materials"]:
             key = (material["shader"]["id"], material["shader"]["version"])
@@ -73,7 +73,7 @@ def main():
         bpy.ops.wm.read_homefile(use_empty=True)
         importer = ModelImporter(bpy.context, path, ImportOptions())
         importer.run()
-        assert len(importer.materials) == 8
+        assert len(importer.materials) == 10
         imported = {(mat.adm.shader_key(), mat.adm.params["height_blend_enabled"].value_bool)
                     for mat in importer.materials}
         assert imported == seen

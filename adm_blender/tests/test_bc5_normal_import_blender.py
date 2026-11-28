@@ -19,7 +19,7 @@ from adm_blender.core import constants as K, gputex
 from adm_blender.core.buffers import read_view
 from adm_blender.core.container import ChunkCollection, read_container, write_container
 from adm_blender.core.png import encode_png
-from adm_blender.core.validate import validate_adm
+from adm_blender.core.validate import validate_adm, validate_adm_resolved
 
 
 def main():
@@ -36,6 +36,15 @@ def main():
     image.update()
     image.pack()
     M.set_slot_image(mat, "NORMAL", image)
+    if not obj.data.uv_layers:
+        obj.data.uv_layers.new(name="ADMUV0")
+    obj.data.uv_layers[0].name = "ADMUV0"
+    if len(obj.data.uv_layers) < 2:
+        obj.data.uv_layers.new(name="ADMUV1")
+    M.normal_map_node(mat).inputs["Strength"].default_value = 0.37
+    initial_uv_node = mat.node_tree.nodes.new("ShaderNodeUVMap")
+    initial_uv_node.uv_map = "ADMUV1"
+    mat.node_tree.links.new(initial_uv_node.outputs["UV"], M.slot_texture_node(mat, "NORMAL").inputs["Vector"])
     M.convert_to_adm_material(mat)
     mat.adm.shader = "TWO_LAYER"
     mat.adm.shader_version = K.SHADER_PROFILE_LAYERED_HEIGHT_V1
@@ -66,6 +75,12 @@ def main():
             assert bpy.ops.adm.material_texture_open(slot="NORMAL", filepath=path) == {"FINISHED"}
             normal_node = M.slot_texture_node(mat, "NORMAL")
             normal_node.extension = "EXTEND"
+            M.normal_map_node(mat).inputs["Strength"].default_value = 0.37
+            for link in list(normal_node.inputs["Vector"].links):
+                mat.node_tree.links.remove(link)
+            uv_node = mat.node_tree.nodes.new("ShaderNodeUVMap")
+            uv_node.uv_map = "ADMUV1"
+            mat.node_tree.links.new(uv_node.outputs["UV"], normal_node.inputs["Vector"])
             assert np.min(M.image_pixels(normal_node.image)[..., 2]) > 0.9
             print(f"PHASE {extension}: export directly opened BC5 normals", flush=True)
             exporter = ModelExporter(bpy.context, root, ExportOptions())
@@ -76,11 +91,20 @@ def main():
             direct_mat = direct_doc["materials"][0]
             core_texture = direct_doc["textures"][direct_mat["normalTexture"]["index"]]
             assert direct_doc["samplers"][core_texture["sampler"]]["wrapS"] == "CLAMP_TO_EDGE"
+            assert direct_mat["normalTexture"]["texCoord"] == 1
+            assert abs(direct_mat["normalTexture"]["scale"] - 0.37) < 1e-6
             core_source = direct_doc["images"][core_texture["source"]]
-            assert core_source["mimeType"] == "image/png"
+            assert core_source["mimeType"] == mime
+            assert read_view(direct_doc, direct_chunks, core_source["bufferView"]) == blob
+            role_fallback = core_texture["extensions"][K.TEXTURE_ROLE_FALLBACK_EXT]
+            assert role_fallback["version"] == "1.0.0"
+            assert role_fallback["fallbacks"][0]["role"] == "CORE_PBR_NORMAL"
+            assert K.TEXTURE_ROLE_FALLBACK_EXT in direct_doc["extensionsRequired"]
+            role_image = direct_doc["images"][role_fallback["fallbacks"][0]["source"]]
+            assert role_image["mimeType"] == "image/png"
             core_path = os.path.join(tmp, "direct_pbr_normal.png")
             with open(core_path, "wb") as stream:
-                stream.write(read_view(direct_doc, direct_chunks, core_source["bufferView"]))
+                stream.write(read_view(direct_doc, direct_chunks, role_image["bufferView"]))
             core_image = bpy.data.images.load(core_path, check_existing=False)
             try:
                 expected = gputex.reconstruct_bc5_normal(gputex.decode(blob, mime, strict=True)[0] / 255.0)
@@ -112,20 +136,35 @@ def main():
             layer_tex = external_doc["textures"][external_mat["shaderParameters"]["layer0_normal"]["index"]]
             pbr_image = external_doc["images"][pbr_tex["source"]]
             layer_image = external_doc["images"][layer_tex["source"]]
-            assert pbr_image["mimeType"] == "image/png"
+            role_image = external_doc["images"][
+                pbr_tex["extensions"][K.TEXTURE_ROLE_FALLBACK_EXT]["fallbacks"][0]["source"]]
+            assert pbr_image["mimeType"] == mime
+            assert exporter.mat.external_files[pbr_image["uri"]] == blob
             assert exporter.mat.external_files[layer_image["uri"]] == blob
-            assert exporter.mat.external_files[pbr_image["uri"]].startswith(b"\x89PNG\r\n\x1a\n")
+            assert exporter.mat.external_files[role_image["uri"]].startswith(b"\x89PNG\r\n\x1a\n")
+            external_root = os.path.join(tmp, "external_assets")
+            for uri, content in exporter.mat.external_files.items():
+                target = os.path.join(external_root, *uri.split("/"))
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                with open(target, "wb") as stream:
+                    stream.write(content)
+            external_asset_path = os.path.join(external_root, "model.adm")
+            with open(external_asset_path, "wb") as stream:
+                stream.write(external)
+            assert validate_adm_resolved(external, external_asset_path).ok
             print(f"PHASE {extension}: unreferenced core-only BC5 remains preserved", flush=True)
             for name in ("layer0_normal", "layer0_ao_texture"):
                 mat.adm.params[name].use = False
             exporter = ModelExporter(bpy.context, root, ExportOptions())
             core_only, report = exporter.export()
             assert report.ok, report.errors
-            assert any("core PBR normal uses BC5" in warning for warning in exporter.warnings)
+            assert not any("core PBR normal uses BC5" in warning for warning in exporter.warnings)
             core_only_doc, core_only_chunks = read_container(core_only, K.ADM_MAGIC)
             core_ref = core_only_doc["materials"][0]["normalTexture"]
-            primary = core_only_doc["images"][core_only_doc["textures"][core_ref["index"]]["source"]]
+            core_texture = core_only_doc["textures"][core_ref["index"]]
+            primary = core_only_doc["images"][core_texture["source"]]
             assert read_view(core_only_doc, core_only_chunks, primary["bufferView"]) == blob
+            assert K.TEXTURE_ROLE_FALLBACK_EXT in core_texture["extensions"]
             for name in ("layer0_normal", "layer0_ao_texture"):
                 mat.adm.params[name].use = True
             for kind in ("BC4", "BC5"):
@@ -142,7 +181,8 @@ def main():
                     refs.append(converted_mat["normalTexture"])
                 else:
                     core = converted_doc["textures"][converted_mat["normalTexture"]["index"]]
-                    assert converted_doc["images"][core["source"]]["mimeType"] == "image/png"
+                    assert converted_doc["images"][core["source"]]["mimeType"] == mime
+                    assert K.TEXTURE_ROLE_FALLBACK_EXT in core["extensions"]
                 for ref in refs:
                     texture = converted_doc["textures"][ref["index"]]
                     source = converted_doc["images"][texture["source"]]
@@ -301,7 +341,13 @@ def main():
             exported_doc, exported_chunks = read_container(encoded, K.ADM_MAGIC)
             parameters = exported_doc["materials"][0]["shaderParameters"]
             pbr = exported_doc["textures"][exported_doc["materials"][0]["normalTexture"]["index"]]
-            assert exported_doc["images"][pbr["source"]]["mimeType"] == "image/png"
+            pbr_source = exported_doc["images"][pbr["source"]]
+            assert pbr_source["mimeType"] == mime
+            assert read_view(exported_doc, exported_chunks, pbr_source["bufferView"]) == blob
+            assert exported_doc["materials"][0]["normalTexture"]["texCoord"] == 1
+            assert abs(exported_doc["materials"][0]["normalTexture"]["scale"] - 0.37) < 1e-6
+            role_source = pbr["extensions"][K.TEXTURE_ROLE_FALLBACK_EXT]["fallbacks"][0]["source"]
+            assert exported_doc["images"][role_source]["mimeType"] == "image/png"
             refs = (parameters["layer0_normal"], parameters["layer0_ao_texture"])
             for ref in refs:
                 tex = exported_doc["textures"][ref["index"]]

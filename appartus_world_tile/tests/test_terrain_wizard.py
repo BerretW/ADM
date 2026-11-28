@@ -10,7 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 try:
     from PySide6.QtCore import QPoint, QPointF, Qt
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QApplication, QMessageBox
+    from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
     from awt.gui.main_window import MainWindow
     from awt.gui.physical_material_dialog import PhysicalMaterialDialog
     from awt.gui.height_blend_preview import compose_preview
@@ -23,6 +23,7 @@ except ImportError:
     TerrainSetupWizard = None
     MainWindow = None
     PhysicalMaterialDialog = None
+    QDialog = None
     MaterialPanel = None
     compose_preview = None
     HeightBlendPreview = None
@@ -33,7 +34,7 @@ import numpy as np
 from awt.material import (Band, MacroColorSettings, MacroNormalSettings, MapSlot, PhysicalMaterial, Surface,
                           TerrainMaterial, normal_preview_array)
 from awt.heightmap import Heightmap
-from awt.project import load_project
+from awt.project import PROJECT_VERSION, load_project
 
 
 @unittest.skipIf(QApplication is None, "PySide6 is required for the terrain wizard test")
@@ -106,6 +107,78 @@ raise SystemExit(app.exec())
             self.assertEqual(project.material.external_control_map_surface_ids, ids)
             window._apply_widgets(project)
             self.assertEqual([combo.currentData() for combo in window.external_control_map_channels], ids)
+
+    def test_anti_tiling_preview_settings_persist_through_project_widgets(self):
+        from awt.material import TerrainAntiTilingSettings
+        from awt.terrain_presets import load_preset, save_preset
+
+        window = MainWindow()
+        self.addCleanup(window.close)
+        self.addCleanup(lambda: setattr(window, "_dirty", False))
+        window.anti_tiling_enabled.setChecked(True)
+        window.anti_tiling_seed.setValue(0xF1234567)
+        window.anti_tiling_cell_size.setValue(0.375)
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "anti-tiling.awtp")
+            self.assertTrue(window._write_project(path))
+            project = load_project(path)
+            self.assertEqual(
+                project.material.anti_tiling,
+                TerrainAntiTilingSettings(enabled=True, seed=0xF1234567, cell_size=0.375),
+            )
+            preset = save_preset(os.path.join(directory, "presets"), "Anti Tiling", project.material)
+            self.assertEqual(
+                load_preset(os.path.dirname(preset), os.path.basename(preset)).anti_tiling,
+                project.material.anti_tiling,
+            )
+            window._apply_widgets(project)
+            self.assertTrue(window.anti_tiling_enabled.isChecked())
+            self.assertEqual(window.anti_tiling_seed.value(), 0xF1234567)
+            self.assertAlmostEqual(window.anti_tiling_cell_size.value(), 0.375)
+        for invalid in (
+            {"enabled": 1},
+            {"seed": -1},
+            {"seed": 0x100000000},
+            {"cell_size": 0.0},
+            {"cell_size": float("inf")},
+        ):
+            with self.subTest(settings=invalid), self.assertRaises(ValueError):
+                TerrainAntiTilingSettings.from_dict(invalid)
+
+    def test_triplanar_preview_settings_persist_through_project_widgets(self):
+        from awt.terrain_presets import load_preset, save_preset
+
+        window = MainWindow()
+        self.addCleanup(window.close)
+        self.addCleanup(lambda: setattr(window, "_dirty", False))
+        window.triplanar_enabled.setChecked(True)
+        window.triplanar_scale.setValue(2.25)
+        window.triplanar_blend_power.setValue(5)
+        window.triplanar_offset[0].setValue(0.125)
+        window.triplanar_offset[1].setValue(-0.25)
+        window.material_panel.surface_editor.triplanar_scale.setValue(1.75)
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "triplanar.awtp")
+            self.assertTrue(window._write_project(path))
+            project = load_project(path)
+            settings = project.material.triplanar
+            self.assertTrue(settings.enabled)
+            self.assertEqual(settings.scale, 2.25)
+            self.assertEqual(settings.blend_power, 5)
+            self.assertEqual(settings.offset, [0.125, -0.25])
+            self.assertEqual(project.material.surfaces[window.material_panel.surface_list.currentRow()]
+                             .triplanar_scale, 1.75)
+            preset = save_preset(os.path.join(directory, "presets"), "Triplanar", project.material)
+            restored = load_preset(os.path.dirname(preset), os.path.basename(preset))
+            self.assertEqual(restored.triplanar, settings)
+            self.assertEqual(restored.surfaces[window.material_panel.surface_list.currentRow()]
+                             .triplanar_scale, 1.75)
+            window._apply_widgets(project)
+            self.assertTrue(window.triplanar_enabled.isChecked())
+            self.assertEqual(window.triplanar_scale.value(), 2.25)
+            self.assertEqual(window.triplanar_blend_power.value(), 5)
+            self.assertEqual([box.value() for box in window.triplanar_offset], [0.125, -0.25])
+            self.assertEqual(window.material_panel.surface_editor.triplanar_scale.value(), 1.75)
 
     def test_external_control_map_is_used_by_detailed_preview(self):
         import pyvista as pv
@@ -219,18 +292,38 @@ raise SystemExit(app.exec())
             plotter.camera_position = [
                 (center_x, center_y, 100), (center_x, center_y, 0), (0, 1, 0)]
 
-            for scale in (18, 32, 256):
+            for scale in (18, 32, 256, 512, 1024, 2048):
                 camera.parallel_scale = scale
                 plotter.render()
                 pixels = plotter.screenshot(return_img=True).astype(np.int16)
                 self.assertEqual(pixels.shape[1], 480)
                 left = pixels[30:-30, seam_column - 1, :3]
                 right = pixels[30:-30, seam_column + 1, :3]
-                differences = np.max(np.abs(left - right), axis=1)
-                self.assertLess(float(np.median(differences)), 8,
-                                f"Rendered Control Map seam differs at scale {scale}: {differences}")
-                self.assertLess(float(np.percentile(differences, 95)), 20,
-                                f"Rendered seam outliers at scale {scale}: {differences}")
+                active = (np.max(left, axis=1) > 4) & (np.max(right, axis=1) > 4)
+                self.assertGreater(
+                    int(np.count_nonzero(active)), 0,
+                    f"Control Map seam is outside the rendered terrain at scale {scale}")
+                differences = np.max(np.abs(left - right), axis=1)[active]
+                if scale >= 256:
+                    local = pixels[30:-30, seam_column - 4:seam_column + 5, :3]
+                    local_differences = np.max(np.abs(np.diff(local, axis=1)), axis=2)
+                    seam_jump = local_differences[:, 3]
+                    surrounding = np.concatenate(
+                        (local_differences[:, :3], local_differences[:, 4:]), axis=1)
+                    active_local = np.max(local, axis=(1, 2)) > 4
+                    self.assertGreater(
+                        int(np.count_nonzero(active_local)), 0,
+                        f"Control Map seam is outside the rendered terrain at scale {scale}")
+                    self.assertLessEqual(
+                        float(np.percentile(seam_jump[active_local], 95)),
+                        float(np.percentile(surrounding[active_local], 95)) + 2,
+                        f"Minified Control Map seam adds a discontinuity at scale {scale}: "
+                        f"seam={seam_jump[active_local]}, nearby={surrounding[active_local]}")
+                else:
+                    self.assertLess(float(np.median(differences)), 8,
+                                    f"Rendered Control Map seam differs at scale {scale}: {differences}")
+                    self.assertLess(float(np.percentile(differences, 95)), 20,
+                                    f"Rendered seam outliers at scale {scale}: {differences}")
 
             final_plotter = pv.Plotter(off_screen=True, window_size=(480, 240))
             self.addCleanup(final_plotter.close)
@@ -308,25 +401,33 @@ raise SystemExit(app.exec())
             plotter.camera_position = [
                 (center_x, center_y, 100), (center_x, center_y, 0), (0, 1, 0)]
 
-            for scale in (18, 32, 256):
+            for scale in (18, 32, 256, 512, 1024, 2048):
                 camera.parallel_scale = scale
                 plotter.render()
                 pixels = plotter.screenshot(return_img=True).astype(np.int16)
                 seam_column = pixels.shape[1] // 2
                 left = pixels[30:-30, seam_column - 1, :3]
                 right = pixels[30:-30, seam_column + 1, :3]
-                differences = np.max(np.abs(left - right), axis=1)
-                if scale == 256:
+                active = (np.max(left, axis=1) > 4) & (np.max(right, axis=1) > 4)
+                self.assertGreater(
+                    int(np.count_nonzero(active)), 0,
+                    f"Source-rule seam is outside the rendered terrain at scale {scale}")
+                differences = np.max(np.abs(left - right), axis=1)[active]
+                if scale >= 256:
                     local = pixels[30:-30, seam_column - 4:seam_column + 5, :3]
                     local_differences = np.max(np.abs(np.diff(local, axis=1)), axis=2)
                     seam_jump = local_differences[:, 3]
                     surrounding = np.concatenate(
                         (local_differences[:, :3], local_differences[:, 4:]), axis=1)
+                    active_local = np.max(local, axis=(1, 2)) > 4
+                    self.assertGreater(
+                        int(np.count_nonzero(active_local)), 0,
+                        f"Source-rule seam is outside the rendered terrain at scale {scale}")
                     self.assertLessEqual(
-                        float(np.percentile(seam_jump, 95)),
-                        float(np.percentile(surrounding, 95)) + 2,
+                        float(np.percentile(seam_jump[active_local], 95)),
+                        float(np.percentile(surrounding[active_local], 95)) + 2,
                         f"Minified source-rule seam adds a discontinuity at scale {scale}: "
-                        f"seam={seam_jump}, nearby={surrounding}")
+                        f"seam={seam_jump[active_local]}, nearby={surrounding[active_local]}")
                 else:
                     self.assertLess(float(np.median(differences)), 8,
                                     f"Source-rule seam differs at scale {scale}: {differences}")
@@ -354,7 +455,7 @@ raise SystemExit(app.exec())
             path = os.path.join(directory, "world.awtp")
             self.assertTrue(window._write_project(path))
             loaded = load_project(path)
-            self.assertEqual(loaded.to_dict()["format_version"], 16)
+            self.assertEqual(loaded.to_dict()["format_version"], PROJECT_VERSION)
             self.assertEqual(loaded.material.biomes[0].noise, 0.65)
             window._open_project_file(path)
             window.material_panel.biome_list.setCurrentRow(0)
@@ -403,7 +504,7 @@ raise SystemExit(app.exec())
             path = os.path.join(directory, "world.awtp")
             self.assertTrue(window._write_project(path))
             project = load_project(path)
-            self.assertEqual(project.to_dict()["format_version"], 16)
+            self.assertEqual(project.to_dict()["format_version"], PROJECT_VERSION)
             self.assertEqual(project.params.collision_max_error_m, 0.75)
             self.assertEqual(project.params.collision_boundary_max_edge_m, 2.5)
             self.assertEqual(project.params.collision_max_triangles_per_tile, 4096)
@@ -540,6 +641,19 @@ raise SystemExit(app.exec())
         self.assertEqual(material.terrain_shader_version, "2.1.0")
         self.assertEqual(material.rules_digest(), rules)
         self.assertEqual(TerrainMaterial.from_dict(material.to_dict(None), None).terrain_shader_version, "2.1.0")
+
+        material = TerrainMaterial()
+        panel.set_material(material)
+        panel.auto_upgrade_shader.setChecked(True)
+        panel.surface_editor.normal_strength.setValue(0.65)
+        self.assertEqual(material.surface("grass").normal_strength, 0.65)
+        self.assertEqual(material.terrain_shader_version, "2.1.0")
+        panel.surface_editor.blend_softness.setValue(0.5)
+        self.assertEqual(material.surface("grass").blend_softness, 0.5)
+        self.assertEqual(material.terrain_shader_version, "2.2.0")
+        restored = TerrainMaterial.from_dict(material.to_dict(None), None)
+        self.assertEqual(restored.surface("grass").blend_softness, 0.5)
+        self.assertEqual(restored.terrain_shader_version, "2.2.0")
 
         future = TerrainMaterial()
         future.unknown_terrain_shader_settings = {"future": True}
@@ -903,6 +1017,99 @@ raise SystemExit(app.exec())
             self.assertFalse(viewer._extra_actors)
             self.assertEqual(MATERIAL_MODE, viewer.color.findText("Material"))
 
+    def test_detailed_terrain_preview_renders_triplanar_maps_and_rejects_anti_tiling(self):
+        import pyvista as pv
+        from PIL import Image
+        from awt.gui.viewer3d import DETAILED_MATERIAL_MODE, Viewer3D, load_tiles
+        from awt.material import Biome, BiomeSurface
+        from awt.pipeline import BuildParams, build, load_manifest
+
+        with tempfile.TemporaryDirectory() as directory:
+            y, x = np.indices((33, 33), dtype=np.float32)
+            heightmap = os.path.join(directory, "terrain.npy")
+            np.save(heightmap, (x * 0.75 + y * 0.55 + np.sin(x / 4.0) * 2.0).astype(np.float32))
+            grid_y, grid_x = np.indices((64, 64), dtype=np.uint16)
+            albedo = np.stack(((grid_x * 4) % 256, (grid_y * 4) % 256,
+                               ((grid_x + grid_y) * 2) % 256), axis=-1).astype(np.uint8)
+            normal = np.stack((128 + (np.sin(grid_x / 5.0) * 55).astype(np.int16),
+                               128 + (np.cos(grid_y / 6.0) * 45).astype(np.int16),
+                               np.full_like(grid_x, 245)), axis=-1).clip(0, 255).astype(np.uint8)
+            height = ((grid_x * 3 + grid_y * 2) % 256).astype(np.uint8)
+            albedo_path = os.path.join(directory, "albedo.png")
+            normal_path = os.path.join(directory, "normal.png")
+            height_path = os.path.join(directory, "height.png")
+            Image.fromarray(albedo).save(albedo_path)
+            Image.fromarray(normal).save(normal_path)
+            Image.fromarray(height).save(height_path)
+
+            material = TerrainMaterial()
+            material.biomes = [Biome("test", surfaces=[
+                BiomeSurface("grass"), BiomeSurface("rock"),
+            ], noise=0.8)]
+            material.height_blend_enabled = True
+            material.parallax_mode = "PARALLAX_OCCLUSION"
+            material.triplanar.scale = 1.5
+            material.triplanar.blend_power = 3
+            material.triplanar.offset = [0.17, -0.23]
+            for name in ("grass", "rock"):
+                surface = material.surface(name)
+                surface.albedo = albedo_path
+                surface.normal = normal_path
+                surface.height_map.path = height_path
+                surface.repeat_m = 8.0
+                surface.parallax_scale = 0.12
+
+            params = BuildParams(
+                input_path=heightmap, out_dir=os.path.join(directory, "build"),
+                tile_cells=32, max_errors_m=[0.1], spacing_m=1.0,
+            )
+            build(params, material)
+            manifest = load_manifest(params.out_dir)
+            viewer = Viewer3D()
+            self.addCleanup(viewer.shutdown)
+            viewer.resize(400, 400)
+            viewer.show()
+            self.app.processEvents()
+            viewer.set_manifest(manifest)
+            viewer._tiles = [(0, 0)]
+            viewer.color.blockSignals(True)
+            viewer.color.setCurrentIndex(DETAILED_MATERIAL_MODE)
+            viewer.color.blockSignals(False)
+            viewer._data = load_tiles(manifest, viewer._tiles, 0, detailed=True)
+
+            plotter = pv.Plotter(off_screen=True, window_size=(300, 300))
+            self.addCleanup(plotter.close)
+            plotter.set_background("black")
+
+            def render():
+                plotter.clear()
+                plotter.add_light(pv.Light(position=(36, -8, 70), focal_point=(16, 16, 15)))
+                for actor in [viewer._actor] + viewer._extra_actors:
+                    plotter.add_actor(actor, reset_camera=False)
+                plotter.camera_position = [(36, -8, 70), (16, 16, 15), (0, 1, 0)]
+                plotter.show(auto_close=False)
+                return plotter.screenshot(return_img=True).astype(int)
+
+            viewer.set_material(material)
+            self.assertIn("Detailed material configured", viewer.status.text())
+            uv_projection = render()
+            material.triplanar.enabled = True
+            viewer.set_material(material)
+            self.assertIn("Detailed material configured", viewer.status.text())
+            triplanar_projection = render()
+            self.assertGreater(
+                np.count_nonzero(np.abs(triplanar_projection - uv_projection) > 5), 100)
+
+            material.surface("grass").triplanar_scale = 2.0
+            viewer.set_material(material)
+            scaled_projection = render()
+            self.assertGreater(np.count_nonzero(np.abs(scaled_projection - triplanar_projection) > 5), 100)
+
+            material.anti_tiling.enabled = True
+            viewer.set_material(material)
+            self.assertIn("cannot be combined", viewer.status.text())
+            self.assertIsNone(viewer._actor)
+
     def test_collision_inspection_colors_faces_reports_hover_and_rejects_escaping_paths(self):
         import time
         from awt.gui.viewer3d import Viewer3D, load_collision_tiles
@@ -1184,6 +1391,27 @@ raise SystemExit(app.exec())
                                             texture_cache={}, texture_budget_bytes=63)
                 samples.assert_not_called()
 
+    def test_decoded_texture_budget_counts_allocations_without_a_shared_cache(self):
+        import pyvista as pv
+        from PIL import Image
+        from awt.gui.preview_shader import install_layered_preview
+
+        with tempfile.TemporaryDirectory() as directory:
+            height_path = os.path.join(directory, "height.png")
+            roughness_path = os.path.join(directory, "roughness.png")
+            Image.fromarray(np.array([[100, 200], [300, 400]], dtype=np.uint16)).save(height_path)
+            Image.new("L", (3, 2), 90).save(roughness_path)
+            surface = Surface("budget", height_map=MapSlot(height_path),
+                              roughness_map=MapSlot(roughness_path))
+            plotter = pv.Plotter(off_screen=True)
+            self.addCleanup(plotter.close)
+            actor = plotter.add_mesh(pv.Plane())
+
+            with self.assertRaisesRegex(ValueError, "decoded texture budget"):
+                install_layered_preview(actor, pv, [surface], [1], TerrainMaterial(),
+                                        height_blend=False, transition=0.2, strength=1, texture_units=8,
+                                        texture_budget_bytes=40)
+
     def test_control_map_preview_binds_linear_texture_weights(self):
         import pyvista as pv
         from vtkmodules.util.numpy_support import vtk_to_numpy
@@ -1269,6 +1497,380 @@ raise SystemExit(app.exec())
             self.assertGreater(np.count_nonzero(np.abs(enabled - baseline) > 10), 100)
             self.assertGreater(enabled[48, 48, 1], enabled[48, 48, 0])
             self.assertGreater(shared[48, 48, 1], shared[48, 48, 0])
+
+    def test_detail_maps_render_and_distance_fade_is_neutral_at_endpoints(self):
+        import pyvista as pv
+        from PIL import Image
+        from vtkmodules.vtkRenderingCore import vtkPolyDataMapper
+        from vtkmodules.vtkFiltersCore import vtkPolyDataTangents
+        from awt.gui.preview_shader import install_layered_preview
+
+        with tempfile.TemporaryDirectory() as directory:
+            white_path = os.path.join(directory, "detail-white.png")
+            green_path = os.path.join(directory, "detail-green.png")
+            normal_path = os.path.join(directory, "detail-normal.png")
+            base_normal_path = os.path.join(directory, "base-normal.png")
+            roughness_path = os.path.join(directory, "detail-roughness.png")
+            Image.new("RGB", (4, 4), (255, 255, 255)).save(white_path)
+            Image.new("RGB", (4, 4), (0, 255, 0)).save(green_path)
+            Image.new("RGB", (4, 4), (180, 128, 255)).save(normal_path)
+            Image.new("RGB", (4, 4), (230, 128, 204)).save(base_normal_path)
+            Image.new("L", (4, 4), 64).save(roughness_path)
+
+            def render(albedo_path=None, distance=1.0, fade=False, secondary=False,
+                       base_normal=False, normal_strength=1.0, triplanar=False):
+                plotter = pv.Plotter(off_screen=True, window_size=(96, 96))
+                plotter.set_background("black")
+                plotter.add_light(pv.Light(position=(0, 0, 5), focal_point=(0, 0, 0)))
+                mesh = pv.Plane(i_size=2, j_size=2, i_resolution=2, j_resolution=2)
+                if triplanar:
+                    mesh.rotate_x(35.0, inplace=True)
+                    mesh.rotate_y(25.0, inplace=True)
+                    mesh.point_data["testAssetPosition"] = np.asarray(mesh.points).copy()
+                mesh = mesh.triangulate()
+                tangents = vtkPolyDataTangents()
+                tangents.SetInputData(mesh)
+                tangents.Update()
+                mesh = pv.wrap(tangents.GetOutput())
+                actor = plotter.add_mesh(mesh, pbr=True, render=False)
+                mapper = vtkPolyDataMapper()
+                mapper.SetInputData(mesh)
+                mapper.ScalarVisibilityOff()
+                actor.SetMapper(mapper)
+                white = pv.numpy_to_texture(np.full((2, 2, 3), 255, dtype=np.uint8))
+                white.SetUseSRGBColorSpace(True)
+                actor.prop.SetTexture("albedoTex", white)
+                actor.prop.SetORMTexture(pv.numpy_to_texture(
+                    np.full((2, 2, 3), 255, dtype=np.uint8)))
+                actor.prop.SetNormalTexture(pv.numpy_to_texture(
+                    np.full((2, 2, 3), (128, 128, 255), dtype=np.uint8)))
+                material = TerrainMaterial(height_blend_enabled=False)
+                surface = Surface("detail")
+                if base_normal:
+                    surface.normal = base_normal_path
+                    surface.normal_strength = normal_strength
+                material.triplanar.enabled = triplanar
+                detail = surface.detail_maps
+                detail.albedo = albedo_path or white_path
+                detail.albedo_blend_mode = "LERP"
+                if secondary:
+                    detail.normal = normal_path
+                    detail.roughness = roughness_path
+                    detail.normal_strength = 0.5
+                    detail.roughness_strength = 0.4
+                if fade:
+                    detail.fade_start_distance = 1.0
+                    detail.fade_end_distance = 3.0
+                install_layered_preview(
+                    actor, pv, [surface], [1], material, height_blend=False,
+                    transition=0.2, strength=1, texture_units=8,
+                    asset_position_attribute="testAssetPosition" if triplanar else None,
+                    triplanar_tile_size_m=2.0 if triplanar else None)
+                plotter.camera_position = [(0, 0, distance), (0, 0, 0), (0, 1, 0)]
+                plotter.camera.parallel_projection = True
+                plotter.camera.parallel_scale = 1.5
+                plotter.show(auto_close=False)
+                result = plotter.screenshot(return_img=True).astype(int)
+                plotter.close()
+                return result
+
+            baseline = render(distance=1.0)
+            midpoint_baseline = render(distance=2.0)
+            far_baseline = render(distance=3.0)
+            neutral = render(white_path, distance=1.0, fade=True)
+            full = render(green_path, distance=1.0, fade=True)
+            midpoint = render(green_path, distance=2.0, fade=True)
+            faded = render(green_path, distance=3.0, fade=True, secondary=True)
+            full_secondary = render(green_path, distance=1.0, fade=True, secondary=True)
+            normal_full = render(base_normal=True)
+            normal_half = render(base_normal=True, normal_strength=0.5)
+            normal_flat = render(base_normal=True, normal_strength=0.0)
+            triplanar_full = render(base_normal=True, triplanar=True)
+            triplanar_half = render(base_normal=True, normal_strength=0.5, triplanar=True)
+            np.testing.assert_allclose(neutral, baseline, atol=2)
+            np.testing.assert_allclose(faded, far_baseline, atol=2)
+            np.testing.assert_allclose(normal_flat, baseline, atol=2)
+            full_error = int(np.abs(full - baseline).sum())
+            midpoint_error = int(np.abs(midpoint - midpoint_baseline).sum())
+            self.assertGreater(full_error, 1000)
+            self.assertGreater(midpoint_error, 100)
+            self.assertLess(midpoint_error, full_error)
+            self.assertGreater(full[48, 48, 1], full[48, 48, 0])
+            self.assertGreater(int(np.abs(full_secondary - baseline).sum()), 1000)
+            self.assertGreater(int(np.abs(normal_full - normal_half).sum()), 1000)
+            self.assertGreater(int(np.abs(triplanar_full - triplanar_half).sum()), 1000)
+
+    def test_layer_blend_softness_renders_final_weights_after_height_blending(self):
+        import pyvista as pv
+        from vtkmodules.vtkRenderingCore import vtkPolyDataMapper
+        from awt.gui.preview_shader import install_layered_preview
+        from awt.material import Surface, TerrainMaterial
+        from adm_blender.core.material_math import terrain_layer_blend_softness
+
+        def render(softness, weights=(0.25, 0.75)):
+            plotter = pv.Plotter(off_screen=True, window_size=(96, 96))
+            plotter.set_background("black")
+            mesh = pv.Plane(i_size=2, j_size=2, i_resolution=2, j_resolution=2).triangulate()
+            actor = plotter.add_mesh(mesh, pbr=True, render=False)
+            mapper = vtkPolyDataMapper()
+            mapper.SetInputData(mesh)
+            mapper.ScalarVisibilityOff()
+            actor.SetMapper(mapper)
+            white = pv.numpy_to_texture(np.full((2, 2, 3), 255, dtype=np.uint8))
+            white.SetUseSRGBColorSpace(True)
+            orm = pv.numpy_to_texture(np.full((2, 2, 3), 255, dtype=np.uint8))
+            orm.SetUseSRGBColorSpace(False)
+            actor.prop.SetTexture("albedoTex", white)
+            actor.prop.SetORMTexture(orm)
+            actor.prop.SetNormalTexture(pv.numpy_to_texture(
+                np.full((2, 2, 3), (128, 128, 255), dtype=np.uint8)))
+            actor.prop.SetEmissiveTexture(white)
+            actor.prop.SetEmissiveFactor(1, 1, 1)
+            material = TerrainMaterial(height_blend_enabled=False)
+            surfaces = [Surface("soil", color=[255, 0, 0]),
+                        Surface("grass", color=[0, 0, 255])]
+            for surface, value in zip(surfaces, softness):
+                surface.blend_softness = value
+            install_layered_preview(
+                actor, pv, surfaces, weights, material,
+                height_blend=False, transition=0.2, strength=1.0,
+                texture_units=8, blend_softness=[surface.blend_softness for surface in surfaces],
+                diagnostic=("final", 1))
+            plotter.add_light(pv.Light(position=(0, 0, 5), focal_point=(0, 0, 0)))
+            plotter.camera_position = [(0, 0, 5), (0, 0, 0), (0, 1, 0)]
+            plotter.camera.parallel_projection = True
+            plotter.camera.parallel_scale = 1.5
+            plotter.show(auto_close=False)
+            result = plotter.screenshot(return_img=True).astype(int)
+            plotter.close()
+            return result
+
+        linear = render((0.0, 0.0))
+        softened = render((0.0, 1.0))
+        self.assertGreater(int(np.abs(softened - linear).sum()), 1000)
+        self.assertGreater(softened[48, 48, 0], linear[48, 48, 0])
+        expected = terrain_layer_blend_softness((0.25, 0.75), (0.0, 1.0))
+        reference = render((0.0, 0.0), weights=(1.0 - expected[1], expected[1]))
+        np.testing.assert_allclose(softened, reference, atol=2)
+
+    def test_anti_tiling_preview_renders_distinct_deterministic_samples(self):
+        import pyvista as pv
+        from PIL import Image
+        from vtkmodules.vtkRenderingCore import vtkPolyDataMapper
+        from awt.gui.preview_shader import install_layered_preview
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "asymmetric-noise.png")
+            pixels = np.random.default_rng(20261128).integers(
+                0, 256, size=(32, 32, 3), dtype=np.uint8)
+            Image.fromarray(pixels).save(path)
+            normal_path = os.path.join(directory, "normal-noise.png")
+            normals = np.empty((32, 32, 3), dtype=np.uint8)
+            normals[..., 0] = np.tile(np.linspace(80, 176, 32, dtype=np.uint8), (32, 1))
+            normals[..., 1] = np.tile(np.linspace(176, 80, 32, dtype=np.uint8)[:, None], (1, 32))
+            normals[..., 2] = 240
+            Image.fromarray(normals).save(normal_path)
+            height_path = os.path.join(directory, "height-noise.png")
+            Image.fromarray(np.random.default_rng(7).integers(
+                0, 256, size=(32, 32), dtype=np.uint8)).save(height_path)
+            roughness_path = os.path.join(directory, "roughness-noise.png")
+            Image.fromarray(np.random.default_rng(8).integers(
+                0, 256, size=(32, 32), dtype=np.uint8)).save(roughness_path)
+
+            def render(seed, parallax_mode="NONE"):
+                plotter = pv.Plotter(off_screen=True, window_size=(96, 96))
+                plotter.set_background("black")
+                plotter.add_light(pv.Light(position=(0, 0, 5), focal_point=(0, 0, 0)))
+                mesh = pv.Plane(i_size=2, j_size=2, i_resolution=32, j_resolution=32)
+                actor = plotter.add_mesh(mesh, pbr=True, render=False)
+                mapper = vtkPolyDataMapper()
+                mapper.SetInputData(mesh)
+                mapper.ScalarVisibilityOff()
+                actor.SetMapper(mapper)
+                white = pv.numpy_to_texture(np.full((2, 2, 3), 255, dtype=np.uint8))
+                white.SetUseSRGBColorSpace(True)
+                actor.prop.SetTexture("albedoTex", white)
+                actor.prop.SetORMTexture(pv.numpy_to_texture(
+                    np.full((2, 2, 3), 255, dtype=np.uint8)))
+                surface = Surface(
+                    "test", albedo=path, normal=normal_path, repeat_m=3.0,
+                    height_map=MapSlot(height_path), roughness_map=MapSlot(roughness_path),
+                    parallax_scale=0.35)
+                install_layered_preview(
+                    actor, pv, [surface], [1], TerrainMaterial(
+                        parallax_mode=parallax_mode, parallax_min_steps=8,
+                        parallax_max_steps=16), height_blend=True,
+                    transition=0.2, strength=1, texture_units=16,
+                    anti_tiling_seed=seed, anti_tiling_cell_size=1.0)
+                plotter.camera_position = [(1.5, 0.8, 3.0), (0, 0, 0), (0, 0, 1)]
+                plotter.camera.parallel_projection = True
+                plotter.camera.parallel_scale = 1.5
+                plotter.show(auto_close=False)
+                result = plotter.screenshot(return_img=True).astype(np.int16)
+                plotter.close()
+                return result
+
+            first = render(37)
+            same_seed = render(37)
+            other_seed = render(38)
+            baseline = render(None)
+            parallax = render(37, "PARALLAX")
+            pom = render(37, "PARALLAX_OCCLUSION")
+            np.testing.assert_allclose(first, same_seed, atol=1)
+            self.assertGreater(np.count_nonzero(np.abs(first - baseline) > 8), 100)
+            self.assertGreater(np.count_nonzero(np.abs(first - other_seed) > 8), 100)
+            self.assertGreater(np.count_nonzero(np.abs(first - parallax) > 8), 100)
+            self.assertGreater(np.count_nonzero(np.abs(first - pom) > 8), 100)
+
+            plotter = pv.Plotter(off_screen=True)
+            self.addCleanup(plotter.close)
+            actor = plotter.add_mesh(pv.Plane())
+            with self.assertRaisesRegex(ValueError, "unsigned 32-bit"):
+                install_layered_preview(
+                    actor, pv, [Surface("test")], [1], TerrainMaterial(), height_blend=False,
+                    transition=0.2, strength=1, texture_units=8, anti_tiling_seed=-1)
+            with self.assertRaisesRegex(ValueError, "cell size"):
+                install_layered_preview(
+                    actor, pv, [Surface("test")], [1], TerrainMaterial(), height_blend=False,
+                    transition=0.2, strength=1, texture_units=8,
+                    anti_tiling_seed=1, anti_tiling_cell_size=0.0)
+            with self.assertRaisesRegex(ValueError, "signed 32-bit"):
+                install_layered_preview(
+                    actor, pv, [Surface("test")], [1], TerrainMaterial(), height_blend=False,
+                    transition=0.2, strength=1, texture_units=8, uv_scales=[1e6],
+                    anti_tiling_seed=1, anti_tiling_cell_size=1e-6)
+
+    def test_anti_tiling_uses_shared_source_coordinates_at_tile_seams(self):
+        import pyvista as pv
+        from PIL import Image
+        from vtkmodules.vtkRenderingCore import vtkPolyDataMapper
+        from awt.gui.preview_shader import install_layered_preview
+
+        with tempfile.TemporaryDirectory() as directory:
+            texture_path = os.path.join(directory, "seam-noise.png")
+            Image.fromarray(np.random.default_rng(42).integers(
+                0, 256, size=(32, 32, 3), dtype=np.uint8)).save(texture_path)
+
+            def render(shared_coordinates, parallel_scale):
+                plotter = pv.Plotter(off_screen=True, window_size=(128, 128))
+                plotter.set_background("black")
+                plotter.add_light(pv.Light(position=(0, 0, 4), focal_point=(0, 0, 0)))
+                surface = Surface("seam", albedo=texture_path, repeat_m=0.25)
+                for center_x in (-0.5, 0.5):
+                    mesh = pv.Plane(
+                        center=(center_x, 0, 0), i_size=1, j_size=1,
+                        i_resolution=32, j_resolution=32)
+                    mesh.active_texture_coordinates = np.column_stack((
+                        mesh.points[:, 0] - center_x + 0.5,
+                        mesh.points[:, 1] + 0.5,
+                    ))
+                    if shared_coordinates:
+                        mesh.point_data["source_position"] = np.column_stack((
+                            mesh.points[:, 0], np.zeros(len(mesh.points)), mesh.points[:, 1]))
+                    actor = plotter.add_mesh(mesh, pbr=True, render=False)
+                    mapper = vtkPolyDataMapper()
+                    mapper.SetInputData(mesh)
+                    mapper.ScalarVisibilityOff()
+                    actor.SetMapper(mapper)
+                    white = pv.numpy_to_texture(
+                        np.full((2, 2, 3), 255, dtype=np.uint8))
+                    white.SetUseSRGBColorSpace(True)
+                    actor.prop.SetTexture("albedoTex", white)
+                    actor.prop.SetORMTexture(pv.numpy_to_texture(
+                        np.full((2, 2, 3), 255, dtype=np.uint8)))
+                    install_layered_preview(
+                        actor, pv, [surface], [1], TerrainMaterial(), height_blend=False,
+                        transition=0.2, strength=1, texture_units=8, uv_scales=[4],
+                        anti_tiling_seed=37, anti_tiling_cell_size=0.7,
+                        anti_tiling_tile_size_m=1.0 if shared_coordinates else None,
+                        asset_position_attribute=("source_position"
+                                                  if shared_coordinates else None))
+                plotter.camera_position = [(0, 0, 4), (0, 0, 0), (0, 1, 0)]
+                plotter.camera.parallel_projection = True
+                plotter.camera.parallel_scale = parallel_scale
+                plotter.show(auto_close=False)
+                image = plotter.screenshot(return_img=True).astype(np.int16)
+                plotter.close()
+                return image
+
+            for parallel_scale in (1.1, 4.0):
+                with self.subTest(parallel_scale=parallel_scale):
+                    local = render(False, parallel_scale)
+                    shared = render(True, parallel_scale)
+                    local_edge = np.abs(
+                        local[:, 63].astype(np.int16) - local[:, 64].astype(np.int16))
+                    shared_edge = np.abs(
+                        shared[:, 63].astype(np.int16) - shared[:, 64].astype(np.int16))
+                    active = (local[:, 63].max(axis=1) > 16) & (local[:, 64].max(axis=1) > 16)
+                    self.assertGreater(np.count_nonzero(active), 8)
+                    self.assertLess(float(np.median(shared_edge[active])), 8.0)
+                    if parallel_scale == 1.1:
+                        self.assertGreater(float(np.median(local_edge[active])), 2.0)
+
+    def test_triplanar_uses_shared_source_coordinates_at_tile_seams(self):
+        import pyvista as pv
+        from PIL import Image
+        from vtkmodules.vtkRenderingCore import vtkPolyDataMapper
+        from awt.gui.preview_shader import install_layered_preview
+        from awt.material import TerrainTriplanarSettings
+
+        with tempfile.TemporaryDirectory() as directory:
+            texture_path = os.path.join(directory, "triplanar-seam.png")
+            wave = np.rint(
+                128 + 80 * np.sin(2 * math.pi * 4 * (np.arange(32) + 0.5) / 32)
+            ).astype(np.uint8)
+            pixels = np.broadcast_to(wave[None, :, None], (32, 32, 3))
+            Image.fromarray(pixels).save(texture_path)
+
+            def render(parallel_scale):
+                plotter = pv.Plotter(off_screen=True, window_size=(128, 128))
+                plotter.set_background("black")
+                plotter.add_light(pv.Light(position=(0, 0, 4), focal_point=(0, 0, 0)))
+                material = TerrainMaterial(
+                    triplanar=TerrainTriplanarSettings(enabled=True, scale=1.0))
+                surface = Surface("seam", albedo=texture_path, repeat_m=0.25)
+                for center_x in (-0.5, 0.5):
+                    mesh = pv.Plane(
+                        center=(0, 0, 0), i_size=1, j_size=1,
+                        i_resolution=32, j_resolution=32)
+                    mesh.active_texture_coordinates = np.column_stack((
+                        mesh.points[:, 0] + 0.5,
+                        mesh.points[:, 1] + 0.5,
+                    ))
+                    mesh.point_data["source_position"] = (
+                        mesh.points + np.array([center_x, 0.0, 0.0]))
+                    actor = plotter.add_mesh(mesh, pbr=True, render=False)
+                    actor.SetPosition(center_x, 0, 0)
+                    mapper = vtkPolyDataMapper()
+                    mapper.SetInputData(mesh)
+                    mapper.ScalarVisibilityOff()
+                    actor.SetMapper(mapper)
+                    white = pv.numpy_to_texture(
+                        np.full((2, 2, 3), 255, dtype=np.uint8))
+                    white.SetUseSRGBColorSpace(True)
+                    actor.prop.SetTexture("albedoTex", white)
+                    actor.prop.SetORMTexture(pv.numpy_to_texture(
+                        np.full((2, 2, 3), 255, dtype=np.uint8)))
+                    install_layered_preview(
+                        actor, pv, [surface], [1], material, height_blend=False,
+                        transition=0.2, strength=1, texture_units=8, uv_scales=[0.1],
+                        asset_position_attribute="source_position",
+                        triplanar_tile_size_m=1.0)
+                plotter.camera_position = [(0, 0, 4), (0, 0, 0), (0, 1, 0)]
+                plotter.camera.parallel_projection = True
+                plotter.camera.parallel_scale = parallel_scale
+                plotter.show(auto_close=False)
+                image = plotter.screenshot(return_img=True).astype(np.int16)
+                plotter.close()
+                return image
+
+            for parallel_scale in (1.1, 4.0):
+                with self.subTest(parallel_scale=parallel_scale):
+                    image = render(parallel_scale)
+                    edge = np.abs(image[:, 63].astype(np.int16) - image[:, 64].astype(np.int16))
+                    active = (image[:, 63].max(axis=1) > 16) & (image[:, 64].max(axis=1) > 16)
+                    self.assertGreater(np.count_nonzero(active), 8)
+                    self.assertLess(float(np.median(edge[active])), 8.0)
 
     def test_macro_color_is_sampled_independently_of_per_layer_parallax(self):
         import pyvista as pv
@@ -1593,6 +2195,9 @@ raise SystemExit(app.exec())
             display_weights / 12.92,
             ((display_weights + 0.055) / 1.055) ** 2.4,
         )
+        parity_output = os.environ.get("ADM_CONTROL_MAP_VTK_ARRAY")
+        if parity_output:
+            np.save(parity_output, minified_linear.astype(np.float32), allow_pickle=False)
         np.testing.assert_allclose(
             minified_linear,
             np.broadcast_to(filtering["expectedLinearAverage"][:2], minified_linear.shape),
@@ -2697,6 +3302,82 @@ raise SystemExit(app.exec())
         self.assertEqual(fixed.surfaces[1].height, Band(12.0, None, 4.0))
         wizard.reject()
 
+    def test_wizard_physical_assignments_survive_profile_changes(self):
+        material = TerrainMaterial()
+        physical = PhysicalMaterial("Packed ground", 0.65, 0.05)
+        material.physical_materials.append(physical)
+        wizard = TerrainSetupWizard(material, np.linspace(0, 100, 400).reshape(20, 20))
+        grass = wizard.working.surface("grass")
+        assignment = wizard.physical_page.assignments[grass.id]
+        assignment.setCurrentIndex(assignment.findData(physical.id))
+
+        wizard.select_profile("temperate")
+        wizard.select_profile("current")
+
+        self.assertEqual(wizard.working.surface("grass").physical_material_id, physical.id)
+        self.assertEqual([item.id for item in wizard.working.physical_materials], [physical.id])
+        wizard.reject()
+        self.assertEqual(material.surface("grass").physical_material_id, "")
+
+    def test_wizard_collision_settings_flow_to_main_window_only_when_accepted(self):
+        window = MainWindow()
+        self.addCleanup(window.close)
+        self.addCleanup(lambda: setattr(window, "_dirty", False))
+        window.hm = Heightmap(np.full((33, 33), 10.0, np.float32), "terrain.npy", 0.0)
+
+        class FakeWizard:
+            DialogCode = QDialog.DialogCode
+
+            def __init__(self, result, material, settings):
+                self.result = result
+                self._material = material
+                self._settings = settings
+
+            def exec(self):
+                return self.result
+
+            def material(self):
+                return self._material
+
+            def collision_settings(self):
+                return self._settings
+
+        result_material = TerrainMaterial()
+        accepted = FakeWizard(QDialog.DialogCode.Accepted, result_material, (0.75, 2.0, 32768))
+        with patch("awt.gui.main_window.TerrainSetupWizard", return_value=accepted):
+            window._terrain_setup()
+
+        self.assertEqual(window.collision_error.value(), 0.75)
+        self.assertEqual(window.collision_boundary_edge.value(), 2.0)
+        self.assertEqual(window.collision_triangles.value(), 32768)
+        self.assertIs(window._material(), result_material)
+        self.assertIs(window._material(), result_material)
+
+        rejected = FakeWizard(QDialog.DialogCode.Rejected, TerrainMaterial(), (3.0, 3.0, 20000))
+        with patch("awt.gui.main_window.TerrainSetupWizard", return_value=rejected):
+            window._terrain_setup()
+
+        self.assertEqual(window.collision_error.value(), 0.75)
+        self.assertEqual(window.collision_boundary_edge.value(), 2.0)
+        self.assertEqual(window.collision_triangles.value(), 32768)
+
+    def test_collision_setting_changes_show_rebuild_guidance(self):
+        window = MainWindow()
+        self.addCleanup(window.close)
+        self.addCleanup(lambda: setattr(window, "_dirty", False))
+        window.manifest = {
+            "params": {
+                "collision_max_error_m": 0.0,
+                "collision_boundary_max_edge_m": 4.0,
+                "collision_max_triangles_per_tile": 262144,
+            }
+        }
+        with patch("awt.gui.main_window.rules_outdated", return_value=False):
+            window.collision_error.setValue(1.0)
+
+        self.assertIn("Collision settings changed", window.rebuild_note.text())
+        self.assertIn("Rebuild before exporting", window.rebuild_note.text())
+
     def test_map_edits_surface_paint_and_road_point_height(self):
         window = MainWindow()
         self.addCleanup(window.close)
@@ -2776,6 +3457,20 @@ raise SystemExit(app.exec())
         editor = panel.surface_editor
         editor.physical_material.setCurrentIndex(editor.physical_material.findData(physical.id))
         self.assertEqual(material.surface("grass").physical_material_id, physical.id)
+
+    def test_surface_porosity_ui_edits_optional_descriptive_metadata(self):
+        panel = MaterialPanel()
+        self.addCleanup(panel.close)
+        material = TerrainMaterial()
+        panel.set_material(material)
+
+        panel.surface_editor.porosity.setValue(0.35)
+        panel.terrain_porosity_enabled.setChecked(True)
+
+        self.assertEqual(material.surface("grass").porosity, 0.35)
+        self.assertTrue(material.terrain_porosity_enabled)
+        self.assertIn("does not change rendering or physics",
+                      panel.terrain_porosity_enabled.toolTip())
 
     def test_removing_painted_surface_requires_confirmation(self):
         window = MainWindow()

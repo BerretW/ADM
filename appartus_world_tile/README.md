@@ -20,7 +20,9 @@ py -3 -m venv .venv
 .venv\Scripts\python -m pip install -e ".[gui]"
 .venv\Scripts\python -m awt gui [project.awtp, heightmap or manifest.json]
 .venv\Scripts\python -m awt build source\switz3.png -o out --spacing 2 --height-range 0 2500 --max-error 0.25 1 4 --save-project world.awtp
-.venv\Scripts\python -m awt build source\switz3.png -o out --collision-error 1.0 --collision-boundary-max-edge 4 --collision-max-triangles 262144
+.venv\Scripts\python -m awt build source\switz3.png -o out ^
+  --collision-error 1.0 --collision-boundary-max-edge 4 ^
+  --collision-max-triangles 262144 --save-project world.awtp
 .venv\Scripts\python -m awt export world.awtp                   :: only changed tiles
 .venv\Scripts\python -m awt export world.awtp --tiles x003_y001 x004_y001
 .venv\Scripts\python -m awt export world.awtp --all --build     :: rebuild, then write everything
@@ -50,8 +52,25 @@ is not transparency), resamples them over each tile, and normalizes each
 sample. Files are limited to 64 MiB and 4096 pixels per side. The project saves
 the image path and channel-to-surface IDs; keep the image available when you
 reopen or export the project. Set a nonzero Control Map resolution to use the
-mask in export and the Detailed material preview. External masks affect visual
-weights only; collision assignments still use authored physical surface data.
+mask in export and the Detailed material preview. Export uses the selected
+resolution per tile to build one shared world-space image for each stable
+four-surface palette. Tiles using the same palette reference identical image
+content and world coordinates, so their renderer-generated mip levels come
+from the same source. Each image is limited to 4096 pixels per side; reduce the
+per-tile resolution for larger worlds. External masks affect visual weights
+only; collision assignments still use authored physical surface data.
+
+### Preview terrain-wide triplanar projection
+
+To preview object-space triplanar projection, select **Detailed material** in
+the 3D viewer, then open the **ADM tiles** tab and enable **Triplanar**. Adjust
+**Scale**, **Blend power**, and **Offset X/Y** to tune the projection. Each
+surface also has a **Triplanar scale** control on the Material tab.
+
+These settings are saved in the project and terrain presets. They affect the
+Detailed preview only; ADM export and Blender do not yet support the
+terrain-wide triplanar extension. Triplanar preview cannot be combined with
+anti-tiling preview.
 
 For an existing `.venv`, rerun `.venv\Scripts\python -m pip install -e ".[gui]"`
 to update dependencies. The launcher installs them only when it creates `.venv`.
@@ -157,7 +176,9 @@ silent reduction in boundary detail.
 * **Material tab:** a surface library (albedo, tint, texture repeat in metres, metallic,
   roughness, AO and height maps with channel and invert, plus normal and emission maps) and
   optional height-blend/parallax settings, plus biomes that select and blend those surfaces.
-  Profile 2.1.0 is required to export AO, height, emission, height blending, or parallax.
+  Profile 2.1.0 is required to export AO, per-layer normal strength, height,
+  emission, height blending, or parallax.
+  Per-layer Blend Softness requires profile 2.2.0.
   Select it explicitly or enable **Automatically upgrade the legacy profile for advanced
   settings**. The checkbox applies only to the material open in the editor and resets when
   you load another material. The editor announces an upgrade; choosing the legacy profile
@@ -174,8 +195,10 @@ silent reduction in boundary detail.
   conflicting, packed, and unknown files before you apply the selected sets.
   **Terrain setup wizard** starts from current rules or a temperate, alpine, coastal/island or
   arid profile, then lets you edit each biome's height/slope limits and choose albedo images
-  for its shared surfaces. **Save preset** copies the material setup and its textures into the
-  AWT user-data folder; **Load preset** restores it. Presets do not include map-specific paint.
+  for its shared surfaces. The wizard also lets you create physical materials, assign them to
+  surfaces, and set collision build detail. It explains when you must rebuild tiles before
+  exporting colliders. **Save preset** copies the material setup and its textures into the AWT
+  user-data folder; **Load preset** restores it. Presets do not include map-specific paint.
   Texture pickers show source dimensions, format, bit depth, color-space metadata, mip count,
   and whether the file is external. GPU sources show the mip payload size; authoring images
   show an uncompressed RGBA base-level estimate rather than a promised export allocation.
@@ -208,6 +231,29 @@ silent reduction in boundary detail.
   texture units cannot accommodate the selected maps. Scalar maps with matching dimensions
   share a floating-point texture without resampling; maps with different dimensions retain
   separate textures. The preview does not modify the source files.
+
+### Set up physical colliders
+
+Use the Terrain setup wizard to configure physical surface assignments and collision
+geometry:
+
+1. On the **Material** tab, open **Terrain setup wizard…**. On **Assign physical
+   materials**, select **Manage physical materials...** and add a material such as
+   **Ground** with the **Ground** ADM profile, friction `0.6`, and restitution `0`.
+2. Assign **Ground** to a visual surface such as **grass**. The collision mesh uses the
+   physical material linked to the dominant visual surface. To override an area, use
+   **Paint kind: Physical** on the **Map** tab; physical paint overrides automatic links.
+3. On **Build collision meshes**, set **Collision error** to `1.0 m`, **Physical-boundary
+   edge** to `4 m`, and **Triangles per tile** to `262144`. A collision error of `0` disables
+   collision generation.
+4. Click **Apply setup**, then **Build tiles**. Confirm that the build report includes a
+   **Collision** summary before you select **Export all**.
+
+ADM export writes collision geometry from the most recent tile build; it does not generate
+that geometry itself. Rebuild after you change collision settings. The **Start** section
+also shows the command-line build options. Use `--save-project` to store collision settings
+in the `.awtp` project.
+
 * **Export tab:** ADM folder, LOD switch distance, embed or share textures, validation,
   **Export changed / Export selected / Export all**. Tiles that are new or changed since the
   last export get a red corner on the map.
@@ -333,9 +379,10 @@ adm/
   doubles that distance. A single LOD is written as a plain mesh.
 * Material profile defaults to `adm.terrain.four_layer@2.0.0`. Choose
   `adm.terrain.four_layer@2.1.0` in **Terrain shader settings** to export AO, height, emission,
-  height blending, or parallax, or enable automatic upgrade in the material editor.
-  Profile 2.0.0 remains unchanged; if you author advanced settings without selecting or
-  upgrading to 2.1.0, export stops with an explicit error. Surface weights are per-vertex
+  height blending, or parallax. Choose profile `2.2.0` to export per-layer
+  Blend Softness, or enable automatic upgrade in the material editor.
+  Profiles 2.0.0 and 2.1.0 remain unchanged; export reports an error when the
+  selected profile does not support an authored setting. Surface weights are per-vertex
   `COLOR_1`; each primitive uses up to four surfaces. A tile using more than four surfaces is
   split across multiple primitives/materials. Each material includes layer albedo, base color,
   metallic and roughness factors and maps, normal, and UV scale. Profile 2.1.0 also includes

@@ -1,0 +1,37 @@
+{
+  "extension": "ADM_terrain_layer_blend_softness_v1",
+  "version": "1.0.0",
+  "tolerance": 1e-12,
+  "vectors": [
+    {
+      "name": "equal full softness",
+      "weights": [0.25, 0.75],
+      "softnesses": [1.0, 1.0],
+      "expected": [0.36602540378443865, 0.6339745962155614]
+    },
+    {
+      "name": "different per-layer softness",
+      "weights": [0.25, 0.75],
+      "softnesses": [0.0, 1.0],
+      "expected": [0.2240092377397959, 0.7759907622602041]
+    },
+    {
+      "name": "zero weight remains zero",
+      "weights": [0.0, 0.4, 0.6],
+      "softnesses": [1.0, 0.5, 0.25],
+      "expected": [0.0, 0.4496215288867446, 0.5503784711132553]
+    },
+    {
+      "name": "one hot input remains one hot",
+      "weights": [0.0, 1.0, 0.0],
+      "softnesses": [1.0, 0.5, 0.25],
+      "expected": [0.0, 1.0, 0.0]
+    },
+    {
+      "name": "zero softness preserves normalized input",
+      "weights": [0.1, 0.3, 0.6],
+      "softnesses": [0.0, 0.0, 0.0],
+      "expected": [0.1, 0.3, 0.6]
+    }
+  ]
+}

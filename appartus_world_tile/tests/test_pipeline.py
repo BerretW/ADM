@@ -13,7 +13,7 @@ from awt.adm_export import export_tiles
 from awt.material import PAINT_AUTO, Band, Biome, BiomeSurface, PhysicalMaterial, TerrainMaterial, default_biomes
 from awt.pipeline import BuildParams, build, load_manifest
 from awt.ply import read_ply, weight_fields
-from awt.project import load_project
+from awt.project import PROJECT_VERSION, Project, load_project
 from awt.roads import Road, rasterize, segments
 from awt.texturing import (compile_rules, load_external_control_map, quantize,
                            rasterize_control_map, rasterize_external_control_map, surface_weights)
@@ -226,6 +226,40 @@ class PipelineTest(unittest.TestCase):
         material.biomes[0].noise = 0
         self.assertTrue(np.array_equal(baseline, sample()))
         self.assertEqual(material.rules_digest(), original_digest)
+
+    def test_triplanar_settings_round_trip_and_reject_invalid_values(self):
+        project = Project.new()
+        project.material.triplanar.enabled = True
+        project.material.triplanar.scale = 2.5
+        project.material.triplanar.blend_power = 3
+        project.material.triplanar.offset = [0.25, -0.5]
+        project.material.surface("grass").triplanar_scale = 1.75
+
+        encoded = project.to_dict()
+        restored = Project.from_dict(encoded)
+
+        self.assertEqual(encoded["format_version"], PROJECT_VERSION)
+        self.assertTrue(restored.material.triplanar.enabled)
+        self.assertEqual(restored.material.triplanar.scale, 2.5)
+        self.assertEqual(restored.material.triplanar.blend_power, 3)
+        self.assertEqual(restored.material.triplanar.offset, [0.25, -0.5])
+        self.assertEqual(restored.material.surface("grass").triplanar_scale, 1.75)
+        self.assertFalse(TerrainMaterial.from_dict({"surfaces": []}, None).triplanar.enabled)
+        export_fingerprint = project.material.fingerprint(64)
+        project.material.triplanar.enabled = False
+        project.material.triplanar.scale = 0.25
+        project.material.surface("grass").triplanar_scale = 2.5
+        self.assertEqual(project.material.fingerprint(64), export_fingerprint)
+
+        invalid_settings = project.material.to_dict(None)
+        invalid_settings["triplanar"]["blend_power"] = 0
+        with self.assertRaisesRegex(ValueError, "blend power"):
+            TerrainMaterial.from_dict(invalid_settings, None)
+
+        invalid_surface = project.material.to_dict(None)
+        invalid_surface["surfaces"][0]["triplanar_scale"] = 0
+        with self.assertRaisesRegex(ValueError, "triplanar scale"):
+            TerrainMaterial.from_dict(invalid_surface, None)
 
     def test_noise_preserves_painted_surface_and_single_surface_biome(self):
         data = np.zeros((33, 33), np.float32)

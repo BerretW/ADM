@@ -27,6 +27,7 @@ MATERIAL_MACRO_COLOR_DATA = "_adm_terrain_macro_color_json"
 MATERIAL_MACRO_COLOR_SAMPLER = "_adm_terrain_macro_color_sampler_json"
 MATERIAL_MACRO_NORMAL_DATA = "_adm_terrain_macro_normal_json"
 MATERIAL_MACRO_NORMAL_SAMPLER = "_adm_terrain_macro_normal_sampler_json"
+MATERIAL_TERRAIN_DETAIL_DATA = "_adm_terrain_detail_maps_json"
 MATERIAL_UNKNOWN_EXTENSIONS = "_adm_unknown_material_extensions_json"
 MATERIAL_TERRAIN_SURFACE = "_adm_terrain_surface_json"
 MATERIAL_UNKNOWN_SHADER = "_adm_unknown_shader_json"
@@ -498,7 +499,7 @@ class MaterialExporter:
         self.images.append({"bufferView": view, "mimeType": mime, "name": name})
         return len(self.images) - 1
 
-    def _add_image(self, key, name, image=None, color_role=False, pixels=None):
+    def _add_image(self, key, name, image=None, color_role=False, pixels=None, compression_override=None):
         """Embed one image; returns ``(source, fallbackSource or None)`` image indices."""
         if key in self._img_cache:
             return self._img_cache[key]
@@ -506,6 +507,14 @@ class MaterialExporter:
         preserved = (_preserved_gpu_source(image, color_role, self.warn)
                      if pixels is None and image is not None and self.image_format in ("PRESERVE", "AUTO")
                      else None)
+        if preserved is not None and compression_override is not None:
+            preserved_kind = gputex.parse(preserved[0], preserved[1], strict=True)["kind"]
+            allowed = {
+                "BC5": ("BC5",),
+                "R8": ("R8",),
+            }.get(compression_override, (compression_override,))
+            if preserved_kind not in allowed:
+                preserved = None
         if preserved is not None:
             blob, mime = preserved
             primary = self._add_blob(name, blob, mime)
@@ -519,11 +528,12 @@ class MaterialExporter:
             entry = (primary, fallback)
         elif gpu_mime:
             px = pixels if pixels is not None else self._pixels(image, color_role)
+            compression = compression_override or self.gpu_compression
             high_precision = image is not None and _has_16bit_source(image)
             scalar_r16 = (high_precision and pixels is None and not color_role
-                          and self.gpu_compression == "AUTO"
+                          and compression == "AUTO"
                           and np.all(px[..., 1:3] == 0) and np.all(px[..., 3] == 1))
-            if high_precision and self.gpu_compression == "AUTO" and not scalar_r16:
+            if high_precision and compression == "AUTO" and not scalar_r16:
                 self.warn(f"image '{name}': automatic GPU export retains a 16-bit PNG because "
                           "R16 cannot represent all source channels")
                 png, png_mime = self._encode_image_bytes(image, color_role)
@@ -539,7 +549,7 @@ class MaterialExporter:
                     self.warn(f"image '{name}': GPU export converts 16-bit samples to 8-bit; "
                               "the PNG fallback retains 16-bit precision")
                 rgba = self._to_u8(px)
-                blob, kind = gputex.encode(rgba, gpu_mime, self.gpu_compression, color_role, self.gpu_mipmaps)
+                blob, kind = gputex.encode(rgba, gpu_mime, compression, color_role, self.gpu_mipmaps)
             primary = self._add_blob(name, blob, gpu_mime)
             if kind == "BC5":
                 self._bc5_images[primary] = (blob, gpu_mime)
@@ -587,6 +597,19 @@ class MaterialExporter:
             self._sampler_cache[key] = len(self.samplers) - 1
         return self._sampler_cache[key]
 
+    def _preserved_sampler_index(self, sampler):
+        if sampler is None:
+            return None
+        if not isinstance(sampler, dict):
+            raise ValueError("invalid texture sampler")
+        key = ("preserved", json.dumps(sampler, sort_keys=True, ensure_ascii=False))
+        if key not in self._sampler_cache:
+            self.samplers.append(sampler)
+            self._sampler_cache[key] = len(self.samplers) - 1
+        if isinstance(sampler.get("extensions"), dict):
+            self.extensions_used.update(sampler["extensions"])
+        return self._sampler_cache[key]
+
     def _texture(self, entry, sampler):
         key = (entry, sampler)
         if key not in self._tex_cache:
@@ -599,8 +622,12 @@ class MaterialExporter:
             self._tex_cache[key] = len(self.textures) - 1
         return self._tex_cache[key]
 
-    def texture_from_image(self, image, color_role):
-        entry = self._add_image(self._image_key(image, color_role), image.name, image, color_role)
+    def texture_from_image(self, image, color_role, compression_override=None):
+        key = self._image_key(image, color_role)
+        if compression_override is not None:
+            key += (compression_override,)
+        entry = self._add_image(
+            key, image.name, image, color_role, compression_override=compression_override)
         return self._texture(entry, None)
 
     def texture_from_palette(self, image):
@@ -695,22 +722,19 @@ class MaterialExporter:
             texture = self.textures[normal["index"]]
             bc5 = self._bc5_images.get(texture["source"])
             if bc5 is not None:
-                used_elsewhere = any(
-                    isinstance(value, dict) and isinstance(value.get("index"), int)
-                    and 0 <= value["index"] < len(self.textures)
-                    and self._bc5_images.get(self.textures[value["index"]]["source"]) == bc5
-                    for value in out.get("shaderParameters", {}).values()
-                )
-                if used_elsewhere:
+                texture_extensions = texture.setdefault("extensions", {})
+                if K.TEXTURE_ROLE_FALLBACK_EXT not in texture_extensions:
                     blob, mime = bc5
                     rgba = gputex.decode(blob, mime, strict=True)[0].astype(np.float32) / 255.0
                     rgb = gputex.reconstruct_bc5_normal(rgba)
                     png, png_mime = self._encode_pixels(rgb)
                     image = self._add_blob(mat.name + "_pbr_normal", png, png_mime)
-                    normal["index"] = self._texture((image, None), texture.get("sampler"))
-                else:
-                    self.warn(f"material '{mat.name}': core PBR normal uses BC5; portable readers without "
-                              "BC5 normal reconstruction may display its two-channel fallback incorrectly")
+                    texture_extensions[K.TEXTURE_ROLE_FALLBACK_EXT] = {
+                        "version": "1.0.0",
+                        "fallbacks": [{"role": "CORE_PBR_NORMAL", "source": image}],
+                    }
+                    self.extensions_used.add(K.TEXTURE_ROLE_FALLBACK_EXT)
+                    self.extensions_required.add(K.TEXTURE_ROLE_FALLBACK_EXT)
         if MATERIAL_UNKNOWN_EXTENSIONS in mat:
             try:
                 unknown = json.loads(mat[MATERIAL_UNKNOWN_EXTENSIONS])
@@ -726,8 +750,31 @@ class MaterialExporter:
                           "but their internal references cannot be remapped")
         macro_color_active = (MATERIAL_MACRO_COLOR_DATA in mat or mat.adm.macro_color_enabled)
         macro_normal_active = (MATERIAL_MACRO_NORMAL_DATA in mat or mat.adm.macro_normal_enabled)
+        normal_strength_active = mat.adm.terrain_layer_normal_strength_enabled
+        blend_softness_active = mat.adm.terrain_layer_blend_softness_enabled
+        porosity_active = mat.adm.terrain_layer_porosity_enabled
+        detail_active = (
+            MATERIAL_TERRAIN_DETAIL_DATA in mat or
+            any(getattr(layer, f"{role}_image") is not None
+                for layer in mat.adm.terrain_detail_layers
+                for role in ("albedo", "normal", "roughness"))
+        )
+        if detail_active and mat.adm.shader_key() not in K.TERRAIN_CONTROL_MAP_PROFILES:
+            raise ShaderExportError(
+                f"material '{mat.name}': Terrain Detail Maps require a registered four-layer terrain profile")
+        if normal_strength_active and mat.adm.shader_key() not in K.TERRAIN_CONTROL_MAP_PROFILES:
+            raise ShaderExportError(
+                f"material '{mat.name}': per-layer Normal Strength requires a registered four-layer terrain profile")
+        if blend_softness_active and mat.adm.shader_key() not in K.TERRAIN_BLEND_SOFTNESS_PROFILES:
+            raise ShaderExportError(
+                f"material '{mat.name}': per-layer Blend Softness requires "
+                "adm.terrain.four_layer@2.2.0")
+        if porosity_active and mat.adm.shader_key() not in K.TERRAIN_CONTROL_MAP_PROFILES:
+            raise ShaderExportError(
+                f"material '{mat.name}': per-layer Porosity requires a registered four-layer terrain profile")
         if (MATERIAL_TERRAIN_SURFACE in mat or mat.adm.control_map_enabled
-                or macro_color_active or macro_normal_active):
+                or macro_color_active or macro_normal_active or detail_active
+                or normal_strength_active or blend_softness_active or porosity_active):
             try:
                 terrain_surface = json.loads(mat.get(MATERIAL_TERRAIN_SURFACE, '{"version":"1.0.0"}'))
                 if not isinstance(terrain_surface, dict):
@@ -747,6 +794,18 @@ class MaterialExporter:
                         raise ValueError("Macro Color requires four terrain surface IDs")
                     terrain_surface["version"] = "1.0.0"
                     terrain_surface["surfaceIds"] = surface_ids
+                elif detail_active:
+                    authored_ids = [layer.surface_id for layer in mat.adm.terrain_detail_layers]
+                    surface_ids = authored_ids if len(authored_ids) == 4 and all(authored_ids) \
+                        else terrain_surface.get("surfaceIds")
+                    if not isinstance(surface_ids, list) or len(surface_ids) != 4:
+                        raise ValueError("Terrain Detail Maps require four terrain surface IDs")
+                    terrain_surface["version"] = "1.0.0"
+                    terrain_surface["surfaceIds"] = surface_ids
+                elif normal_strength_active:
+                    surface_ids = terrain_surface.get("surfaceIds")
+                    if not isinstance(surface_ids, list) or len(surface_ids) != 4:
+                        raise ValueError("per-layer Normal Strength requires four terrain surface IDs")
             except (TypeError, ValueError) as exc:
                 raise ShaderExportError(
                     f"material '{mat.name}': cannot preserve terrain surface identities: {exc}") from exc
@@ -927,6 +986,132 @@ class MaterialExporter:
             for preserved in (macro_normal, texture_ref, sampler):
                 if preserved and preserved.get("extensions"):
                     self.extensions_used.update(preserved["extensions"])
+        if detail_active:
+            props = mat.adm
+            surface_ids = terrain_surface.get("surfaceIds")
+            if (not isinstance(surface_ids, list) or len(surface_ids) != 4
+                    or len(props.terrain_detail_layers) != 4):
+                raise ShaderExportError(
+                    f"material '{mat.name}': Terrain Detail Maps require four ordered terrain layers")
+            layer_maps = []
+            has_detail_map = False
+            for index, layer in enumerate(props.terrain_detail_layers):
+                if layer.surface_id and layer.surface_id != surface_ids[index]:
+                    raise ShaderExportError(
+                        f"material '{mat.name}': Terrain Detail Maps layer {index + 1} "
+                        "does not match its stable surface ID")
+                layer_data = {"surfaceId": surface_ids[index]}
+                for role in ("albedo", "normal", "roughness"):
+                    image = getattr(layer, f"{role}_image")
+                    if image is None:
+                        continue
+                    has_detail_map = True
+                    color_role = role == "albedo"
+                    compression = {"normal": "BC5", "roughness": "R8"}.get(role)
+                    key = self._image_key(image, color_role)
+                    if compression is not None:
+                        key += (compression,)
+                    image_entry = self._add_image(
+                        key, image.name, image, color_role, compression_override=compression)
+                    try:
+                        sampler = json.loads(getattr(layer, f"{role}_sampler_json") or "null")
+                        sampler_index = self._preserved_sampler_index(sampler)
+                    except (TypeError, ValueError) as exc:
+                        raise ShaderExportError(
+                            f"material '{mat.name}': invalid Terrain Detail Maps {role} sampler: {exc}") from exc
+                    texture_ref = {"index": self._texture(image_entry, sampler_index)}
+                    tex_coord = int(getattr(layer, f"{role}_tex_coord"))
+                    if tex_coord:
+                        texture_ref["texCoord"] = tex_coord
+                    layer_data[role] = {
+                        "texture": texture_ref,
+                        "scale": list(getattr(layer, f"{role}_scale")),
+                        "offset": list(getattr(layer, f"{role}_offset")),
+                        "strength": float(getattr(layer, f"{role}_strength")),
+                    }
+                    if role == "normal":
+                        layer_data[role]["blendMode"] = "RNM"
+                    else:
+                        layer_data[role]["blendMode"] = getattr(layer, f"{role}_blend_mode")
+                if layer.fade_enabled:
+                    start = float(layer.fade_start_distance)
+                    end = float(layer.fade_end_distance)
+                    if not 0.0 <= start < end <= 1e9:
+                        raise ShaderExportError(
+                            f"material '{mat.name}': Terrain Detail Maps layer {index + 1} "
+                            "fade must satisfy 0 <= start < end <= 1e9")
+                    layer_data["fade"] = {"startDistance": start, "endDistance": end}
+                layer_maps.append(layer_data)
+            if not has_detail_map:
+                raise ShaderExportError(
+                    f"material '{mat.name}': Terrain Detail Maps need at least one assigned texture")
+            detail_data = {
+                "version": "1.0.0",
+                "surfaceIds": list(surface_ids),
+                "layerMaps": layer_maps,
+            }
+            out.setdefault("extensions", {})[K.TERRAIN_DETAIL_MAPS_EXT] = detail_data
+            self.extensions_used.add(K.TERRAIN_DETAIL_MAPS_EXT)
+            self.extensions_required.add(K.TERRAIN_DETAIL_MAPS_EXT)
+        if normal_strength_active:
+            surface_ids = terrain_surface.get("surfaceIds")
+            strengths = [float(value) for value in mat.adm.terrain_layer_normal_strengths]
+            if (not isinstance(surface_ids, list) or len(surface_ids) != 4
+                    or any(not isinstance(value, str) or not value for value in surface_ids)
+                    or len(set(surface_ids)) != 4):
+                raise ShaderExportError(
+                    f"material '{mat.name}': per-layer Normal Strength requires four unique stable surface IDs")
+            if any(not 0.0 <= value <= 1.0 for value in strengths):
+                raise ShaderExportError(
+                    f"material '{mat.name}': per-layer Normal Strength values must be in [0,1]")
+            normal_strength_data = {
+                "version": "1.0.0",
+                "surfaceIds": list(surface_ids),
+                "normalStrengths": strengths,
+            }
+            out.setdefault("extensions", {})[
+                K.TERRAIN_LAYER_NORMAL_STRENGTH_EXT
+            ] = normal_strength_data
+            self.extensions_used.add(K.TERRAIN_LAYER_NORMAL_STRENGTH_EXT)
+            self.extensions_required.add(K.TERRAIN_LAYER_NORMAL_STRENGTH_EXT)
+        if blend_softness_active:
+            surface_ids = terrain_surface.get("surfaceIds")
+            softnesses = [float(value) for value in mat.adm.terrain_layer_blend_softnesses]
+            if (not isinstance(surface_ids, list) or len(surface_ids) != 4
+                    or any(not isinstance(value, str) or not value for value in surface_ids)
+                    or len(set(surface_ids)) != 4):
+                raise ShaderExportError(
+                    f"material '{mat.name}': per-layer Blend Softness requires four unique stable surface IDs")
+            if any(not 0.0 <= value <= 1.0 for value in softnesses):
+                raise ShaderExportError(
+                    f"material '{mat.name}': per-layer Blend Softness values must be in [0,1]")
+            out.setdefault("extensions", {})[
+                K.TERRAIN_LAYER_BLEND_SOFTNESS_EXT
+            ] = {
+                "version": "1.0.0",
+                "surfaceIds": list(surface_ids),
+                "softnesses": softnesses,
+            }
+            self.extensions_used.add(K.TERRAIN_LAYER_BLEND_SOFTNESS_EXT)
+            self.extensions_required.add(K.TERRAIN_LAYER_BLEND_SOFTNESS_EXT)
+        if porosity_active:
+            surface_ids = terrain_surface.get("surfaceIds")
+            porosities = [float(value) for value in mat.adm.terrain_layer_porosities]
+            if (not isinstance(surface_ids, list) or not 1 <= len(surface_ids) <= 4
+                    or any(not isinstance(value, str) or not value for value in surface_ids)
+                    or len(set(surface_ids)) != len(surface_ids)):
+                raise ShaderExportError(
+                    f"material '{mat.name}': per-layer Porosity requires one to four unique stable surface IDs")
+            porosities = porosities[:len(surface_ids)]
+            if any(not 0.0 <= value <= 1.0 for value in porosities):
+                raise ShaderExportError(
+                    f"material '{mat.name}': per-layer Porosity values must be in [0,1]")
+            out.setdefault("extensions", {})[K.TERRAIN_LAYER_POROSITY_EXT] = {
+                "version": "1.0.0",
+                "surfaceIds": list(surface_ids),
+                "porosities": porosities,
+            }
+            self.extensions_used.add(K.TERRAIN_LAYER_POROSITY_EXT)
         if self.vertex_controls:
             p = mat.adm
             vc = {"parameters": {
@@ -1875,6 +2060,63 @@ def build_material(m, resolve_texture, resolve_normal_texture):
                 "Blender uses one wrap mode for both texture axes"
             )
         props.macro_normal_enabled = True
+    detail_maps = (m.get("extensions") or {}).get(K.TERRAIN_DETAIL_MAPS_EXT)
+    if detail_maps is not None:
+        props = mat.adm
+        props.terrain_detail_layers.clear()
+        for raw_layer in detail_maps["layerMaps"]:
+            layer = props.terrain_detail_layers.add()
+            layer.surface_id = raw_layer["surfaceId"]
+            for role in ("albedo", "normal", "roughness"):
+                map_data = raw_layer.get(role)
+                if map_data is None:
+                    continue
+                resolver = resolve_normal_texture if role == "normal" else resolve_texture
+                image, sampler = resolver(map_data["texture"])
+                if image is None:
+                    missing_textures.append(map_data["texture"])
+                setattr(layer, f"{role}_image", image)
+                setattr(layer, f"{role}_sampler_json",
+                        json.dumps(sampler, ensure_ascii=False, allow_nan=False))
+                setattr(layer, f"{role}_tex_coord", map_data["texture"].get("texCoord", 0))
+                setattr(layer, f"{role}_scale", map_data.get("scale", [1.0, 1.0]))
+                setattr(layer, f"{role}_offset", map_data.get("offset", [0.0, 0.0]))
+                setattr(layer, f"{role}_strength", map_data.get("strength", 1.0))
+                if role != "normal":
+                    setattr(layer, f"{role}_blend_mode",
+                            map_data.get("blendMode", "MULTIPLY"))
+            fade = raw_layer.get("fade")
+            if fade is not None:
+                layer.fade_enabled = True
+                layer.fade_start_distance = fade["startDistance"]
+                layer.fade_end_distance = fade["endDistance"]
+        mat[MATERIAL_TERRAIN_DETAIL_DATA] = json.dumps(
+            detail_maps, ensure_ascii=False, allow_nan=False)
+        props.terrain_detail_preview_enabled = True
+
+    normal_strength = (m.get("extensions") or {}).get(
+        K.TERRAIN_LAYER_NORMAL_STRENGTH_EXT
+    )
+    if normal_strength is not None:
+        props = mat.adm
+        props.terrain_layer_normal_strengths = tuple(normal_strength["normalStrengths"])
+        props.terrain_layer_normal_strength_enabled = True
+
+    blend_softness = (m.get("extensions") or {}).get(
+        K.TERRAIN_LAYER_BLEND_SOFTNESS_EXT
+    )
+    if blend_softness is not None:
+        props = mat.adm
+        props.terrain_layer_blend_softnesses = tuple(blend_softness["softnesses"])
+        props.terrain_layer_blend_softness_enabled = True
+
+    porosity = (m.get("extensions") or {}).get(K.TERRAIN_LAYER_POROSITY_EXT)
+    if porosity is not None:
+        props = mat.adm
+        values = list(porosity["porosities"])
+        props.terrain_layer_porosities = tuple(values + [0.0] * (4 - len(values)))
+        props.terrain_layer_porosity_enabled = True
+
     def _resolve_texture(ref):
         image, sampler = resolve_texture(ref)
         if image is None:

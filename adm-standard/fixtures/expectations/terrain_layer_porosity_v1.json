@@ -1,0 +1,18 @@
+{
+  "extension": "ADM_terrain_layer_porosity_v1",
+  "version": "1.0.0",
+  "cases": [
+    {
+      "name": "ordered mixed values",
+      "surfaceIds": ["soil", "grass", "stone", "snow"],
+      "porosities": [0.0, 0.35, 0.6, 1.0],
+      "expected": [0.0, 0.35, 0.6, 1.0]
+    },
+    {
+      "name": "single local layer",
+      "surfaceIds": ["soil"],
+      "porosities": [0.42],
+      "expected": [0.42]
+    }
+  ]
+}

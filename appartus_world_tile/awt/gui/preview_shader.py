@@ -184,6 +184,7 @@ def install_parallax(actor, pv, surface, material):
         raise ValueError(f"Unknown parallax mode: {material.parallax_mode}")
     if not 1 <= material.parallax_min_steps <= material.parallax_max_steps <= 256:
         raise ValueError("POM steps must satisfy 1 <= minimum <= maximum <= 256")
+    material.triplanar.validate()
     height = pv.Texture(_height_samples(surface.height_map))
     height.repeat = True
     height.interpolate = True
@@ -206,6 +207,106 @@ def install_parallax(actor, pv, surface, material):
             f"textureGrad({name}, admUv, admDx, admDy)", True,
         )
     return True
+
+
+_ANTI_TILING_FUNCTIONS = """
+struct ADM_anti_tap {
+    vec2 uv;
+    vec2 dx;
+    vec2 dy;
+    float weight;
+    mat2 transform;
+};
+uint admAntiHash(uvec2 cell, uint seed) {
+    uint h = uint(cell.x) * 0x9E3779B1u;
+    h ^= uint(cell.y) * 0x85EBCA77u;
+    h ^= seed;
+    h ^= h >> 16;
+    h *= 0x7FEB352Du;
+    h ^= h >> 15;
+    h *= 0x846CA68Bu;
+    return h ^ (h >> 16);
+}
+ADM_anti_tap admMakeAntiTap(vec2 uv, vec2 dx, vec2 dy, float cellSize, uint seed,
+                            ivec2 cell, float weight) {
+    uint h = admAntiHash(uvec2(cell), seed);
+    int rotation = int(h & 3u);
+    mat2 m = mat2(1.0);
+    if (rotation == 1) m = mat2(0.0, 1.0, -1.0, 0.0);
+    else if (rotation == 2) m = mat2(-1.0, 0.0, 0.0, -1.0);
+    else if (rotation == 3) m = mat2(0.0, -1.0, 1.0, 0.0);
+    if ((h & 4u) != 0u) m[0] = -m[0];
+    uint r = admAntiHash(uvec2(cell) ^ uvec2(0xA511E9B3u, 0x63D83595u),
+                         seed ^ 0x9E3779B9u);
+    vec2 offset = vec2(float(r & 0xFFFFu), float(r >> 16)) / 65536.0;
+    vec2 q = uv / cellSize;
+    vec2 local = q - vec2(cell);
+    return ADM_anti_tap(m * local + offset, m * dx / cellSize,
+                        m * dy / cellSize, weight, m);
+}
+void admAntiTaps(vec2 uv, vec2 dx, vec2 dy, float cellSize, uint seed,
+                 out ADM_anti_tap a, out ADM_anti_tap b,
+                 out ADM_anti_tap c, out ADM_anti_tap d) {
+    vec2 q = uv / cellSize;
+    ivec2 cell = ivec2(floor(q));
+    vec2 f = fract(q);
+    vec2 t = f * f * (3.0 - 2.0 * f);
+    a = admMakeAntiTap(uv, dx, dy, cellSize, seed, cell,
+                       (1.0 - t.x) * (1.0 - t.y));
+    b = admMakeAntiTap(uv, dx, dy, cellSize, seed, cell + ivec2(1, 0),
+                       t.x * (1.0 - t.y));
+    c = admMakeAntiTap(uv, dx, dy, cellSize, seed, cell + ivec2(0, 1),
+                       (1.0 - t.x) * t.y);
+    d = admMakeAntiTap(uv, dx, dy, cellSize, seed, cell + ivec2(1, 1),
+                       t.x * t.y);
+}
+vec4 admAntiSampleTaps(sampler2D image, ADM_anti_tap a, ADM_anti_tap b,
+                       ADM_anti_tap c, ADM_anti_tap d) {
+    return a.weight * textureGrad(image, a.uv, a.dx, a.dy)
+         + b.weight * textureGrad(image, b.uv, b.dx, b.dy)
+         + c.weight * textureGrad(image, c.uv, c.dx, c.dy)
+         + d.weight * textureGrad(image, d.uv, d.dx, d.dy);
+}
+vec4 admAntiSample(sampler2D image, vec2 uv, vec2 dx, vec2 dy,
+                   float cellSize, uint seed) {
+    ADM_anti_tap a; ADM_anti_tap b; ADM_anti_tap c; ADM_anti_tap d;
+    admAntiTaps(uv, dx, dy, cellSize, seed, a, b, c, d);
+    return admAntiSampleTaps(image, a, b, c, d);
+}
+vec3 admAntiNormalTaps(sampler2D image, ADM_anti_tap a, ADM_anti_tap b,
+                       ADM_anti_tap c, ADM_anti_tap d, float normalStrength) {
+    vec3 na = textureGrad(image, a.uv, a.dx, a.dy).rgb * 2.0 - 1.0;
+    vec3 nb = textureGrad(image, b.uv, b.dx, b.dy).rgb * 2.0 - 1.0;
+    vec3 nc = textureGrad(image, c.uv, c.dx, c.dy).rgb * 2.0 - 1.0;
+    vec3 nd = textureGrad(image, d.uv, d.dx, d.dy).rgb * 2.0 - 1.0;
+    na = admScaleTangentNormal(na, normalStrength);
+    nb = admScaleTangentNormal(nb, normalStrength);
+    nc = admScaleTangentNormal(nc, normalStrength);
+    nd = admScaleTangentNormal(nd, normalStrength);
+    na.xy = transpose(a.transform) * na.xy;
+    nb.xy = transpose(b.transform) * nb.xy;
+    nc.xy = transpose(c.transform) * nc.xy;
+    nd.xy = transpose(d.transform) * nd.xy;
+    vec3 mixed = a.weight * normalize(na) + b.weight * normalize(nb)
+               + c.weight * normalize(nc) + d.weight * normalize(nd);
+    return length(mixed) > 1e-12 ? normalize(mixed) : vec3(0.0, 0.0, 1.0);
+}
+vec3 admAntiNormal(sampler2D image, vec2 uv, vec2 dx, vec2 dy,
+                   float cellSize, uint seed, float normalStrength) {
+    ADM_anti_tap a; ADM_anti_tap b; ADM_anti_tap c; ADM_anti_tap d;
+    admAntiTaps(uv, dx, dy, cellSize, seed, a, b, c, d);
+    return admAntiNormalTaps(image, a, b, c, d, normalStrength);
+}
+"""
+
+
+_NORMAL_STRENGTH_FUNCTION = """
+vec3 admScaleTangentNormal(vec3 normal, float strength) {
+    normal = length(normal) > 1e-12 ? normalize(normal) : vec3(0.0, 0.0, 1.0);
+    vec3 scaled = vec3(normal.xy * strength, normal.z);
+    return length(scaled) > 1e-12 ? normalize(scaled) : vec3(0.0, 0.0, 1.0);
+}
+"""
 
 
 _LAYER_FUNCTIONS = """
@@ -268,10 +369,47 @@ if (abs(admDet) > 1e-12 && length(admCross) > 1e-12) {
 """
 
 
+_TRIPLANAR_FRAME = """
+vec3 admTriPosDx = dFdx(admAssetPosition);
+vec3 admTriPosDy = dFdy(admAssetPosition);
+vec3 admTriNormalRaw = cross(admTriPosDx, admTriPosDy);
+vec3 admTriNormal = vec3(0.0, 1.0, 0.0);
+if (length(admTriNormalRaw) > 1e-12) admTriNormal = normalize(admTriNormalRaw);
+if (!gl_FrontFacing) admTriNormal = -admTriNormal;
+float admTriSignX = admTriNormal.x < 0.0 ? -1.0 : 1.0;
+float admTriSignY = admTriNormal.y < 0.0 ? -1.0 : 1.0;
+float admTriSignZ = admTriNormal.z < 0.0 ? -1.0 : 1.0;
+vec3 admTriTX = vec3(0.0, 0.0, -admTriSignX);
+vec3 admTriBX = vec3(0.0, 1.0, 0.0);
+vec3 admTriAX = vec3(admTriSignX, 0.0, 0.0);
+vec3 admTriTY = vec3(1.0, 0.0, 0.0);
+vec3 admTriBY = vec3(0.0, 0.0, -admTriSignY);
+vec3 admTriAY = vec3(0.0, admTriSignY, 0.0);
+vec3 admTriTZ = vec3(admTriSignZ, 0.0, 0.0);
+vec3 admTriBZ = vec3(0.0, 1.0, 0.0);
+vec3 admTriAZ = vec3(0.0, 0.0, admTriSignZ);
+vec3 admTriWeightsRaw = pow(abs(admTriNormal), vec3(ADM_TRIPLANAR_BLEND_POWER));
+float admTriWeightSum = admTriWeightsRaw.x + admTriWeightsRaw.y + admTriWeightsRaw.z;
+vec3 admTriWeights = admTriWeightSum > 1e-12
+    ? admTriWeightsRaw / admTriWeightSum : vec3(0.0, 1.0, 0.0);
+vec3 admTriViewVC = cameraParallel == 1 ? vec3(0.0, 0.0, 1.0) : normalize(-admPositionVC);
+vec3 admTriViewAsset = normalize(inverse(mat3(MCVCMatrix)) * admTriViewVC);
+vec3 admTriViewX = vec3(dot(admTriViewAsset, admTriTX),
+                        dot(admTriViewAsset, admTriBX), dot(admTriViewAsset, admTriAX));
+vec3 admTriViewY = vec3(dot(admTriViewAsset, admTriTY),
+                        dot(admTriViewAsset, admTriBY), dot(admTriViewAsset, admTriAY));
+vec3 admTriViewZ = vec3(dot(admTriViewAsset, admTriTZ),
+                        dot(admTriViewAsset, admTriBZ), dot(admTriViewAsset, admTriAZ));
+"""
+
+
 def install_layered_preview(actor, pv, surfaces, weights, material, *, height_blend, transition, strength,
                             texture_units, vertex_weights=None, uv_scales=None, diagnostic=None,
+                            blend_softness=None,
                             texture_cache=None, texture_budget_bytes=None, control_map_pixels=None,
-                            asset_position_attribute=None):
+                            asset_position_attribute=None, anti_tiling_seed=None,
+                            anti_tiling_cell_size=1.0, anti_tiling_tile_size_m=None,
+                            triplanar_tile_size_m=None):
     """Bind independent layer textures and evaluate the material at each fragment."""
     if material.parallax_mode not in ("NONE", "PARALLAX", "PARALLAX_OCCLUSION"):
         raise ValueError(f"Unsupported layered parallax mode: {material.parallax_mode}")
@@ -283,10 +421,71 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
         raise ValueError("Layer weights must be finite and non-negative")
     if not np.isfinite(transition) or transition <= 0 or not np.isfinite(strength) or not 0 <= strength <= 1:
         raise ValueError("Height transition must be positive and strength must be in 0..1")
+    if blend_softness is None:
+        blend_softness = [0.0] * len(surfaces)
+    if (len(blend_softness) != len(surfaces) or not np.isfinite(blend_softness).all()
+            or any(value < 0.0 or value > 1.0 for value in blend_softness)):
+        raise ValueError("Layer blend softness must contain one finite value in 0..1 per surface")
     if uv_scales is not None and (len(uv_scales) != len(surfaces)
                                   or not np.isfinite(uv_scales).all()
                                   or any(scale <= 0 for scale in uv_scales)):
         raise ValueError("Layer UV scales must be finite and positive")
+    anti_tiling = anti_tiling_seed is not None
+    triplanar = material.triplanar.enabled
+    if triplanar and anti_tiling:
+        raise ValueError("Triplanar and anti-tiling cannot be combined in the terrain preview")
+    if triplanar:
+        material.triplanar.validate()
+        for surface in surfaces:
+            scale = surface.triplanar_scale
+            if (isinstance(scale, (bool, np.bool_))
+                    or not isinstance(scale, (int, float, np.integer, np.floating))
+                    or not np.isfinite(scale) or not 0 < scale <= 1e6):
+                raise ValueError(
+                    f"Surface '{surface.name}': triplanar scale must be finite and in (0,1e6]")
+        if asset_position_attribute is None:
+            raise ValueError("Triplanar preview requires asset-space point positions")
+        if (isinstance(triplanar_tile_size_m, (bool, np.bool_))
+                or not isinstance(triplanar_tile_size_m, (int, float, np.integer, np.floating))
+                or not np.isfinite(triplanar_tile_size_m) or triplanar_tile_size_m <= 0):
+            raise ValueError("Triplanar preview requires a positive tile size")
+    if anti_tiling:
+        if type(anti_tiling_seed) is not int or not 0 <= anti_tiling_seed <= 0xFFFFFFFF:
+            raise ValueError("Anti-tiling seed must be an unsigned 32-bit integer")
+        if (isinstance(anti_tiling_cell_size, (bool, np.bool_))
+                or not isinstance(anti_tiling_cell_size, (int, float, np.integer, np.floating))
+                or not np.isfinite(anti_tiling_cell_size)
+                or not 0 < anti_tiling_cell_size <= 1e6):
+            raise ValueError("Anti-tiling cell size must be finite and in (0,1e6]")
+        dataset = pv.wrap(actor.mapper.GetInput())
+        texcoords = dataset.active_texture_coordinates
+        if texcoords is None:
+            raise ValueError("Anti-tiling preview requires finite mesh texture coordinates")
+        texcoords = np.asarray(texcoords, dtype=np.float64)
+        if texcoords.ndim != 2 or texcoords.shape != (dataset.n_points, 2) or not np.isfinite(texcoords).all():
+            raise ValueError("Anti-tiling preview requires finite 2D mesh texture coordinates")
+        source_positions = None
+        if asset_position_attribute is not None:
+            if (isinstance(anti_tiling_tile_size_m, (bool, np.bool_))
+                    or not isinstance(anti_tiling_tile_size_m, (int, float, np.integer, np.floating))
+                    or not np.isfinite(anti_tiling_tile_size_m) or anti_tiling_tile_size_m <= 0):
+                raise ValueError("Shared anti-tiling coordinates require a positive tile size")
+            if asset_position_attribute not in dataset.point_data:
+                raise ValueError(f"Missing point-position array: {asset_position_attribute}")
+            source_positions = np.asarray(dataset.point_data[asset_position_attribute], dtype=np.float64)
+            if source_positions.shape != (dataset.n_points, 3) or not np.isfinite(source_positions).all():
+                raise ValueError("Shared anti-tiling positions must be finite 3D points")
+        for index, surface in enumerate(surfaces):
+            if not np.isfinite(surface.repeat_m) or surface.repeat_m <= 0:
+                raise ValueError(f"Surface '{surface.name}' repeat must be positive")
+            repeat = uv_scales[index] if uv_scales is not None else 15.0 / surface.repeat_m
+            coordinates = (source_positions[:, (0, 2)] * (float(repeat) / float(anti_tiling_tile_size_m))
+                           if source_positions is not None else texcoords * float(repeat))
+            cell_coords = coordinates / float(anti_tiling_cell_size)
+            cell_min = np.floor(cell_coords.min(axis=0))
+            cell_max = np.floor(cell_coords.max(axis=0))
+            if np.any(cell_min < -0x80000000) or np.any(cell_max >= 0x7FFFFFFF):
+                raise ValueError("Anti-tiling mesh coordinates exceed signed 32-bit cell bounds")
     if diagnostic is not None:
         kind, layer = diagnostic
         if kind not in ("base", "final", "offset", "control") or not 0 <= layer < (
@@ -320,9 +519,16 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
     macro_normal_enabled = bool(macro_normal.path)
     if macro_normal_enabled:
         macro_normal.validate()
+    shared_world_macro = ((macro_enabled and macro.projection == "SHARED_WORLD_XZ")
+                          or (macro_normal_enabled and macro_normal.projection == "SHARED_WORLD_XZ"))
+    shared_asset_position = (shared_world_macro or triplanar
+                             or (anti_tiling and asset_position_attribute is not None))
 
     textures = {}
     lines = [_LAYER_FRAME]
+    if triplanar:
+        lines.append(_TRIPLANAR_FRAME.replace("ADM_TRIPLANAR_BLEND_POWER",
+                                              format(material.triplanar.blend_power, "d")))
     if control_map_pixels is None and vertex_weights is not None:
         components = "rgba"[:len(surfaces)]
         lines.append("float admBaseWeightSum = " + " + ".join(f"admWeightsVC.{c}" for c in components) + ";")
@@ -334,14 +540,19 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
         text = format(value, ".9g")
         return text if "." in text or "e" in text else text + ".0"
 
+    cached_texture_bytes = (sum(size for _, size in texture_cache.values())
+                            if texture_cache is not None else 0)
+    allocated_texture_bytes = 0
+
     def check_budget(size):
-        if texture_cache is not None and texture_budget_bytes is not None:
-            used = sum(size for _, size in texture_cache.values())
+        if texture_budget_bytes is not None:
+            used = cached_texture_bytes + allocated_texture_bytes
             if used + size > texture_budget_bytes:
                 raise ValueError(f"Detailed material exceeds the {texture_budget_bytes // (1024 * 1024):,} MiB "
                                  "decoded texture budget; select fewer tiles or smaller textures")
 
     def bind(name, pixels, srgb=False, repeat=True):
+        nonlocal allocated_texture_bytes
         allocation_bytes = _mip_chain_bytes(pixels.shape, pixels.dtype.itemsize)
         check_budget(allocation_bytes)
         texture = pv.Texture(pixels)
@@ -350,6 +561,7 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
         texture.mipmap = True
         texture.SetUseSRGBColorSpace(srgb)
         textures[name] = texture
+        allocated_texture_bytes += allocation_bytes
 
     def color_map(name, path, normal=False):
         key = ("color", path, normal)
@@ -494,6 +706,15 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
 
     total = sum(weights)
     mode = {"NONE": 0, "PARALLAX": 1, "PARALLAX_OCCLUSION": 2}[material.parallax_mode]
+    def triplanar_sample(name, component, index):
+        samples = []
+        for axis, channel in zip("XYZ", "xyz"):
+            samples.append(
+                f"admTriWeights.{channel} * textureGrad({name}, admTriUV{axis}{index} + "
+                f"admTriOffset{axis}{index}, admTriDX{axis}{index}, admTriDY{axis}{index}){component}"
+            )
+        return "(" + " + ".join(samples) + ")"
+
     for i, (surface, weight) in enumerate(zip(surfaces, weights)):
         if surface.repeat_m <= 0:
             raise ValueError(f"Surface '{surface.name}' repeat must be positive")
@@ -506,22 +727,127 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
                            f" : {1 if i == 0 else 0}.0)")
         else:
             weight_expr = number(weight / total)
-        lines += [f"vec2 admUV{i} = admBaseUv * {repeat};",
-                  f"vec2 admDX{i} = admBaseDx * {repeat};",
-                  f"vec2 admDY{i} = admBaseDy * {repeat};",
-                  f"float admWeight{i} = {weight_expr};",
-                  f"float admBaseWeight{i} = admWeight{i};",
-                  f"vec2 admOffset{i} = vec2(0.0);"]
+        if triplanar:
+            projection_scale = (float(repeat) * material.triplanar.scale * surface.triplanar_scale
+                                / float(triplanar_tile_size_m))
+            tri_scale = number(projection_scale)
+            offset = ", ".join(number(value) for value in material.triplanar.offset)
+            lines += [
+                f"vec2 admUV{i} = admBaseUv;",
+                f"vec2 admDX{i} = admBaseDx;",
+                f"vec2 admDY{i} = admBaseDy;",
+                f"float admWeight{i} = {weight_expr};",
+                f"float admBaseWeight{i} = admWeight{i};",
+                f"vec2 admOffset{i} = vec2(0.0);",
+                f"float admTriScale{i} = {tri_scale};",
+                f"vec3 admTriP{i} = admAssetPosition * admTriScale{i};",
+            ]
+            for axis, tangent, bitangent in (
+                ("X", "admTriTX", "admTriBX"),
+                ("Y", "admTriTY", "admTriBY"),
+                ("Z", "admTriTZ", "admTriBZ"),
+            ):
+                lines += [
+                    f"vec2 admTriUV{axis}{i} = vec2(dot(admTriP{i}, {tangent}), "
+                    f"dot(admTriP{i}, {bitangent})) + vec2({offset});",
+                    f"vec2 admTriDX{axis}{i} = admTriScale{i} * vec2("
+                    f"dot(admTriPosDx, {tangent}), dot(admTriPosDx, {bitangent}));",
+                    f"vec2 admTriDY{axis}{i} = admTriScale{i} * vec2("
+                    f"dot(admTriPosDy, {tangent}), dot(admTriPosDy, {bitangent}));",
+                    f"vec2 admTriOffset{axis}{i} = vec2(0.0);",
+                ]
+        elif anti_tiling and asset_position_attribute is not None:
+            if anti_tiling_tile_size_m is None or anti_tiling_tile_size_m <= 0:
+                raise ValueError("Shared anti-tiling coordinates require a positive tile size")
+            uv_expression = (f"admAssetPosition.xz * "
+                             f"{number(float(repeat) / float(anti_tiling_tile_size_m))}")
+            uv_dx_expression = f"dFdx(admUV{i})"
+            uv_dy_expression = f"dFdy(admUV{i})"
+        else:
+            uv_expression = f"admBaseUv * {repeat}"
+            uv_dx_expression = f"admBaseDx * {repeat}"
+            uv_dy_expression = f"admBaseDy * {repeat}"
+        if not triplanar:
+            lines += [f"vec2 admUV{i} = {uv_expression};",
+                      f"vec2 admDX{i} = {uv_dx_expression};",
+                      f"vec2 admDY{i} = {uv_dy_expression};",
+                      f"float admWeight{i} = {weight_expr};",
+                      f"float admBaseWeight{i} = admWeight{i};",
+                      f"vec2 admOffset{i} = vec2(0.0);"]
         scalar_bindings = scalar_maps(surface, i)
+        anti_taps = None
         if surface.height_map.path:
             name, _ = scalar_bindings["Height"]
-            lines.append(f"admOffset{i} = admLayerOffset({name}, admUV{i}, admDX{i}, admDY{i}, admView, "
-                         f"{number(surface.parallax_scale)}, {number(surface.height_scale)}, "
-                         f"{number(surface.height_bias)}, {mode}, {material.parallax_min_steps}, "
-                         f"{material.parallax_max_steps});")
-            lines.append(f"admUV{i} += admOffset{i};")
-            lines.append(f"float admHeight{i} = clamp(textureGrad({name}, admUV{i}, admDX{i}, admDY{i}).r "
-                         f"* {number(surface.height_scale)} + {number(surface.height_bias)}, 0.0, 1.0);")
+            if triplanar:
+                for axis, view in zip("XYZ", ("admTriViewX", "admTriViewY", "admTriViewZ")):
+                    offset_name = f"admTriOffset{axis}{i}"
+                    lines.append(
+                        f"{offset_name} = admLayerOffset({name}, admTriUV{axis}{i}, "
+                        f"admTriDX{axis}{i}, admTriDY{axis}{i}, {view}, "
+                        f"{number(surface.parallax_scale)} * admTriScale{i}, "
+                        f"{number(surface.height_scale)}, {number(surface.height_bias)}, "
+                        f"{mode}, {material.parallax_min_steps}, {material.parallax_max_steps});"
+                    )
+                lines.append(
+                    f"admOffset{i} = admTriWeights.x * admTriOffsetX{i} "
+                    f"+ admTriWeights.y * admTriOffsetY{i} "
+                    f"+ admTriWeights.z * admTriOffsetZ{i};"
+                )
+                axis_heights = []
+                for axis in "XYZ":
+                    height_name = f"admTriHeight{axis}{i}"
+                    lines.append(
+                        f"float {height_name} = clamp(textureGrad({name}, "
+                        f"admTriUV{axis}{i} + admTriOffset{axis}{i}, "
+                        f"admTriDX{axis}{i}, admTriDY{axis}{i}).r * "
+                        f"{number(surface.height_scale)} + {number(surface.height_bias)}, 0.0, 1.0);"
+                    )
+                    axis_heights.append(height_name)
+                lines.append(
+                    f"float admHeight{i} = dot(admTriWeights, vec3("
+                    + ", ".join(axis_heights) + "));"
+                )
+            elif anti_tiling:
+                taps = [f"admTap{i}{suffix}" for suffix in "ABCD"]
+                anti_taps = ", ".join(taps)
+                lines.append("; ".join(f"ADM_anti_tap {tap}" for tap in taps) + ";")
+                lines.append(f"admAntiTaps(admUV{i}, admDX{i}, admDY{i}, "
+                             f"{number(anti_tiling_cell_size)}, {anti_tiling_seed}u, "
+                             f"{', '.join(taps)});")
+                if mode != 0 and surface.parallax_scale > 0:
+                    offsets = [f"admTapOffset{i}{suffix}" for suffix in "ABCD"]
+                    for tap, offset in zip(taps, offsets):
+                        lines += [
+                            f"vec2 {offset} = admLayerOffset({name}, {tap}.uv, {tap}.dx, {tap}.dy, "
+                            f"vec3({tap}.transform * admView.xy, admView.z), "
+                            f"{number(surface.parallax_scale / anti_tiling_cell_size)}, "
+                            f"{number(surface.height_scale)}, {number(surface.height_bias)}, "
+                            f"{mode}, {material.parallax_min_steps}, {material.parallax_max_steps});",
+                            f"{tap}.uv += {offset};",
+                        ]
+                    lines.append(
+                        f"admOffset{i} = {number(anti_tiling_cell_size)} * ("
+                        + " + ".join(
+                            f"{tap}.weight * transpose({tap}.transform) * {offset}"
+                            for tap, offset in zip(taps, offsets)
+                        ) + ");"
+                    )
+            elif not triplanar:
+                lines.append(f"admOffset{i} = admLayerOffset({name}, admUV{i}, admDX{i}, admDY{i}, admView, "
+                             f"{number(surface.parallax_scale)}, {number(surface.height_scale)}, "
+                             f"{number(surface.height_bias)}, {mode}, {material.parallax_min_steps}, "
+                             f"{material.parallax_max_steps});")
+            if not anti_tiling and not triplanar:
+                lines.append(f"admUV{i} += admOffset{i};")
+            height_sample = (f"admAntiSampleTaps({name}, {anti_taps}).r"
+                             if anti_tiling and anti_taps else
+                             f"admAntiSample({name}, admUV{i}, admDX{i}, admDY{i}, "
+                             f"{number(anti_tiling_cell_size)}, {anti_tiling_seed}u).r"
+                             if anti_tiling else
+                             f"textureGrad({name}, admUV{i}, admDX{i}, admDY{i}).r")
+            if not triplanar:
+                lines.append(f"float admHeight{i} = clamp({height_sample} * "
+                             f"{number(surface.height_scale)} + {number(surface.height_bias)}, 0.0, 1.0);")
         else:
             lines.append(f"float admHeight{i} = 0.5;")
 
@@ -529,7 +855,14 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
                             ("Metallic", surface.metallic_map)):
             if slot.path:
                 name, component = scalar_bindings[label]
-                lines.append(f"float adm{label}{i} = textureGrad({name}, admUV{i}, admDX{i}, admDY{i}).{component};")
+                sample = (f"admAntiSampleTaps({name}, {anti_taps}).{component}"
+                          if anti_tiling and anti_taps else
+                          f"admAntiSample({name}, admUV{i}, admDX{i}, admDY{i}, "
+                          f"{number(anti_tiling_cell_size)}, {anti_tiling_seed}u).{component}"
+                          if anti_tiling else
+                          triplanar_sample(name, f".{component}", i) if triplanar else
+                          f"textureGrad({name}, admUV{i}, admDX{i}, admDY{i}).{component}")
+                lines.append(f"float adm{label}{i} = {sample};")
             else:
                 lines.append(f"float adm{label}{i} = 1.0;")
         for label, path, normal in (("Albedo", surface.albedo, False), ("Normal", surface.normal, True),
@@ -537,8 +870,51 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
             if path:
                 name = f"admLayer{label}{i}"
                 color_map(name, path, normal)
-                expr = f"textureGrad({name}, admUV{i}, admDX{i}, admDY{i}).rgb"
-                if normal:
+                if anti_tiling and normal:
+                    expr = (f"admAntiNormalTaps({name}, {anti_taps}, "
+                            f"{number(surface.normal_strength)})"
+                            if anti_taps else
+                            f"admAntiNormal({name}, admUV{i}, admDX{i}, admDY{i}, "
+                            f"{number(anti_tiling_cell_size)}, {anti_tiling_seed}u, "
+                            f"{number(surface.normal_strength)})")
+                elif anti_tiling:
+                    expr = (f"admAntiSampleTaps({name}, {anti_taps}).rgb"
+                            if anti_taps else
+                            f"admAntiSample({name}, admUV{i}, admDX{i}, admDY{i}, "
+                            f"{number(anti_tiling_cell_size)}, {anti_tiling_seed}u).rgb")
+                elif triplanar and normal:
+                    axis_normals = []
+                    normal_strength = number(surface.normal_strength)
+                    for axis, tangent, bitangent, axis_normal in (
+                        ("X", "admTriTX", "admTriBX", "admTriAX"),
+                        ("Y", "admTriTY", "admTriBY", "admTriAY"),
+                        ("Z", "admTriTZ", "admTriBZ", "admTriAZ"),
+                    ):
+                        raw = f"admTriNormalRaw{i}{axis}"
+                        transformed = f"admTriNormal{i}{axis}"
+                        lines += [
+                            f"vec3 {raw} = textureGrad({name}, admTriUV{axis}{i} + "
+                            f"admTriOffset{axis}{i}, admTriDX{axis}{i}, admTriDY{axis}{i}).rgb * 2.0 - 1.0;",
+                            f"{raw} = admScaleTangentNormal({raw}, {normal_strength});",
+                            f"vec3 {transformed} = normalize({raw}.x * {tangent} + "
+                            f"{raw}.y * {bitangent} + {raw}.z * {axis_normal});",
+                        ]
+                        axis_normals.append(transformed)
+                    tri_normal_asset = f"admTriNormalAsset{i}"
+                    tri_normal_view = f"admTriNormalView{i}"
+                    lines += [
+                        f"vec3 {tri_normal_asset} = normalize(admTriWeights.x * {axis_normals[0]} "
+                        f"+ admTriWeights.y * {axis_normals[1]} + admTriWeights.z * {axis_normals[2]});",
+                        f"vec3 {tri_normal_view} = normalize(transpose(inverse(mat3(MCVCMatrix))) "
+                        f"* {tri_normal_asset});",
+                    ]
+                    expr = (f"normalize(vec3(dot({tri_normal_view}, admBaseT), "
+                            f"dot({tri_normal_view}, admBaseB), dot({tri_normal_view}, admBaseN)))")
+                elif triplanar:
+                    expr = triplanar_sample(name, ".rgb", i)
+                else:
+                    expr = f"textureGrad({name}, admUV{i}, admDX{i}, admDY{i}).rgb"
+                if normal and not anti_tiling and not triplanar:
                     lines.append(f"vec3 admNormalRaw{i} = {expr} * 2.0 - 1.0;")
                     expr = (f"(length(admNormalRaw{i}) > 1e-12 ? normalize(admNormalRaw{i}) "
                             ": vec3(0.0, 0.0, 1.0))")
@@ -546,11 +922,88 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
                 expr = "vec3(0.0, 0.0, 1.0)" if normal else (
                     "vec3(1.0)" if label == "Albedo" else "vec3(0.0)")
             lines.append(f"vec3 adm{label}{i} = {expr};")
+            if normal and surface.normal_strength != 1.0 and not anti_tiling and not triplanar:
+                lines.append(
+                    f"admNormal{i} = admScaleTangentNormal(admNormal{i}, "
+                    f"{number(surface.normal_strength)});")
         tint = _srgb_to_linear(np.asarray(surface.color, dtype=np.float64) / 255.0)
         lines += [f"admAlbedo{i} *= vec3({', '.join(number(v) for v in tint)});",
                   f"admAo{i} = mix(1.0, admAo{i}, {number(surface.ao_strength)});",
                   f"admRoughness{i} *= {number(surface.roughness)};",
                   f"admMetallic{i} *= {number(surface.metallic)};"]
+        detail = surface.detail_maps
+        if detail.albedo or detail.normal or detail.roughness:
+            detail.validate_settings()
+            detail_scale = ", ".join(number(value) for value in detail.scale)
+            detail_offset = ", ".join(number(value) for value in detail.offset)
+            fade = "1.0"
+            if detail.fade_start_distance is not None:
+                fade = (f"(1.0 - smoothstep({number(detail.fade_start_distance)}, "
+                        f"{number(detail.fade_end_distance)}, length(admPositionVC)))")
+            lines += [
+                f"vec2 admDetailUv{i} = admBaseUv * vec2({detail_scale}) "
+                f"+ vec2({detail_offset});",
+                f"vec2 admDetailDx{i} = dFdx(admDetailUv{i});",
+                f"vec2 admDetailDy{i} = dFdy(admDetailUv{i});",
+                f"float admDetailFade{i} = {fade};",
+            ]
+            if detail.albedo:
+                name = f"admLayerDetailAlbedo{i}"
+                color_map(name, detail.albedo)
+                amount = number(detail.albedo_strength)
+                sample = f"textureGrad({name}, admDetailUv{i}, admDetailDx{i}, admDetailDy{i}).rgb"
+                if detail.albedo_blend_mode == "MULTIPLY":
+                    lines.append(
+                        f"admAlbedo{i} *= mix(vec3(1.0), {sample}, {amount} * admDetailFade{i});"
+                    )
+                elif detail.albedo_blend_mode == "LERP":
+                    lines.append(
+                        f"admAlbedo{i} = mix(admAlbedo{i}, {sample}, "
+                        f"{amount} * admDetailFade{i});"
+                    )
+                else:
+                    raise ValueError(f"Unknown Detail Albedo blend mode: {detail.albedo_blend_mode}")
+            if detail.roughness:
+                name = f"admLayerDetailRoughness{i}"
+                scalar_map(name, MapSlot(detail.roughness))
+                sample = f"textureGrad({name}, admDetailUv{i}, admDetailDx{i}, admDetailDy{i}).r"
+                amount = number(detail.roughness_strength)
+                if detail.roughness_blend_mode == "MULTIPLY":
+                    lines.append(
+                        f"admRoughness{i} *= mix(1.0, {sample}, "
+                        f"{amount} * admDetailFade{i});"
+                    )
+                elif detail.roughness_blend_mode == "LERP":
+                    lines.append(
+                        f"admRoughness{i} = mix(admRoughness{i}, {sample}, "
+                        f"{amount} * admDetailFade{i});"
+                    )
+                else:
+                    raise ValueError(
+                        f"Unknown Detail Roughness blend mode: {detail.roughness_blend_mode}"
+                    )
+            if detail.normal:
+                name = f"admLayerDetailNormal{i}"
+                color_map(name, detail.normal, normal=True)
+                amount = number(detail.normal_strength)
+                lines += [
+                    f"vec2 admDetailNormalXY{i} = textureGrad({name}, admDetailUv{i}, "
+                    f"admDetailDx{i}, admDetailDy{i}).rg * 2.0 - 1.0;",
+                    f"if (dot(admDetailNormalXY{i}, admDetailNormalXY{i}) > 1.0) "
+                    f"admDetailNormalXY{i} = normalize(admDetailNormalXY{i});",
+                    f"admDetailNormalXY{i} *= {amount} * admDetailFade{i};",
+                    f"vec3 admDetailNormal{i} = vec3(admDetailNormalXY{i}, "
+                    f"sqrt(max(0.0, 1.0 - dot(admDetailNormalXY{i}, admDetailNormalXY{i}))));",
+                    f"vec3 admDetailRnmT{i} = admNormal{i} + vec3(0.0, 0.0, 1.0);",
+                    f"vec3 admDetailRnmU{i} = admDetailNormal{i} * vec3(-1.0, -1.0, 1.0);",
+                    f"if (length(admDetailRnmT{i}) > 1e-8) {{",
+                    f"  vec3 admDetailRnmResult{i} = admDetailRnmT{i} * "
+                    f"dot(admDetailRnmT{i}, admDetailRnmU{i}) "
+                    f"- admDetailRnmU{i} * admDetailRnmT{i}.z;",
+                    f"  if (length(admDetailRnmResult{i}) > 1e-8) "
+                    f"admNormal{i} = normalize(admDetailRnmResult{i});",
+                    "}",
+                ]
 
     if len(textures) + 4 > texture_units:
         raise ValueError(f"Layered preview needs {len(textures) + 4} texture units; renderer has {texture_units}")
@@ -568,6 +1021,13 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
     lines.append("float admWeightSum = " + " + ".join(f"admWeight{i}" for i in range(count)) + ";")
     for i in range(count):
         lines.append(f"admWeight{i} /= admWeightSum;")
+    if any(value != 0.0 for value in blend_softness):
+        for i, value in enumerate(blend_softness):
+            exponent = 1.0 / (1.0 + float(value))
+            lines.append(f"admWeight{i} = pow(max(admWeight{i}, 0.0), {number(exponent)});")
+        lines.append("admWeightSum = " + " + ".join(f"admWeight{i}" for i in range(count)) + ";")
+        for i in range(count):
+            lines.append(f"admWeight{i} /= admWeightSum;")
     if macro_enabled:
         if macro.blend_mode not in ("MULTIPLY", "TINT", "LERP"):
             raise ValueError(f"Unknown Macro Color blend mode: {macro.blend_mode}")
@@ -618,13 +1078,11 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
     for name, texture in textures.items():
         actor.prop.SetTexture(name, texture)
     shader = actor.GetShaderProperty()
-    shared_world_macro = ((macro_enabled and macro.projection == "SHARED_WORLD_XZ")
-                          or (macro_normal_enabled and macro_normal.projection == "SHARED_WORLD_XZ"))
     if asset_position_attribute:
-        if not shared_world_macro:
-            raise ValueError("Asset-position attributes require a shared-world Macro projection")
+        if not shared_asset_position:
+            raise ValueError("Asset-position attributes require shared-world Macro or anti-tiling")
         if not hasattr(actor.mapper, "MapDataArrayToVertexAttribute"):
-            raise ValueError("Shared-world Macro maps require a VTK polydata mapper")
+            raise ValueError("Shared-world Macro maps or anti-tiling require a VTK polydata mapper")
         from vtkmodules.vtkCommonDataModel import vtkDataObject
 
         dataset = pv.wrap(actor.mapper.GetInput())
@@ -632,11 +1090,11 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
             raise ValueError(f"Missing point-position array: {asset_position_attribute}")
         values = np.asarray(dataset.point_data[asset_position_attribute])
         if values.shape != (dataset.n_points, 3) or not np.isfinite(values).all():
-            raise ValueError("Shared-world Macro positions must be finite 3D points")
+            raise ValueError("Shared-world Macro or anti-tiling positions must be finite 3D points")
         actor.mapper.MapDataArrayToVertexAttribute(
             "admAssetPositionMC", asset_position_attribute, vtkDataObject.FIELD_ASSOCIATION_POINTS, -1)
     _install_view_position(
-        shader, asset_position=shared_world_macro,
+        shader, asset_position=shared_asset_position,
         asset_position_attribute=asset_position_attribute)
     if vertex_weights is not None:
         from vtkmodules.vtkCommonDataModel import vtkDataObject
@@ -651,13 +1109,14 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
         shader.AddFragmentShaderReplacement(
             "//VTK::Color::Dec", True, "//VTK::Color::Dec\nin vec4 admWeightsVC;", False)
     position_inputs = "in vec3 admPositionVC;"
-    if shared_world_macro:
+    if shared_asset_position:
         position_inputs += "\nin vec3 admAssetPosition;"
-    if macro_normal_enabled:
+    if triplanar or macro_normal_enabled:
         position_inputs += "\nuniform mat4 MCVCMatrix;"
     shader.AddFragmentShaderReplacement(
         "//VTK::PositionVC::Dec", True,
-        "//VTK::PositionVC::Dec\n" + position_inputs + "\n" + _LAYER_FUNCTIONS, False)
+        "//VTK::PositionVC::Dec\n" + position_inputs + "\n" + _NORMAL_STRENGTH_FUNCTION + "\n"
+        + (_ANTI_TILING_FUNCTIONS if anti_tiling else "") + _LAYER_FUNCTIONS, False)
     shader.AddFragmentShaderReplacement("//VTK::UniformFlow::Impl", True, "\n".join(lines), False)
     expressions = {"albedoTex": "vec4(admMixedAlbedo, 1.0)",
                    "materialTex": "vec4(admMixedOrm, 1.0)",

@@ -22,11 +22,14 @@ remains in progress.
   Treat these as historical evidence, not proof of this mission's completion.
 
 ## Current milestone
-M1 and M3 are complete. M2 and M4–M13 remain in progress. Global terrain
+M1 and M3 are complete. M2 and M4–M14 remain in progress. Global terrain
 surface identity is separate from local material slots through persistent World Tile surface IDs
 and optional `ADM_terrain_surface_v1` mappings. Strict and approximate palette
-policies include bounded conflict details and repair suggestions. M2 remains
-open pending broader palette-strategy comparisons. The exporter now
+policies include bounded conflict details and repair suggestions. The M2
+architecture is confirmed: retain the existing four-slot profile and
+face-mask reduction, use Control Maps to reduce dependence on vertex density
+within those slots, and keep physical boundaries separate. M2 remains open
+pending full layered-shader comparisons and broader verification. The exporter now
 reconciles coincident tile/LOD vertex palettes and fingerprints shared seam
 inputs. Its Control Map boundary is now recorded: texture weights remove
 dependence on vertex density, but retain four local layer slots and do not
@@ -45,10 +48,20 @@ preset v6, manifest v5, selective export invalidation, and Blender save/reload
 coverage are verified. Physical-boundary refinement now classifies face
 assignments from authored weights and centroid paint, applies a deterministic
 RTIN split-edge target, and respects the per-tile triangle cap and RTIN depth;
-v11 projects load with the default edge target. The 3D viewer can display collision geometry
-separately, colour physical assignments, report counts and measured error, and
-show surface/material identity under the cursor. No release version bump or
-package was made.
+v11 projects load with the default edge target. The 3D viewer can display
+collision geometry separately, colour physical assignments, report counts and
+measured error, and show surface/material identity under the cursor. The
+current released plugin package is 1.24.46; its build evidence is recorded
+below.
+M4 has begun with the BC5 core-PBR fallback decision implemented as
+`ADM_texture_role_fallback_v1@1.0.0`. The validator, independent reconstruction
+vectors, Blender DDS/KTX2 export/import round trips, external-image validation,
+and `.blend` save/reload pass while preserving the original BC5 payload.
+Independent-reader rendering is still unverified; GPU resource preservation,
+resource packing, array tradeoffs, and explicit preview-budget behavior are
+specified and covered by focused Blender/World Tile tests. Texture arrays are
+renderer-local only and are not an ADM wire feature. Independent GPU uploads,
+official KTX validation, and non-Windows reader behavior remain unverified.
 Follow the dependency order in `TASKS.md`; do not mark pre-existing or
 historical work complete without re-verifying it against this mission's exact
 requirements.
@@ -67,8 +80,11 @@ for fresh verification:
   a 1% total-variation threshold. Export diagnostics show up to 20 affected
   triangles and their dropped corner weights. Alternate strategies and
   broader render fixtures remain open.
-- Core-PBR BC5 primary bytes and reconstructed RGB fallback are unresolved in
-  Blender's standalone core-PBR path.
+- Core-PBR BC5 is now defined by `ADM_texture_role_fallback_v1@1.0.0`:
+  generic two-channel `fallbackSource` semantics remain unchanged, while an
+  additional lossless RGB PNG serves core normal use. Blender export preserves
+  BC5 primary bytes and import reconstructs normals; independent-reader pixel
+  parity remains unverified.
 - World Tile's multi-surface final view uses CPU composition when parallax is
   disabled; its weight diagnostics are unshifted estimates.
 - Blender does not natively render POM; supported unknown extensions cannot
@@ -78,6 +94,46 @@ for fresh verification:
 
 These are starting observations, not accepted final blockers. Reproduce and
 update them as implementation evidence becomes available.
+
+## Current renderer work
+Terrain anti-tiling now has bounded AWTP project settings and a World Tile
+detailed-preview path for per-layer color, scalar, and normal maps. The VTK
+shader uses deterministic four-tap cell transforms, transformed per-tap
+derivatives, and inverse tangent-normal transforms. Pixel tests verify repeat
+determinism and seed-dependent changes. POM is explicitly rejected when
+anti-tiling is enabled because per-tap height traversal is not implemented;
+the feature is preview-only and is not serialized to ADM. Blender support,
+export, camera/LOD/tile seam coverage, and full POM remain open.
+
+The next material-control contract, `ADM_terrain_layer_normal_strength_v1`,
+now defines per-layer tangent-XY scaling without changing frozen shader
+profiles. Independent vectors and structural validation cover strength,
+stable-ID order, and layer blending. Blender authoring, import/export,
+save/reload, and Cycles rendering are implemented and tested. World Tile now
+authors and persists the setting, exports the required extension, and renders
+the strength effect in its layered preview. Focused tests confirm required
+extension data, preset persistence, bounded values, and unchanged Control Map
+pixels, visual weights, collider geometry, and physical face assignments.
+Cross-reader output for triplanar, anti-tiling, and Detail/Macro composition
+remains open. Blend Softness is implemented, but its direct VTK/Cycles pixel
+comparison remains open. Per-layer Porosity now has an optional normative
+descriptor contract, structural validation, ordered-value vectors, World Tile
+AWTP v20/preset v11 authoring/export, and Blender import/export/save-reload.
+Focused render/export regressions confirm it changes neither shader output,
+Control Map inputs, collision geometry, nor physical assignments. No moisture
+response is defined. Parallax Self-shadowing now has a normative extension,
+bounded POM/light-ray reference math, parameter validation, and independent
+vectors; neither renderer implements the lighting effect yet, so Blender keeps
+required data unsupported. Continue with per-layer direct-light integration,
+preview light controls, and the remaining material technologies.
+
+Terrain stochastic sampling now has an additive normative contract, independent
+hash/tap/derivative/blend/normal vectors, reference math, and Blender structural
+validation. Blender explicitly rejects the extension when required because
+its shader nodes do not provide the exact unsigned 32-bit hash operations; no
+approximate renderer path is claimed. World Tile authoring/rendering and
+pixel-level mip, POM, tile-edge, floating-origin, and physical-independence
+tests remain open.
 
 ## Work log
 - 2026-11-27: Read the full user-provided mission and previous `.ai` records.
@@ -500,9 +556,11 @@ Macro Normal and later material technologies. Blender Cycles also renders a
 high-frequency Control Map to normalized averaged weights under minification
 and verifies continuity across adjacent meshes using shared world-XZ
 coordinates. It does not expose a mip-level diagnostic, so exact mip selection
-and cross-reader sampling parity remain open. The Blender terrain preview does
-not implement POM, so parallax ordering cannot yet be rendered against an
-active parallax effect. No release build or package was produced.
+remains open. A new conformance harness now saves and directly compares the raw
+32-by-32 two-channel float arrays from VTK and Cycles using the shared checker:
+maximum absolute difference is 0.003323 and mean difference is 0.003067, below
+the 0.02 tolerance. Blender's current preview does not implement POM, so
+per-layer parallax ordering cannot yet be rendered there.
 
 The M2 palette stress fixture now covers 12 tiles (six irregular edges), two
 LODs, noisy biome transitions, and 2,870 over-capacity triangles. Global
@@ -520,9 +578,14 @@ On the stress fixture it preserves every emitted dominant ID; the region
 candidate reduces palette count to 27–32 but drops some dominant IDs and has
 higher mean/max weight error. The reference candidate uses 16–17 palettes
 versus 9 and also has higher weight error. An albedo-only VTK vertex-RGB proxy
-render measures pixel differences on both assets; it is not the layered
-terrain shader and does not include height blending, normal maps, or parallax.
-Full-shader comparison and repeated export-cost measurements remain open.
+render measures pixel differences on both assets. A later comparison now also
+renders both strategies through the actual layered VTK shader with project
+textures, height blending and POM. Pairwise mean absolute RGB difference /
+changed-pixel fraction is 0.019 / 3.44% on the rebuilt reference and 0.292 /
+15.53% on the 12-tile stress asset; the stress 95th-percentile per-pixel
+maximum is 3 levels. These are strategy-to-strategy differences, not errors
+against a ground-truth render. Three export-cost samples per asset are
+recorded; larger-scale cost behavior remains open.
 
 The focused comparison passes 2 tests, and the complete World Tile export test
 module passes 61 tests. A PyVista `DataObject` deallocator exception appears
@@ -534,10 +597,11 @@ Control Map minification now uses the same 256-by-256 linear red/green checker
 and 32-by-32 plane/UV sampling grid in World Tile VTK and Blender Cycles. Every
 pixel is checked against the linear 0.5/0.5 vector at 0.02 tolerance. Blender's
 mean is 0.499749/0.500251; the World Tile test decodes its sRGB framebuffer.
-Direct raw output-array comparison and separately tiled mip gutters remain
-open. Blender's current preview also lacks POM and does not expose explicit
-mip-level selection; per-layer parallax ordering and explicit mip-selection
-evidence are blocked until a supported preview path is available.
+A direct-array harness now measures max/mean VTK-to-Cycles differences of
+0.003323/0.003067, within tolerance. Separately tiled mip gutters remain open.
+Blender's current preview also lacks POM and does not expose explicit mip-level
+selection; per-layer parallax ordering and explicit mip-selection evidence are
+blocked until a supported preview path is available.
 
 The World Tile shared-world Macro Color seam regression initially measured an
 81/255 median edge jump. Each tile is a separate preview actor, so the preview
@@ -553,6 +617,15 @@ stays unchanged within 2/255 when per-layer Parallax or POM is enabled, while
 both effects visibly alter the base albedo without Macro Color. Physical
 collider assignments remain based on authored data and are unaffected.
 
+Control Map seam tests now reject background-only comparisons by requiring
+active terrain pixels at the sampled edge. External-mask and source-rule seams
+pass at camera scales 18, 32, 256, 512, 1,024, and 2,048; minified seam jumps
+are compared with adjacent local gradients so intentional transitions are not
+mistaken for artifacts. A 4,096-scale probe had no rendered terrain coverage
+and is not treated as evidence. Full filter-footprint mip-gutter conformance
+remains open. The complete World Tile suite passes 183 tests after this test
+change; see `.ai/TESTS.md` for warnings and shutdown diagnostics.
+
 The user-requested Blender release build completed on 2026-11-28. The root
 build matrix passed 39 steps and 2,216 cases with 10 documented skips and no
 failures, then bumped ADM Tools from 1.24.45 to 1.24.46 and created
@@ -561,3 +634,208 @@ of tests/caches were checked. The package is a verified distribution of the
 current implementation, not evidence that the whole mission is complete:
 M2 comparisons and M4-M14 requirements remain open. See `.ai/TESTS.md` and the
 versioned QA reports under `dist/`.
+
+After packaging, the complete World Tile suite also passed: 183 tests in
+125.46 seconds, with five existing PyVista future warnings and a deallocator
+exception after the successful test summary (exit code 0). The test result and
+shutdown diagnostic are recorded in `.ai/TESTS.md`.
+
+The full-footprint Control Map gutter requirement remains open for a concrete
+renderer limitation: AWT export now creates a world-space map per stable
+four-surface palette and shares its image and coordinate mapping across tiles
+using that palette. Export preflights the combined image size, and the index
+version forces old per-tile exports to refresh. Export tests verify identical
+sidecar content and mappings across tiles, including rejection before output
+for oversized worlds. Full-footprint rendering of the exported maps, seams
+between different palettes, and separately tiled third-party assets remain
+unverified; no arbitrary gutter was shipped. These limits are recorded in
+`.ai/TECHNICAL_DEBT.md`. On the
+independent M5 track, anti-tiling has deterministic 32-bit cell hashing,
+four-tap smooth blending, per-tap derivatives, tangent-normal transforms, and
+a normative v1 contract with structural validation. Terrain triplanar has
+normalized axis weights, signed coordinates, right-handed frames, per-axis
+mip derivatives, linear color blending, tangent-normal transforms, and a
+normative v1 contract with structural validation. Both math suites have four
+independent-vector test groups.
+The Blender validator deliberately leaves both extensions out of its supported
+set and rejects required instances until renderers implement them. World Tile
+now has preview-only triplanar controls and a Detailed VTK rendering path, but
+does not yet import or export the normative extension. Blender now also has an
+opt-in, preview-only object-space triplanar path for terrain layer color,
+scalar/AO, height, and normal maps. Cycles regressions verify the Z projection,
+signed X/Y/Z projections, per-layer scale and offset, scalar/height sampling,
+signed normal frames, tilted normal blending, and blend-power response. POM,
+per-projection mip/Control Map ordering, and ADM extension import/export remain
+unsupported. This preview setting is
+not exported to ADM and does not change Control Map weights or collider
+assignments. The full ADM validator suite,
+math suites, and material-math regressions are recorded in `.ai/TESTS.md`; all
+new reference suites are registered in the build matrix and reference-test
+catalog.
+
+The World Tile anti-tiling preview now performs height traversal independently
+for each transformed tap in both Parallax and POM modes before sampling the
+remaining layer maps. Pixel tests cover seed determinism, seed-dependent
+output, both view-dependent modes, and unchanged physical collider assignments.
+The complete World Tile suite now passes 193 tests; five existing PyVista future
+warnings and one shutdown deallocator exception remain. ADM export and Blender
+anti-tiling rendering are still unsupported, and the settings remain explicitly
+preview-only. Full-footprint Control Map mip gutters, larger-scale M2
+export-cost behavior, triplanar consumers, and the later mission milestones
+remain open; this work does not close the mission or justify a release build.
+
+The detailed VTK viewer now derives anti-tiling cells from source-space XZ
+positions scaled by each layer's repeats per tile, avoiding discontinuous hash
+phases when local UVs restart at tile boundaries. A two-actor rendered seam
+regression passes at magnified and minified camera scales with this shared
+coordinate path, and the full World Tile suite passes with that regression
+enabled. LOD-specific coverage remains open. Blender 5.2.3
+`ShaderNodeMath` has no XOR or bit-shift operation, so an exact normative
+32-bit hash cannot be assembled from the current node graph without an
+unsupported floating-point approximation. Required anti-tiling instances
+remain rejected there; pursue an exact renderer path rather than weaken the
+contract.
+
+The World Tile Terrain Setup Wizard now adds a physical-material page for
+creating library entries and linking them to visual surfaces, plus a collision
+build page for error, physical-boundary edge and per-tile triangle-cap
+settings. The existing physical-material editor is reused, and physical links
+survive profile changes. Accepted collision settings update the project;
+cancelling leaves the project unchanged. The main window warns when current
+collision settings differ from the loaded build, and the wizard explains that
+collider geometry must be rebuilt before ADM export. The README now contains a
+worked Ground-to-grass assignment and Build-then-Export workflow. Full GUI
+module verification passes 82 tests; focused collision pipeline/export
+regressions pass. This does not close remaining mission milestones.
+
+The open M2 layered-shader comparison now renders face-mask and spatial-region
+palettes with project textures, height blending, and POM on the rebuilt
+reference and noisy 12-tile stress fixtures. Pairwise mean absolute RGB
+difference / changed-pixel fraction is 0.019 / 3.44% on the reference and
+0.292 / 15.53% on the stress fixture. These compare the two strategies to each
+other, not either strategy to an ideal full-weight render. Both focused
+benchmark tests pass; the M2 layered-render checklist item is complete.
+Larger-scale export-cost behavior and the remaining M4-M14 work are still open;
+no release build was run.
+
+The World Tile triplanar preview now persists bounded global and per-surface
+settings in AWTP v17 and terrain preset v8. The Detailed VTK shader samples
+object-space layer color, scalar, height, normal, and per-axis POM projections;
+an offscreen render test confirms a visible change from UV sampling and from a
+per-surface scale change, and rejects the unsupported anti-tiling combination.
+Project/preset round trips and malformed settings are covered. This is preview
+support only, not ADM extension import/export or Blender support. Projection-
+axis, rotated-frame, full mip and terrain-tile LOD/floating-origin, Control Map,
+weight-preservation, and Blender/export checks remain open. A two-actor
+source-position seam regression passes at magnified and minified scales, and
+an export snapshot confirms preview settings leave collider geometry and
+face-material assignments unchanged. No release build was run.
+
+The Terrain Detail Maps v1 contract, independent math/vectors, and
+structural/texture-role validation are implemented. World Tile authoring,
+project/preset persistence, required ADM export, and VTK rendering are verified.
+Blender now accepts required data and supports authoring, import/export,
+Cycles rendering, UV transforms, blend modes, and distance fade; its settings
+also survive `.blend` save/reload. Tests confirm detail rendering does not
+change Control Map weights or physical collider assignments. Exact mip/filter
+response, separately tiled full-footprint gutters, and filtered cross-reader
+parity remain open. On 2026-11-28, the full World Tile suite passed 196 tests,
+the Blender preview suite passed, and 44 ADM draft-4 tests passed with one
+existing skip. The mission remains open; no release build was run.
+
+World Tile now authors and persists per-layer Normal Strength, exports
+`ADM_terrain_layer_normal_strength_v1` as required data, and renders base-normal
+strength in its layered VTK preview. Focused tests verify bounded values,
+preset round trips, profile auto-upgrade, full/half/zero-strength rendering,
+and unchanged Control Map pixels, visual weights, collider geometry, and
+physical face assignments. Cross-reader output for triplanar, anti-tiling,
+Detail/Macro composition, and filtering remains open. This work does not close
+the mission or justify a release build.
+
+Per-layer Blend Softness now has a required ADM extension and registered
+`adm.terrain.four_layer@2.2.0` profile. The renderer-independent evaluator,
+stable input normalization, independent vectors, profile validation, World Tile
+AWTP v19/preset persistence, required export, VTK preview, and Blender
+authoring/import/export/save-reload/Cycles preview are implemented. The World
+Tile export regression preserves Control Map inputs and physical collision
+assignments. Direct pixel parity between World Tile and Blender remains open;
+the mission continues.
+
+- Current continuation: Added per-layer Blend Softness after height blending
+  without changing Control Map or physical classification inputs. An AWT render
+  compares the result to an independent-weight reference render, and export
+  tests retain authored masks and collider assignments. No release package or
+  commit was created. The full World Tile terrain setup/export/wizard suites
+  passed 161 tests; ADM math/validation passed 66 tests with one existing skip;
+  the independent Blend Softness suite passed 4 tests; Blender 5.2.3's full
+  shader-preview runtime passed; and shader revision governance passed against
+  the current base commit.
+
+- Current continuation: Defined `ADM_terrain_layer_porosity_v1@1.0.0` as
+  optional descriptive metadata, not a rendering or physics input. World Tile
+  now authors and persists it in AWTP v20 and preset v11 and optionally exports
+  values in stable surface-ID order. Blender authors, validates, imports,
+  exports, and preserves it through `.blend` save/reload. Validator, vector,
+  GUI, persistence, export, and runtime-render tests pass; the AWT regression
+  confirms unchanged Control Map pixels and physical collider assignments.
+  The full targeted World Tile suites passed 163 tests; Blender 5.2.3's
+  shader-preview runtime passed; ADM draft-4 validation passed 47 tests with
+  one existing skip. Five existing PyVista future warnings and the Python 3.14
+  shutdown deallocator warning remain. Porosity moisture response is
+  intentionally undefined and requires a separate contract. No release build
+  or commit was created.
+
+- Current continuation: Started Parallax Self-shadowing after completing
+  Porosity. Added a versioned direct-light-only contract, a reusable bounded
+  POM intersection/light-ray reference evaluator, structural validation, golden
+  vectors, and CI coverage. Blender deliberately does not advertise support
+  and rejects the required extension until a runtime lighting path passes.
+  Renderer integration, per-layer direct-term composition, preview light
+  controls, and rendered collision-independence evidence remain open.
+
+- Current continuation: Separated the self-shadow light-ray step limits from
+  the POM view-ray limits. The reference now uses the parent
+  `ADM_material_height_v1` `pomMinSteps`/`pomMaxSteps` for the view intersection
+  and self-shadow `minSteps`/`maxSteps` for the light traversal. Updated the
+  independent vector runner and normative contract; a golden vector exercises
+  different POM and light limits. Focused vectors, 70 material-math/validator
+  tests (one existing skip), 25 standard conformance checks, Python compilation,
+  and `git diff --check` pass. Renderer support remains open; no release build
+  or commit was made.
+
+- Current continuation: Adopted `ADM_material_displacement_v1@1.0.0` and
+  implemented signed meter-space reference math, inversion, hard magnitude
+  clamping, baked-geometry double-application prevention, conservative bounds,
+  a uniform subdivision budget, schema validation, and independent vectors.
+  The ADM validator intentionally rejects enabled required data because no
+  renderer implements the geometry effect. Renderer authoring, baking,
+  silhouette, LOD/tile seam, normal/tangent, and unchanged-collider tests remain
+  open. No release build or commit was made.
+
+- Current continuation: Adopted advisory `ADM_material_distance_lod_v1@1.0.0`
+  with ordered contiguous meter bands, registered feature preferences,
+  smoothstep transition weights, and an engine-owned quality policy independent
+  of geometry LOD. Added reference evaluation, malformed-range and feature
+  dependency validation, golden vectors, CI registration, compatibility-matrix
+  and gap records. World Tile and Blender authoring/rendered crossfades remain
+  open; the extension is not required and cannot change physical assignments.
+  The combined ADM material-math and draft-4 suites pass 76 tests with one
+  existing skip; independent vectors and the eight-category reference catalog
+  pass. No release build or commit was made.
+
+- Current continuation: World Tile ADM export now writes world-space Control
+  Maps per stable four-surface palette and shares each image and transform
+  among tile documents that use that palette. The global-dimension check runs
+  before creating output, and export index version 10 forces old per-tile
+  outputs to refresh. The complete export module passes 64 tests, including
+  shared-image, dimension-limit, cache-invalidation, and collider-independence
+  regressions. Full-footprint renders of exported maps, differing-palette
+  boundaries, and separately tiled third-party maps remain open. No release
+  build or commit was made.
+
+- Current continuation: Blender Cycles now renders adjacent world-planar tiles
+  using the same highly minified 256-by-256 Control Map. Every sampled seam
+  value matches the balanced 0.5/0.5 expectation within 0.02, and the two
+  tiles agree at their edge. This strengthens the shared-image evidence but
+  does not prove all mip levels, cross-palette borders, or independently tiled
+  images; those Control Map tasks remain open.

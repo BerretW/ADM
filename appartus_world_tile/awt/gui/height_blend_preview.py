@@ -309,6 +309,8 @@ class HeightBlendPreview(QDialog):
         mesh = self._pv.Plane(i_size=15, j_size=15, i_resolution=64, j_resolution=64)
         if pbr_maps is not None and pbr_maps[1] is not None:
             mesh = _mesh_with_tangents(mesh, self._pv)
+        if self._material.triplanar.enabled:
+            mesh.point_data["admAssetPositionSource"] = np.asarray(mesh.points, dtype=np.float32).copy()
         self._actor = self.plotter.add_mesh(
             mesh, texture=texture, pbr=True, metallic=1.0 if pbr_maps is not None else 0.0,
             roughness=1.0 if pbr_maps is not None else 0.5,
@@ -332,7 +334,9 @@ class HeightBlendPreview(QDialog):
             self._actor.prop.SetEmissiveTexture(emission)
             self._actor.prop.SetEmissiveFactor(1.0, 1.0, 1.0)
         configured = False
-        if diagnostic is not None or (pbr_maps is not None and self._material.parallax_mode != "NONE"):
+        if (diagnostic is not None or self._material.anti_tiling.enabled
+                or self._material.triplanar.enabled
+                or (pbr_maps is not None and self._material.parallax_mode != "NONE")):
             try:
                 from .preview_shader import install_layered_preview
 
@@ -342,10 +346,16 @@ class HeightBlendPreview(QDialog):
                 install_layered_preview(
                     self._actor, self._pv, surfaces, weights, self._material,
                     height_blend=self.height_blend.isChecked(), transition=self.transition.value(),
-                    strength=self.strength.value(), texture_units=units, diagnostic=diagnostic)
+                    strength=self.strength.value(), texture_units=units, diagnostic=diagnostic,
+                    anti_tiling_seed=(self._material.anti_tiling.seed
+                                      if self._material.anti_tiling.enabled else None),
+                    anti_tiling_cell_size=self._material.anti_tiling.cell_size,
+                    asset_position_attribute=("admAssetPositionSource"
+                                              if self._material.triplanar.enabled else None),
+                    triplanar_tile_size_m=15.0)
                 configured = True
             except (OSError, ValueError) as exc:
-                self.error.setText(f"Could not configure layered parallax preview: {exc}")
+                self.error.setText(f"Could not configure layered material preview: {exc}")
         if diagnostic is not None and not configured:
             self._actor.SetVisibility(False)
             self.status.setText("Shader diagnostic could not be configured; see the error.")
@@ -355,8 +365,15 @@ class HeightBlendPreview(QDialog):
                       else "Grayscale shows the selected layer's per-fragment weight.")
             self.status.setText(f"Shader diagnostic: {detail} Mean weights remain unshifted CPU estimates.")
         elif configured:
-            self.status.setText("Per-layer parallax is configured with independent texture sampling. "
-                                "Mean weights use unshifted coordinates.")
+            effects = []
+            if self._material.anti_tiling.enabled:
+                effects.append("deterministic anti-tiling")
+            if self._material.triplanar.enabled:
+                effects.append("triplanar projection")
+            if self._material.parallax_mode != "NONE":
+                effects.append("per-layer parallax")
+            self.status.setText("Detailed preview applies " + " and ".join(effects)
+                                + ". Mean weights use unshifted coordinates.")
         elif self.error.text():
             self.status.setText("Shader configuration failed; showing the CPU approximation.")
         else:

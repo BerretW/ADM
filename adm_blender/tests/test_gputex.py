@@ -380,13 +380,30 @@ class CodecTests(unittest.TestCase):
 class ValidatorTests(unittest.TestCase):
     def model(self, mime, kind="BC1", srgb=True, fallback_size=(8, 8), role="baseColorTexture", fallback=True,
               height_extension=None, declare_height_extension=True, shader=None, shader_parameters=None,
-              control_map=False, macro_color=False, macro_normal=False):
+              control_map=False, macro_color=False, macro_normal=False, role_fallback=False,
+              role_fallback_size=(8, 8),
+              role_fallback_role="CORE_PBR_NORMAL", declare_role_fallback=True,
+              role_fallback_mime="image/png"):
         img = gradient(8, 8, alpha=kind == "BC3")
         b = BinBuilder()
         primary = b.add_view(G.encode(img, mime, kind, srgb)[0], chunk_type="IMAG")
         fw, fh = fallback_size
         alt = b.add_view(encode_png(fw, fh, bytes(4 * fw * fh)), chunk_type="IMAG")
         tex = {"source": 0, "fallbackSource": 1} if fallback else {"source": 0}
+        images = [{"bufferView": primary, "mimeType": mime},
+                  {"bufferView": alt, "mimeType": "image/png"}]
+        if role_fallback:
+            rfw, rfh = role_fallback_size
+            role_image = b.add_view(
+                encode_png(rfw, rfh, bytes(3 * rfw * rfh), channels=3),
+                chunk_type="IMAG")
+            images.append({"bufferView": role_image, "mimeType": role_fallback_mime})
+            tex["extensions"] = {
+                K.TEXTURE_ROLE_FALLBACK_EXT: {
+                    "version": "1.0.0",
+                    "fallbacks": [{"role": role_fallback_role, "source": 2}],
+                }
+            }
         material = {} if role is None else {role: {"index": 0}}
         if shader is not None:
             material.update({
@@ -449,7 +466,7 @@ class ValidatorTests(unittest.TestCase):
             }
         doc = {"asset": {}, "nodes": [{}], "scenes": [{"nodes": [0]}], "scene": 0, "meshes": [],
                "accessors": [], "bufferViews": b.buffer_views,
-               "images": [{"bufferView": primary, "mimeType": mime}, {"bufferView": alt, "mimeType": "image/png"}],
+               "images": images,
                "textures": [tex], "materials": [material]}
         if height_extension is not None and declare_height_extension:
             doc["extensionsUsed"] = [K.MATERIAL_HEIGHT_EXT]
@@ -468,6 +485,10 @@ class ValidatorTests(unittest.TestCase):
                 K.TERRAIN_SURFACE_EXT, K.TERRAIN_MACRO_NORMAL_EXT,
             ]
             doc["extensionsRequired"] = [K.TERRAIN_MACRO_NORMAL_EXT]
+        if role_fallback:
+            doc["extensionsUsed"] = doc.get("extensionsUsed", []) + [K.TEXTURE_ROLE_FALLBACK_EXT]
+            if declare_role_fallback:
+                doc["extensionsRequired"] = doc.get("extensionsRequired", []) + [K.TEXTURE_ROLE_FALLBACK_EXT]
         return validate_adm(write_container(K.ADM_MAGIC, doc, b.bytes()))
 
     def test_valid_ktx2_and_dds_with_fallback(self):
@@ -477,6 +498,25 @@ class ValidatorTests(unittest.TestCase):
                     report = self.model(mime, kind)
                     self.assertTrue(report.ok, report.format())
         self.assertTrue(self.model(G.MIME_DDS, srgb=False, role="normalTexture").ok)
+
+    def test_bc5_core_pbr_role_fallback_requires_linear_source_and_rgb_png(self):
+        valid = self.model(
+            G.MIME_KTX2, kind="BC5", srgb=False, role="normalTexture", role_fallback=True,
+        )
+        self.assertTrue(valid.ok, valid.format())
+        cases = (
+            ({"kind": "BC4"}, "TEXTURE_ROLE_FALLBACK_PRIMARY"),
+            ({"role_fallback_size": (4, 8)}, "TEXTURE_ROLE_FALLBACK_SIZE"),
+            ({"role_fallback_role": "LAYERED_NORMAL"}, "TEXTURE_ROLE_FALLBACK_ROLE"),
+            ({"role_fallback_mime": "image/jpeg"}, "TEXTURE_ROLE_FALLBACK_IMAGE_TYPE"),
+            ({"declare_role_fallback": False}, "TEXTURE_ROLE_FALLBACK_REQUIRED"),
+        )
+        for kwargs, code in cases:
+            with self.subTest(code=code):
+                options = {"mime": G.MIME_KTX2, "kind": "BC5", "srgb": False,
+                           "role": "normalTexture", "role_fallback": True}
+                options.update(kwargs)
+                self.assertIn(code, {issue.code for issue in self.model(**options).errors})
 
     def test_rule_violations(self):
         cases = ((dict(mime=G.MIME_DDS, fallback=False), "IMAGE_FALLBACK_REQUIRED"),

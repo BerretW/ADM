@@ -19,7 +19,7 @@ design, metadata-only support, or skipped test does not count as completion.
       albedo-proxy pixel-error measurements.
 - [x] Repeat export-cost measurements three times on each of the reference and
       stress assets; record medians and output sizes.
-- [ ] Render both strategies through the layered terrain shader, including
+- [x] Render both strategies through the layered terrain shader, including
       height blending and parallax, across additional independent assets.
 - [x] Implement deterministic palette assignment/reduction and quantify error.
 - [x] Add editor diagnostics, affected-triangle details, suggestions/manual
@@ -32,8 +32,9 @@ design, metadata-only support, or skipped test does not count as completion.
 - [x] Confirm the architectural split for future Control Maps: retain
       four-slot face-mask reduction for over-capacity export, use Control Maps
       to remove vertex-density dependence within four slots, and keep physical
-      boundary refinement separate from visual blending. Broader fixture and
-      export-cost comparisons remain open.
+      boundary refinement separate from visual blending. Reference and
+      12-tile layered-shader comparisons are recorded; larger-scale export-cost
+      behavior remains open.
 
 ## M3 - Physical Surface System and colliders (P0)
 - [x] Define a versioned machine-readable registry, stable/custom IDs, subtypes,
@@ -51,6 +52,9 @@ design, metadata-only support, or skipped test does not count as completion.
       physical boundaries, error, counts, and under-cursor material identity.
 - [x] Refine collision geometry around physical-material boundaries under
       explicit deterministic subdivision and resource limits.
+- [x] Expose physical-material creation, surface links and collision build
+      settings in the Terrain Setup Wizard; explain rebuild-before-export and
+      verify the workflow with GUI, pipeline and ADM export regressions.
 
 ## M4 - Versioned material and texture contracts
 - [x] Control Maps: define the extension schema, stable channel-to-surface
@@ -68,10 +72,22 @@ design, metadata-only support, or skipped test does not count as completion.
       fixture, UV scale, and 0.02 tolerance.
 - [x] Control Maps: compare every minified sample from both readers against the
       shared 0.5/0.5 vector on a matched 32-by-32 plane/UV grid at 0.02 tolerance.
-- [ ] Control Maps: directly compare raw VTK and Cycles pixel arrays in one
+- [x] Control Maps: directly compare raw VTK and Cycles pixel arrays in one
       conformance harness.
+- [x] Blender Cycles: render adjacent world-planar tiles from one shared,
+      minified Control Map and compare their seam samples to the shared
+      0.5/0.5 vector at the 0.02 tolerance.
+- [x] World Tile export: create a world-space Control Map per stable
+      four-surface palette and share its image and coordinate mapping across
+      tile documents using that palette; enforce global image and aggregate
+      resource bounds.
 - [ ] Control Maps: validate separately tiled border and mip-gutter seams
       across the full filter footprint.
+- [ ] Render and validate the exported shared-world Control Map at the full
+      filter footprint, including tiles that use different local palettes.
+      Keep separately tiled third-party images as a distinct open case. A
+      single high-minification shared-image render does not establish all
+      renderer mip levels or cross-palette continuity.
 - [ ] Blender Control Maps: verify per-layer parallax ordering when a supported
       Blender preview path can render that effect; Blender's current preview
       does not implement POM.
@@ -84,25 +100,47 @@ design, metadata-only support, or skipped test does not count as completion.
       under M6 and M7.
 - [x] Macro Normal: define coordinate space, strength, BC5 reconstruction,
       RNM composition, degeneracy handling, and missing-map behavior.
-- [ ] Anti-tiling: define deterministic cell/hash transforms, seeds, derivatives,
-      mip selection, tangent-normal transforms, and seam/floating-origin rules.
+- [x] Add renderer-independent anti-tiling math for deterministic hashed cell
+      transforms, four-tap smooth blending, per-tap derivatives, tangent-normal
+      transforms, and bounded inputs, with independent golden vectors.
+- [x] Define and validate a normative anti-tiling contract, including mip
+      derivatives, seed/floating-origin rules, per-tap POM order, and physical
+      independence.
+- [ ] Implement and render anti-tiling in World Tile and Blender, including
+      tile edges, floating-origin compensation, mip selection, and POM.
 - [ ] Stochastic sampling: define deterministic blend samples, bounded tap
       counts, derivative behavior, and parity across material maps.
-- [ ] Triplanar: define axis weights, projection frames, normal transforms,
-      degenerate cases, map sampling, and combination limits.
-- [ ] Detail maps: define albedo/normal/roughness contracts, neutral values,
-      blending, mip/filter rules, and distance fade.
-- [ ] Per-layer controls: define Normal Strength, Blend Softness, and descriptive
-      Porosity independently, preserving frozen profile behavior.
-- [ ] Parallax Self-shadowing: specify a bounded light-ray reference algorithm,
+- [x] Add renderer-independent triplanar reference math for normalized axis
+      weights, signed projection coordinates/frames, per-axis derivatives,
+      color blending, and tangent-normal transformation, with independent
+      golden vectors.
+- [x] Define and validate the terrain-wide triplanar contract for axis
+      weights, projection frames, map sampling, normal transforms, and bounds.
+- [ ] Implement and render triplanar in World Tile and Blender, including
+      projection axes, rotated surfaces, mip selection, and POM.
+- [x] Detail maps: define the normative albedo/normal/roughness contract,
+      neutral values, blend equations, mip/filter rules, and distance fade.
+- [x] Detail maps: add independent reference math/vectors and validate stable
+      layer ordering, references, UVs, sampler settings, role formats, ranges,
+      and fade bounds.
+- [x] Per-layer Normal Strength: define tangent-XY scaling as an additive
+      extension, preserving frozen shader-profile behavior when absent.
+- [x] Per-layer Blend Softness: define independent transition math without
+      changing Control Map or physical assignments; add the required extension
+      contract, `@2.2.0` profile, validation, and independent vectors.
+- [x] Per-layer Porosity: define optional descriptive metadata independently
+      of rendering and physics.
+- [x] Parallax Self-shadowing: specify a bounded light-ray reference algorithm,
       direct-light scope, bias, missing-height fallback, and vectors.
-- [ ] True Displacement: define physical units, direction, clamping, bounds,
-      LOD/tile continuity, baking, and separation from collider generation.
-- [ ] Material Distance LOD: define ordered distance bands, transitions,
-      availability preferences, and renderer quality-policy behavior.
-- [ ] BC5 core PBR: define a versioned role-specific fallback retaining source
+- [x] True Displacement: define physical units, direction, clamping, bounds,
+      LOD/tile continuity, baked-geometry handling, and separation from collider
+      generation in a versioned required extension.
+- [x] Material Distance LOD: define ordered distance bands, transitions,
+      feature availability preferences, advisory policy, and independence from
+      geometric LOD.
+- [x] BC5 core PBR: define a versioned role-specific fallback retaining source
       BC5 bytes, sampler, UV set, and normal strength.
-- [ ] GPU resources: specify R16/mip/source-byte preservation, packing rules,
+- [x] GPU resources: specify R16/mip/source-byte preservation, packing rules,
       texture-array tradeoffs, budgets, and explicit exhaustion behavior.
 - [ ] For every contract, add capability/version rules, invalid-input checks,
       cross-reader fixtures, and compatibility/fallback evidence.
@@ -113,9 +151,27 @@ design, metadata-only support, or skipped test does not count as completion.
 - [x] Add Macro Color reference math for sRGB decoding, three blend modes,
       four-layer influence, and local/shared coordinates with golden vectors.
 - [x] Add Macro Normal and RNM reference math with golden vectors.
-- [ ] Add deterministic anti-tiling, stochastic, and triplanar reference math.
-- [ ] Add Detail Map, per-layer control, self-shadow, displacement, and distance
-      LOD reference evaluators and bounded numerical tests.
+- [x] Add deterministic anti-tiling and triplanar reference math with
+      independent golden vectors.
+- [x] Add Detail Map reference evaluators and bounded numerical tests.
+- [x] Add per-layer Normal Strength reference evaluation and independent
+      vectors for strength scaling and weighted layer composition.
+- [x] Add Blend Softness reference evaluation with stable normalization,
+      max-subtracted log-sum-exp, and independent golden vectors.
+- [x] Add deterministic stochastic-sampling contract and reference math with
+      bounded sample counts, derivative behavior, and independent parity vectors.
+- [x] Validate ordered Porosity metadata and bounded values with independent
+      descriptor vectors; no rendering evaluator is defined by this contract.
+- [x] Add the bounded self-shadow POM-intersection/light-ray evaluator and
+      independent golden vectors; the POM view ray uses material-height step
+      limits and the light ray uses the self-shadow extension limits.
+- [x] Add bounded displacement offset, conservative-bounds, and subdivision
+      reference math with independent vectors.
+- [x] Add bounded distance-band selection and smooth crossfade reference math
+      with independent vectors and malformed-range tests.
+- [x] Validate per-layer Normal Strength version, four-layer profile, ordered
+      surface IDs, extension declarations, value count, and strength bounds;
+      register required-reader support only after runtime rendering passes.
 - [ ] Update ADM specification, extension/capability/shader registries, profiles,
       revision governance, validators, and fixtures for each adopted contract.
 - [ ] Keep historical shader profiles frozen; version all changed behavior.
@@ -188,24 +244,74 @@ design, metadata-only support, or skipped test does not count as completion.
       magnified and minified views and measure the shared edge.
 - [ ] Macro Normal: verify filtered mip/gutter behavior, portable fallback
       equivalence, and cross-reader output.
-- [ ] Anti-tiling: expose bounded controls and render camera-, LOD-, and
-      tile-seam regressions.
+- [x] Expose bounded World Tile anti-tiling controls and use source-space
+      coordinates to preserve hash phase across adjacent tile actors.
+- [x] Render adjacent-tile anti-tiling seams at magnified and minified camera
+      scales with local UVs restarting on each actor.
+- [ ] Render anti-tiling LOD regressions and verify Blender consumer behavior
+      or its explicit unsupported-reader handling.
+- [x] Add deterministic anti-tiling to the World Tile detailed VTK preview for
+      layer color, scalar, and normal maps, with bounded project settings,
+      per-tap derivatives, transformed normals, and reproducible pixel tests.
+- [x] Add independent per-tap Parallax/POM height traversal to the World Tile
+      anti-tiling preview and verify rendered output for both parallax modes.
+- [ ] Complete World Tile anti-tiling with export serialization,
+      camera/LOD/tile-seam coverage, and Blender consumer support.
 - [ ] Stochastic sampling: expose bounded tap/sample controls and render
       determinism, camera-, LOD-, and tile-seam regressions.
-- [ ] Triplanar: author per-layer projection settings and report unsupported
+- [x] Triplanar: persist bounded global/per-surface projection settings in
+      projects and presets; expose preview controls and reject anti-tiling
       combinations.
-- [ ] Triplanar: render projection-axis and normal-frame regressions.
-- [ ] Detail Maps: author per-layer albedo/normal/roughness maps and neutral
-      defaults.
-- [ ] Detail Maps: render blend, mip, and distance-fade regressions.
-- [ ] Per-layer Normal Strength: author and render independent surface tests.
-- [ ] Per-layer Blend Softness: author and render boundary-transition tests.
-- [ ] Per-layer Porosity: author descriptive metadata without physics behavior.
+- [x] Triplanar: render a layered terrain fixture through the Detailed VTK
+      shader, including per-axis POM, and verify projection and per-surface
+      scale change pixels.
+- [x] Verify source-position projection continuity across adjacent preview
+      actors whose local mesh coordinates restart, at magnified and minified
+      camera scales.
+- [x] Verify toggling preview triplanar settings leaves exported physical
+      collider geometry and face-material assignments unchanged.
+- [ ] Triplanar: verify each projection axis, rotated/steep normal frames,
+      tangent normals, mip behavior, terrain-tile LOD/floating-origin
+      continuity, and unchanged Control Map weights.
+- [ ] Triplanar: export the normative ADM extension and implement/validate
+      Blender rendering, or retain explicit unsupported handling.
+- [x] Detail Maps: author per-layer maps in World Tile, persist project/preset
+      data, export required ADM references, and keep physical assignments fixed.
+- [x] Detail Maps: render albedo, normal, roughness, blend modes, and
+      camera-distance fade; verify Control Map weights and physical assignments
+      remain unchanged.
+- [ ] Detail Maps: verify exact mip/filter response and separately tiled
+      full-footprint gutter behavior across World Tile and Blender.
+- [x] Per-layer Normal Strength: author and render in World Tile, persist and
+      export the required extension, and preserve Control Map weights and
+      physical collider assignments.
+- [ ] Per-layer Normal Strength: compare cross-reader output for triplanar,
+      anti-tiling, and Detail/Macro composition, including filtering behavior.
+- [x] Per-layer Blend Softness: author and persist values in AWTP v19 and
+      terrain presets, render after height blending, and verify export leaves
+      Control Map inputs and physical collision assignments unchanged.
+- [x] Per-layer Porosity: author and persist descriptive values in AWTP v20
+      and preset v11; optionally export stable-ID-mapped metadata without
+      changing Control Maps or physical collision assignments.
 - [ ] Parallax self-shadowing: preview bounded direct-light effects and test
       missing-height fallback.
-- [ ] True displacement: preview bounded geometry changes and measure
-      silhouette, LOD/tile continuity, and collider independence.
-- [ ] Material Distance LOD: author ordered bands and verify cross-fade behavior.
+- [ ] World Tile displacement: persist bounded enable/scale/reference/cap
+      settings and texture identity without coupling them to collision data.
+- [ ] World Tile displacement: generate bounded offline preview geometry and
+      fail explicitly when subdivision or triangle budgets are exceeded.
+- [ ] World Tile displacement: verify real silhouette changes from multiple
+      camera angles and match the reference meter-space vectors.
+- [ ] World Tile displacement: recompute each LOD and preserve shared tile
+      boundary positions, UVs, samples, and subdivision points.
+- [ ] World Tile displacement: export the required ADM extension and verify
+      render geometry changes leave collider geometry and physical assignments
+      unchanged.
+- [ ] World Tile Distance LOD: author and persist advisory bands and feature
+      priorities independently of geometric LOD.
+- [ ] World Tile Distance LOD: render band transitions and measure color,
+      normal, and layer-weight continuity.
+- [ ] World Tile Distance LOD: exercise engine quality choices and verify
+      unchanged collision geometry and physical assignments.
 - [ ] Preview quality: expose quality policy without changing exported ADM data.
 - [ ] Integrate composable shader components with existing preview
       infrastructure; preserve fast paths and report unsupported combinations.
@@ -249,20 +355,50 @@ design, metadata-only support, or skipped test does not count as completion.
       near world X, then enable required LOCAL_UV import.
 - [ ] Blender Macro Normal: verify mip/filter, tile continuity, cross-reader,
       and full rendered round-trip conformance.
-- [ ] Blender anti-tiling: implement nodes or report unsupported behavior.
-- [ ] Blender stochastic sampling: implement bounded nodes or report unsupported
-      behavior.
+- [x] Blender anti-tiling: record the lack of exact unsigned 32-bit XOR/shift
+      operations in Blender 5.2 shader nodes; retain required-extension
+      rejection and verify the unsupported-reader validation path.
+- [x] Blender stochastic sampling: validate contract fields and explicitly
+      reject unsupported required instances; no approximate hash implementation.
+- [ ] World Tile stochastic sampling: add authoring, export, and a deterministic
+      VTK preview only after exact cell-hash parity and collider independence are
+      covered by rendered tests.
+- [ ] Blender stochastic sampling: add authoring/import/export and exact Cycles
+      rendering only after a bit-exact 32-bit hash path is available; verify
+      per-tap derivatives, mip response, POM order, and physical independence.
 - [ ] Blender triplanar: implement projection/normal nodes or report unsupported
-      behavior.
-- [ ] Blender Detail Maps: author/preserve albedo, normal, and roughness maps;
-      verify preview and round trips.
-- [ ] Blender Normal Strength: author/preserve and verify preview/round trips.
-- [ ] Blender Blend Softness: author/preserve and verify preview/round trips.
-- [ ] Blender Porosity: author/preserve descriptive metadata only.
+      behavior. Partial preview-only layer-map projection now has render
+      coverage for scale, offset, blend power, scalar/AO, height, and normal
+      transforms on signed X/Y/Z projections; per-projection mip/POM,
+      Control Map ordering, and required ADM extension support remain open.
+- [x] Blender Detail Maps: author/import/export albedo, normal, roughness,
+      UV transforms, blend modes, and distance fades; verify Cycles output and
+      `.blend` save/reload. The World Tile export regression confirms Control
+      Map weights and physical collider assignments remain unchanged.
+- [ ] Blender Detail Maps: verify exact mip/filter response and separately
+      tiled full-footprint gutter behavior across both consumers.
+- [x] Blender Normal Strength: author/preserve and verify preview, required
+      import/export, save/reload, and Cycles output.
+- [x] Blender Blend Softness: author/preserve required data and verify Cycles
+      preview plus import/export and `.blend` round trips.
+- [x] Blender Porosity: author, import/export, and preserve descriptive
+      metadata through `.blend` save/reload without changing shader output.
 - [ ] Blender self-shadowing: render only supported direct-light behavior and
       test fallback.
-- [ ] Blender displacement: render true silhouette changes or report unsupported.
-- [ ] Blender Material Distance LOD: author and render supported distance bands.
+- [x] Keep Blender's required displacement path explicitly unsupported until
+      geometry preview/baking and silhouette tests pass.
+- [ ] Blender displacement: author/import/export bounded settings and preserve
+      geometry state through `.blend` and ADM round trips.
+- [ ] Blender displacement: render true geometry displacement and verify
+      silhouette, normals/tangents, and conservative bounds in Cycles.
+- [ ] Blender displacement: bake render geometry, set `DISPLACEMENT_BAKED`,
+      prevent reapplication, and preserve the separate collider.
+- [ ] Blender Distance LOD: author/import/export advisory bands and verify
+      `.blend` and ADM preservation.
+- [ ] Blender Distance LOD: render Cycles transitions and verify color,
+      normals, layer weights, and geometry-LOD independence.
+- [ ] Blender Distance LOD: exercise quality-policy fallback and preserve
+      collision geometry and physical assignments.
 - [ ] Integrate physical assignments, validation, import/export, save/reload,
       and collider round-trip in Blender.
 - [ ] Preserve unsupported/unknown data safely and disclose actual renderer
@@ -282,6 +418,9 @@ design, metadata-only support, or skipped test does not count as completion.
 - [ ] Create comparison scenes for anti-tiling and stochastic sampling.
 - [ ] Create comparison scenes for triplanar and Detail Maps.
 - [ ] Create comparison scenes for self-shadowing and displacement.
+- [ ] Create an original brick displacement fixture on a sphere and plane;
+      render undeformed, normal-mapped, parallax, POM, self-shadow, and
+      displaced variants from multiple camera/light angles.
 - [ ] Create a portable multi-tile AWTP reference world with irregular edges,
       multiple LODs, more than four world surfaces, new maps/effects, and
       separate colliders with automatic and manual physical assignments.

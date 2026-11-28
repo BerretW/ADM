@@ -43,6 +43,59 @@ applies a shared-world or local-UV BC5 normal overlay to registered four-layer
 terrain using tangent-frame conversion and reoriented normal mapping. It does
 not change weights or physical collider assignments.
 
+`ADM-TERRAIN-DETAIL-MAPS-1` is an optional renderer capability defined by
+[`ADM_terrain_detail_maps_v1`](extensions/ADM_terrain_detail_maps_v1.md). It
+applies per-layer albedo, tangent-normal, and roughness maps before terrain
+layer blending, including the specified filtering and camera-distance fade.
+Detail maps do not change layer weights or physical collider assignments.
+Readers MUST advertise this capability only when they implement the complete
+extension contract; unknown required Detail Maps data is rejected.
+
+`ADM-TERRAIN-LAYER-NORMAL-STRENGTH-1` is an optional renderer capability
+defined by
+[`ADM_terrain_layer_normal_strength_v1`](extensions/ADM_terrain_layer_normal_strength_v1.md).
+It scales each base layer normal's tangent-space X and Y components before
+detail-normal composition and weighted layer blending. It does not change
+Control Map weights or physical assignments. Readers MUST advertise this
+capability only when they implement the complete extension contract; unknown
+required data is rejected.
+
+`ADM-TERRAIN-LAYER-BLEND-SOFTNESS-1` is an optional renderer capability defined
+by [`ADM_terrain_layer_blend_softness_v1`](extensions/ADM_terrain_layer_blend_softness_v1.md).
+It applies per-layer softness to final terrain weights after height blending
+for `adm.terrain.four_layer@2.2.0`. It does not change Control Map sampling,
+height-blend behavior, or physical assignments. Readers MUST advertise this
+capability only when they implement the complete extension contract; unknown
+required data is rejected.
+
+`ADM-TERRAIN-LAYER-POROSITY-1` is the metadata extension defined by
+[`ADM_terrain_layer_porosity_v1`](extensions/ADM_terrain_layer_porosity_v1.md).
+It records dimensionless per-layer porosity values for registered terrain
+materials without defining a render, moisture-response, or physical-collision
+effect. The extension is optional and MUST NOT be listed in
+`extensionsRequired`.
+
+`ADM-PARALLAX-SELF-SHADOW-1` is defined by
+[`ADM_parallax_self_shadow_v1`](extensions/ADM_parallax_self_shadow_v1.md).
+It ray-marches from a POM intersection toward each direct light and attenuates
+only that light's per-layer contribution. The extension is required whenever
+used; readers advertise this capability only after implementing its bounded
+algorithm and lighting scope.
+
+`ADM-MATERIAL-DISPLACEMENT-1` is defined by
+[`ADM_material_displacement_v1`](extensions/ADM_material_displacement_v1.md).
+It applies bounded, meter-scaled geometric displacement with explicit baked
+geometry state, subdivision, LOD, and tile-boundary requirements. Displacement
+does not modify collision geometry. Readers advertise this capability only
+after implementing the geometry and continuity requirements; unknown required
+data is rejected.
+
+`ADM-MATERIAL-DISTANCE-LOD-1` is defined by
+[`ADM_material_distance_lod_v1`](extensions/ADM_material_distance_lod_v1.md).
+It provides advisory, ordered material-feature preferences by camera distance,
+independent of geometric LOD. Readers may apply their own quality policy; the
+extension must not change collision geometry or physical classification.
+
 **Optional interactive display capability:** `ADM-INTERACTIVE-SURFACES-1` implements the exact
 `adm.surface.interactive@1.0.0` visual contract and the versioned surface binding extension
 [`ADM_interactive_surfaces_v1`](extensions/ADM_interactive_surfaces_v1.md). A core reader need not
@@ -370,11 +423,47 @@ does not conform. Readers MUST validate dimensions, exact per-level byte counts,
 alignment, color model, transfer function, and payload bounds before exposing a texture. A
 version 1 reader MUST select the portable fallback for every version 2-only format.
 
+For a BC5 texture referenced by a core `normalTexture`, writers that need both
+the original BC5 GPU data and a portable reconstructed RGB normal MUST use
+`ADM_texture_role_fallback_v1@1.0.0`. That extension supplies a separate,
+role-specific PNG without changing the historical two-channel
+`fallbackSource`. The `normalTexture` reference continues to define the sampler,
+UV set, and normal strength. Layered shader parameters continue to sample the
+BC5 primary source.
+
 For KTX2, `typeSize` MUST be 2 for R16_UNORM and 1 for every other format in this section. The
 KTX2 level index, DFD channel model, and transfer function MUST match the selected `vkFormat`;
 R8/R16 use the RGBSDA data model, BC4 uses the BC4 model, BC5 uses BC5, and BC7 uses BC7. DDS
 uses the corresponding DXGI identifier in the DX10 header. No version 2 format permits
 supercompression, arrays, cubemaps, or 3D images.
+
+### 8.8 GPU source preservation and runtime resource use
+
+ADM GPU texture sources are individual 2D images. Texture arrays, cubemaps, and 3D images are
+not part of ADM 1.0, including the version 2 texture capability. The image's declared format,
+dimensions, color space, channel interpretation, and stored mip levels define its source data.
+
+An authoring writer that receives a valid, unchanged GPU source MUST preserve its encoded source
+bytes and mip chain by default when the selected output profile can represent that source. A writer
+MUST NOT silently discard mip levels, reduce R16 or multichannel 16-bit precision, or replace a
+compatible GPU primary with a lower-precision source. If the requested output requires conversion,
+the writer MUST make the conversion explicit and report any precision loss. A preserved source that
+no longer matches edited image pixels MUST NOT be reused.
+
+Readers MAY keep images separate or pack them into renderer-local resources. Packing MUST NOT alter
+the serialized ADM sources. A reader that packs scalar maps MUST preserve their decoded sample values
+and MUST NOT resample maps to make their dimensions match. It MAY pack maps with different source
+encodings only when decoding and channel selection produce equivalent linear sampling semantics;
+otherwise it MUST keep them separate. Texture arrays MAY be used as an internal optimization only
+when the implementation can honor each source's dimensions, format, color-space interpretation,
+mip chain, channel role, and sampler behavior. An implementation MUST keep incompatible resources
+separate rather than silently changing those properties. These internal choices MUST NOT increase
+the number of material layers or change the physical classification of geometry.
+
+ADM does not prescribe a renderer's memory or texture-unit budget. A renderer MAY impose explicit
+resource limits. A reference preview that cannot satisfy a limit MUST report the exceeded limit and
+an actionable remedy; it MUST NOT silently omit maps, resample inputs, disable a material feature,
+or change physical assignments to fit the budget.
 
 ## 9. Morph targets / blend shapes (CORE, required support)
 

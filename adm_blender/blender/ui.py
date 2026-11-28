@@ -1458,6 +1458,19 @@ def draw_material(lay, context, mat):
             control_map.label(text="Linear weights affect visual blending only, not collider assignments",
                               icon="INFO")
 
+    if p.shader_key() in K.TERRAIN_CONTROL_MAP_PROFILES or p.terrain_triplanar_preview_enabled:
+        triplanar = lay.box()
+        triplanar.label(text="Terrain Triplanar Preview", icon="MOD_UVPROJECT")
+        triplanar.prop(p, "terrain_triplanar_preview_enabled")
+        if p.terrain_triplanar_preview_enabled:
+            triplanar.prop(p, "terrain_triplanar_preview_scale")
+            triplanar.prop(p, "terrain_triplanar_preview_blend_power")
+            triplanar.prop(p, "terrain_triplanar_preview_layer_scale")
+            triplanar.prop(p, "terrain_triplanar_preview_offset")
+            triplanar.label(text="Preview-only layer maps; POM and ADM export are unsupported", icon="INFO")
+            triplanar.label(text="Does not change Control Map weights or collider assignments",
+                            icon="INFO")
+
     if p.shader_key() in K.TERRAIN_MACRO_COLOR_PROFILES or p.macro_color_enabled:
         macro_color = lay.box()
         macro_color.label(text="Terrain Macro Color", icon="IMAGE_DATA")
@@ -1511,6 +1524,111 @@ def draw_material(lay, context, mat):
                                    icon="INFO")
             macro_normal.label(text="Changes normals only; terrain weights and collider assignments stay unchanged",
                                icon="INFO")
+
+    if (p.shader_key() in K.TERRAIN_CONTROL_MAP_PROFILES or p.terrain_detail_preview_enabled
+            or len(p.terrain_detail_layers)):
+        details = lay.box()
+        details.label(text="Terrain Detail Maps", icon="TEXTURE")
+        details.prop(p, "terrain_detail_preview_enabled")
+        if "_adm_terrain_detail_preview_fallback" in mat:
+            details.label(text=mat["_adm_terrain_detail_preview_fallback"], icon="ERROR")
+        supported = p.shader_key() in K.TERRAIN_CONTROL_MAP_PROFILES
+        if not supported:
+            details.label(text="The active shader profile cannot preview Terrain Detail Maps", icon="ERROR")
+        if p.terrain_detail_preview_enabled:
+            editor = details.column()
+            editor.enabled = supported
+            for index, detail in enumerate(p.terrain_detail_layers):
+                layer = editor.box()
+                layer.label(text=f"Layer {index + 1}: {detail.surface_id or 'unassigned'}")
+                for role in ("albedo", "normal", "roughness"):
+                    layer.template_ID(detail, f"{role}_image", new="image.new", open="image.open")
+                    row = layer.row(align=True)
+                    row.prop(detail, f"{role}_scale")
+                    row.prop(detail, f"{role}_offset")
+                    row.prop(detail, f"{role}_tex_coord")
+                    row = layer.row(align=True)
+                    row.prop(detail, f"{role}_strength")
+                    if role != "normal":
+                        row.prop(detail, f"{role}_blend_mode")
+                layer.prop(detail, "fade_enabled")
+                if detail.fade_enabled:
+                    row = layer.row(align=True)
+                    row.prop(detail, "fade_start_distance")
+                    row.prop(detail, "fade_end_distance")
+                if not any(getattr(detail, f"{role}_image") is not None
+                           for role in ("albedo", "normal", "roughness")):
+                    layer.label(text="Assign at least one map to this or another layer", icon="INFO")
+            details.label(text="Changes visual maps only; Control Map weights and collider assignments stay unchanged",
+                          icon="INFO")
+
+    if (p.shader_key() in K.TERRAIN_CONTROL_MAP_PROFILES
+            or p.terrain_layer_normal_strength_enabled):
+        normal_strength = lay.box()
+        normal_strength.label(text="Terrain Layer Normal Strength", icon="NORMALS_FACE")
+        normal_strength.prop(p, "terrain_layer_normal_strength_enabled")
+        if p.terrain_layer_normal_strength_enabled:
+            supported = p.shader_key() in K.TERRAIN_CONTROL_MAP_PROFILES
+            editor = normal_strength.column()
+            editor.enabled = supported
+            for index in range(4):
+                editor.prop(
+                    p, "terrain_layer_normal_strengths", index=index,
+                    text=f"Layer {index + 1}",
+                )
+            if not supported:
+                normal_strength.label(
+                    text="The active shader profile cannot preview per-layer Normal Strength",
+                    icon="ERROR",
+                )
+            normal_strength.label(
+                text="Changes base normals only; weights and collider assignments stay unchanged",
+                icon="INFO",
+            )
+
+    if (p.shader_key() in K.TERRAIN_BLEND_SOFTNESS_PROFILES
+            or p.terrain_layer_blend_softness_enabled):
+        blend_softness = lay.box()
+        blend_softness.label(text="Terrain Layer Blend Softness", icon="MOD_SMOOTH")
+        blend_softness.prop(p, "terrain_layer_blend_softness_enabled")
+        supported = p.shader_key() in K.TERRAIN_BLEND_SOFTNESS_PROFILES
+        if p.terrain_layer_blend_softness_enabled:
+            editor = blend_softness.column()
+            editor.enabled = supported
+            for index in range(4):
+                editor.prop(
+                    p, "terrain_layer_blend_softnesses", index=index,
+                    text=f"Layer {index + 1}",
+                )
+            if not supported:
+                blend_softness.label(
+                    text="Select terrain profile 2.2.0 to author Blend Softness",
+                    icon="ERROR",
+                )
+            blend_softness.label(
+                text="0 preserves linear weights; 1 applies a square root before normalization",
+                icon="INFO",
+            )
+            blend_softness.label(
+                text="Applied after height blending; visual only, physical assignments stay unchanged",
+                icon="INFO",
+            )
+
+    if (p.shader_key() in K.TERRAIN_CONTROL_MAP_PROFILES
+            or p.terrain_layer_porosity_enabled):
+        porosity = lay.box()
+        porosity.label(text="Terrain Layer Porosity", icon="INFO")
+        porosity.prop(p, "terrain_layer_porosity_enabled")
+        if p.terrain_layer_porosity_enabled:
+            for index in range(4):
+                porosity.prop(
+                    p, "terrain_layer_porosities", index=index,
+                    text=f"Layer {index + 1}",
+                )
+            porosity.label(
+                text="Descriptive fraction only; no rendering, moisture response, or physics effect",
+                icon="INFO",
+            )
 
     controls = lay.box()
     controls.label(text="ADM Vertex Control", icon="COLOR")

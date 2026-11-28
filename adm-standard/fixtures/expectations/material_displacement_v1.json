@@ -1,0 +1,108 @@
+{
+  "extension": "ADM_material_displacement_v1",
+  "version": "1.0.0",
+  "vectors": [
+    {
+      "name": "positive displacement follows geometric normal",
+      "sampleHeight": 0.75,
+      "scaleMeters": 4.0,
+      "referenceHeight": 0.5,
+      "maxDisplacementMeters": 1.0,
+      "invert": false,
+      "enabled": true,
+      "geometryState": "BASE",
+      "expectedMeters": 1.0
+    },
+    {
+      "name": "lower sample moves inward",
+      "sampleHeight": 0.25,
+      "scaleMeters": 4.0,
+      "referenceHeight": 0.5,
+      "maxDisplacementMeters": 1.0,
+      "invert": false,
+      "enabled": true,
+      "geometryState": "BASE",
+      "expectedMeters": -1.0
+    },
+    {
+      "name": "inversion precedes reference height",
+      "sampleHeight": 0.25,
+      "scaleMeters": 4.0,
+      "referenceHeight": 0.5,
+      "maxDisplacementMeters": 1.0,
+      "invert": true,
+      "enabled": true,
+      "geometryState": "BASE",
+      "expectedMeters": 1.0
+    },
+    {
+      "name": "maximum displacement clamps positive offsets",
+      "sampleHeight": 1.0,
+      "scaleMeters": 4.0,
+      "referenceHeight": 0.0,
+      "maxDisplacementMeters": 0.5,
+      "invert": false,
+      "enabled": true,
+      "geometryState": "BASE",
+      "expectedMeters": 0.5
+    },
+    {
+      "name": "maximum displacement clamps negative offsets",
+      "sampleHeight": 0.0,
+      "scaleMeters": 4.0,
+      "referenceHeight": 1.0,
+      "maxDisplacementMeters": 0.5,
+      "invert": false,
+      "enabled": true,
+      "geometryState": "BASE",
+      "expectedMeters": -0.5
+    },
+    {
+      "name": "disabled displacement is neutral",
+      "sampleHeight": 1.0,
+      "scaleMeters": 4.0,
+      "referenceHeight": 0.0,
+      "maxDisplacementMeters": 0.5,
+      "invert": false,
+      "enabled": false,
+      "geometryState": "BASE",
+      "expectedMeters": 0.0
+    },
+    {
+      "name": "zero displacement bound is neutral",
+      "sampleHeight": 1.0,
+      "scaleMeters": 4.0,
+      "referenceHeight": 0.0,
+      "maxDisplacementMeters": 0.0,
+      "invert": false,
+      "enabled": true,
+      "geometryState": "BASE",
+      "expectedMeters": 0.0
+    },
+    {
+      "name": "baked geometry is never displaced again",
+      "sampleHeight": 1.0,
+      "scaleMeters": 4.0,
+      "referenceHeight": 0.0,
+      "maxDisplacementMeters": 0.5,
+      "invert": false,
+      "enabled": false,
+      "geometryState": "DISPLACEMENT_BAKED",
+      "expectedMeters": 0.0
+    }
+  ],
+  "geometryVectors": {
+    "bounds": {
+      "minimum": [0.0, 1.0, 2.0],
+      "maximum": [3.0, 4.0, 5.0],
+      "maxDisplacementMeters": 0.5,
+      "expectedMinimum": [-0.5, 0.5, 1.5],
+      "expectedMaximum": [3.5, 4.5, 5.5]
+    },
+    "subdivision": {
+      "sourceTriangles": 100,
+      "level": 2,
+      "expectedTriangles": 1600
+    }
+  }
+}

@@ -13,14 +13,14 @@ import numpy as np
 from PIL import Image
 
 from awt.adm_export import (INDEX_NAME, ExportSettings, _core, _palette_conflict_details, changed_tiles, color1,
-                            export_tiles, group_masks, prepare_adm_texture, rules_outdated,
+                            build_surfaces, export_tiles, group_masks, prepare_adm_texture, rules_outdated,
                             seam_consistent_weights, triangle_masks,
                             _shared_lod_palette_masks, _world_vertex_key)
 from awt.material import (Band, Biome, BiomeSurface, MacroColorSettings, MacroNormalSettings, MapSlot,
                           PhysicalMaterial, Surface, TerrainMaterial, prepare_texture)
 from awt.pipeline import BuildParams, build, load_manifest
 from awt.ply import read_ply, weight_fields, write_ply
-from awt.project import Project, load_project
+from awt.project import PROJECT_VERSION, Project, load_project
 from awt.roads import Road
 from awt.texturing import quantize
 from tests.test_pipeline import _terrain
@@ -111,7 +111,7 @@ def _spatial_region_palette_metrics(manifest, region_m):
                 allowed[vertex_index] &= boundary_supports[key]
             channels = np.left_shift(np.uint64(1), np.arange(weights.shape[1], dtype=np.uint64))
             retained = np.where((allowed[:, None] & channels[None, :]) != 0, weights, 0)
-            tile_render_records.append((vertices, _faces, retained))
+            tile_render_records.append((vertices, _faces, retained, _palettes))
             totals = weights.astype(np.uint64).sum(axis=1)
             kept = retained.astype(np.uint64).sum(axis=1)
             errors = np.divide(totals - kept, totals, out=np.zeros(len(weights), float), where=totals > 0)
@@ -206,7 +206,7 @@ def _render_palette_strategy_comparison(manifest, surface_ids, export_dir, tile,
         raise AssertionError("The exported mesh does not reference every source vertex")
     face_weights /= face_weight_counts[:, None]
 
-    region_vertices, region_faces, region_weights = region_records[tile["id"]][lod_index]
+    region_vertices, region_faces, region_weights, _region_palettes = region_records[tile["id"]][lod_index]
     if len(region_vertices) != len(vertices) or not np.array_equal(region_faces, faces):
         raise AssertionError("Spatial-region and face-mask meshes do not match")
     angles = np.arange(len(surface_ids), dtype=np.float64) * (2.0 * np.pi / len(surface_ids))
@@ -232,6 +232,161 @@ def _render_palette_strategy_comparison(manifest, surface_ids, export_dir, tile,
             "changed_pixel_fraction": float(np.count_nonzero(pixel_errors) / len(pixel_errors)),
         }
     return results
+
+
+def _exported_palette_render_data(doc, chunks, vertices, faces, surface_ids, tile, lod_index=0):
+    half_width, half_height = (size / 2.0 for size in tile["size_m"])
+    surface_indices = {surface_id: index for index, surface_id in enumerate(surface_ids)}
+    local_indices = {
+        (round(float(vertex["x"]), 5), round(float(vertex["y"]), 5)): index
+        for index, vertex in enumerate(vertices)
+    }
+    face_indices = {tuple(sorted(map(int, face))): index for index, face in enumerate(faces)}
+    face_palettes = np.zeros(len(faces), dtype=np.uint64)
+    face_seen = np.zeros(len(faces), dtype=bool)
+    weights = np.zeros((len(vertices), len(surface_ids)), dtype=np.float64)
+    weight_counts = np.zeros(len(vertices), dtype=np.uint32)
+
+    for primitive in doc["meshes"][lod_index]["primitives"]:
+        attributes = primitive["attributes"]
+        positions = _accessor(doc, chunks, attributes["POSITION"])
+        colors = _accessor(doc, chunks, attributes["COLOR_1"])
+        palette_ids = doc["materials"][primitive["material"]]["extensions"][
+            "ADM_terrain_surface_v1"]["surfaceIds"]
+        source_vertices = np.asarray([
+            local_indices[(round(float(position[0] + half_width), 5),
+                           round(float(-position[2] + half_height), 5))]
+            for position in positions
+        ], dtype=np.int64)
+        for vertex_index, color in zip(source_vertices, colors):
+            for slot, surface_id in enumerate(palette_ids):
+                weights[vertex_index, surface_indices[surface_id]] += color[slot]
+            weight_counts[vertex_index] += 1
+
+        palette = sum(1 << surface_indices[surface_id] for surface_id in palette_ids)
+        indices = _accessor(doc, chunks, primitive["indices"]).astype(np.int64).reshape(-1, 3)
+        for triangle in source_vertices[indices]:
+            face_index = face_indices[tuple(sorted(map(int, triangle)))]
+            if face_seen[face_index]:
+                raise AssertionError("The exported mesh contains a duplicate source triangle")
+            face_seen[face_index] = True
+            face_palettes[face_index] = palette
+
+    if not np.all(weight_counts > 0) or not np.all(face_seen):
+        raise AssertionError("The exported palette data does not cover every source vertex and triangle")
+    weights /= weight_counts[:, None]
+    return weights, face_palettes
+
+
+def _render_layered_palette(vertices, faces, weights, face_palettes, surfaces, material,
+                            tile_size_m, tile_dimensions):
+    import pyvista as pv
+    from vtkmodules.vtkRenderingCore import vtkPolyDataMapper
+
+    from awt.adm_export import _slots
+    from awt.gui.material_panel import _mesh_with_tangents
+    from awt.gui.preview_shader import install_layered_preview
+
+    plotter = pv.Plotter(off_screen=True, window_size=(256, 256))
+    plotter.set_background("black")
+    white = pv.numpy_to_texture(np.full((2, 2, 3), 255, dtype=np.uint8))
+    white.SetUseSRGBColorSpace(True)
+    orm = pv.numpy_to_texture(np.full((2, 2, 3), 255, dtype=np.uint8))
+    normal = pv.numpy_to_texture(np.full((2, 2, 3), (128, 128, 255), dtype=np.uint8))
+    texture_units = plotter.render_window.GetTextureUnitManager().GetNumberOfTextureUnits() or 16
+    texture_cache = {}
+    points = np.column_stack((vertices["x"], vertices["y"], vertices["z"])).astype(np.float32)
+    groups = sorted(int(mask) for mask in np.unique(face_palettes))
+
+    try:
+        for mask in groups:
+            selected_faces = faces[face_palettes == mask]
+            keep, local = np.unique(selected_faces.ravel(), return_inverse=True)
+            mesh = pv.PolyData.from_regular_faces(points[keep], local.reshape(-1, 3))
+            mesh.point_data["Normals"] = np.column_stack(
+                (vertices["nx"][keep], vertices["ny"][keep], vertices["nz"][keep])
+            ).astype(np.float32)
+            mesh.point_data.active_normals_name = "Normals"
+            mesh.active_texture_coordinates = np.column_stack(
+                (vertices["s"][keep], 1.0 - vertices["t"][keep])
+            ).astype(np.float32)
+            slots = _slots(mask)
+            mesh.point_data["layer_weights"] = (
+                color1(weights[keep], slots).astype(np.float32) / 255.0
+            )
+            mesh = _mesh_with_tangents(mesh, pv)
+            actor = plotter.add_mesh(
+                mesh, texture=white, pbr=True, metallic=1, roughness=1,
+                smooth_shading=True, show_edges=False, render=False,
+            )
+            mapper = vtkPolyDataMapper()
+            mapper.SetInputData(mesh)
+            mapper.ScalarVisibilityOff()
+            actor.SetMapper(mapper)
+            actor.prop.SetTexture("albedoTex", white)
+            actor.prop.SetORMTexture(orm)
+            actor.prop.SetNormalTexture(normal)
+            actor.prop.SetEmissiveTexture(white)
+            actor.prop.SetEmissiveFactor(1, 1, 1)
+            layers = [surfaces[slot] for slot in slots]
+            install_layered_preview(
+                actor, pv, layers, [1] * len(layers), material,
+                height_blend=material.height_blend_enabled,
+                transition=material.height_blend_transition,
+                strength=material.height_blend_strength,
+                texture_units=texture_units,
+                vertex_weights="layer_weights",
+                uv_scales=material.uv_scale(tile_size_m, layers),
+                texture_cache=texture_cache,
+            )
+
+        width, height = tile_dimensions
+        center = np.array((width / 2.0, height / 2.0,
+                           (float(vertices["z"].min()) + float(vertices["z"].max())) / 2.0))
+        distance = max(width, height)
+        camera = center + np.array((distance * 0.7, -distance * 0.9, distance * 1.8))
+        plotter.camera_position = [camera, center, (0.0, 0.0, 1.0)]
+        plotter.camera.zoom(1.05)
+        plotter.show(auto_close=False)
+        return plotter.screenshot(return_img=True)[..., :3].astype(np.int16)
+    finally:
+        plotter.close()
+
+
+def _render_layered_palette_strategy_comparison(manifest, material, surface_ids, export_dir, tile,
+                                                region_records, lod_index=0):
+    lod = tile["lods"][lod_index]
+    vertices, faces = read_ply(os.path.join(manifest["_dir"], lod["file"]))
+    doc, chunks = _read_adm(os.path.join(export_dir, tile["id"] + ".adm"))
+    face_weights, face_palettes = _exported_palette_render_data(
+        doc, chunks, vertices, faces, surface_ids, tile, lod_index)
+    region_vertices, region_faces, region_weights, region_palettes = (
+        region_records[tile["id"]][lod_index])
+    if (len(region_vertices) != len(vertices) or not np.array_equal(region_faces, faces)
+            or not np.array_equal(region_vertices, vertices)):
+        raise AssertionError("Spatial-region and face-mask source meshes do not match")
+    if not material.height_blend_enabled or material.parallax_mode != "PARALLAX_OCCLUSION":
+        raise AssertionError("The layered strategy benchmark requires height blending and POM")
+    surfaces = build_surfaces(manifest, material)
+    if any(not surface.height_map.path or surface.parallax_scale <= 0 for surface in surfaces):
+        raise AssertionError("The layered strategy benchmark requires height and parallax maps")
+
+    face_image = _render_layered_palette(
+        vertices, faces, face_weights, face_palettes, surfaces, material,
+        float(manifest["tile_size_m"]), tile["size_m"])
+    region_image = _render_layered_palette(
+        region_vertices, region_faces, region_weights, region_palettes,
+        surfaces, material, float(manifest["tile_size_m"]), tile["size_m"])
+    visible = np.maximum(np.max(face_image, axis=2), np.max(region_image, axis=2)) > 5
+    errors = np.abs(face_image[visible] - region_image[visible])
+    pixel_errors = errors.max(axis=1)
+    return {
+        "mean_absolute_rgb": float(errors.mean()),
+        "p95_pixel_max_absolute": float(np.percentile(pixel_errors, 95)),
+        "changed_pixel_fraction": float(np.count_nonzero(pixel_errors) / len(pixel_errors)),
+        "height_blend": material.height_blend_enabled,
+        "parallax_mode": material.parallax_mode,
+    }
 
 
 def _read_rgba16_png(data):
@@ -334,6 +489,12 @@ class ExportTest(unittest.TestCase):
             self.assertEqual(len(material["extensions"]["ADM_terrain_surface_v1"]["surfaceIds"]), 4)
             control = material["extensions"][extension]
             self.assertEqual(control["mode"], "TEXTURE_RGBA")
+            self.assertEqual(control["mapping"], "WORLD_PLANAR_XZ")
+            self.assertNotIn("texCoord", control["texture"])
+            bounds = self.manifest["bounds_m"]
+            np.testing.assert_allclose(control["origin"], [bounds[0], -bounds[3]])
+            np.testing.assert_allclose(
+                control["scale"], [1 / (bounds[2] - bounds[0]), 1 / (bounds[3] - bounds[1])])
             texture = doc["textures"][control["texture"]["index"]]
             sampler = doc["samplers"][texture["sampler"]]
             self.assertEqual(sampler["wrapS"], "CLAMP_TO_EDGE")
@@ -341,8 +502,8 @@ class ExportTest(unittest.TestCase):
             image = doc["images"][texture["source"]]
             image_path = os.path.join(self.settings.out_dir, *image["uri"].split("/"))
             pixels = np.asarray(Image.open(image_path).convert("RGBA"))
-            self.assertEqual(pixels.shape, (16, 16, 4))
-            np.testing.assert_array_equal(pixels.sum(axis=2), np.full((16, 16), 255, dtype=np.uint16))
+            self.assertEqual(pixels.shape, (32, 32, 4))
+            np.testing.assert_array_equal(pixels.sum(axis=2), np.full((32, 32), 255, dtype=np.uint16))
         self.assertEqual(changed_tiles(self.manifest, self.material, self.settings), [])
         self.settings.control_map_resolution = 32
         self.assertEqual(set(changed_tiles(self.manifest, self.material, self.settings)),
@@ -360,14 +521,218 @@ class ExportTest(unittest.TestCase):
             out_dir=os.path.join(self.tmp.name, "adm_embedded"), embed_textures=True,
             palette_conflict_policy="APPROXIMATE", control_map_resolution=16)
         export_tiles(self.manifest, self.material, embedded, "all")
-        embedded_doc, _ = _read_adm(os.path.join(embedded.out_dir, self.manifest["tiles"][0]["id"] + ".adm"))
+        embedded_doc, _ = _read_adm(
+            os.path.join(embedded.out_dir, self.manifest["tiles"][0]["id"] + ".adm"))
         extension_data = embedded_doc["materials"][0]["extensions"]["ADM_terrain_control_map_v1"]
         embedded_image = embedded_doc["images"][
             embedded_doc["textures"][extension_data["texture"]["index"]]["source"]]
         self.assertIn("bufferView", embedded_image)
         self.assertNotIn("uri", embedded_image)
 
-    def test_external_control_map_does_not_change_physical_collider_assignments(self):
+    def test_control_map_uses_shared_global_image_and_mapping_across_tiles(self):
+        mask_path = os.path.join(self.tmp.name, "world-control-mask.png")
+        mask = np.zeros((8, 8, 4), dtype=np.uint8)
+        mask[..., 0] = np.arange(8, dtype=np.uint8)[None, :] * 36
+        mask[..., 1] = 255 - mask[..., 0]
+        Image.fromarray(mask).save(mask_path)
+        self.material.external_control_map_path = mask_path
+        self.material.external_control_map_surface_ids = [
+            surface.id for surface in self.material.surfaces[:4]]
+        settings = ExportSettings(
+            out_dir=os.path.join(self.tmp.name, "adm-global-control-map"),
+            palette_conflict_policy="APPROXIMATE", control_map_resolution=16)
+
+        export_tiles(self.manifest, self.material, settings, "all")
+
+        shared_uri = None
+        shared_pixels = None
+        shared_mapping = None
+        for tile in self.manifest["tiles"]:
+            doc, _chunks = _read_adm(os.path.join(settings.out_dir, tile["id"] + ".adm"))
+            material = next(
+                item for item in doc["materials"]
+                if "ADM_terrain_control_map_v1" in item["extensions"])
+            control = material["extensions"]["ADM_terrain_control_map_v1"]
+            self.assertEqual(control["mapping"], "WORLD_PLANAR_XZ")
+            self.assertNotIn("texCoord", control["texture"])
+            mapping = (control["origin"], control["scale"])
+            if shared_mapping is None:
+                shared_mapping = mapping
+            else:
+                self.assertEqual(mapping, shared_mapping)
+            texture = doc["textures"][control["texture"]["index"]]
+            image = doc["images"][texture["source"]]
+            self.assertIn("uri", image)
+            if shared_uri is None:
+                shared_uri = image["uri"]
+            else:
+                self.assertEqual(image["uri"], shared_uri)
+            with Image.open(os.path.join(settings.out_dir, *image["uri"].split("/"))) as source:
+                pixels = np.asarray(source.convert("RGBA"))
+            self.assertEqual(pixels.shape, (32, 32, 4))
+            if shared_pixels is None:
+                shared_pixels = pixels
+            else:
+                np.testing.assert_array_equal(pixels, shared_pixels)
+
+        too_large = ExportSettings(
+            out_dir=os.path.join(self.tmp.name, "adm-oversized-control-map"),
+            control_map_resolution=4096)
+        with self.assertRaisesRegex(ValueError, "Shared Control Map would be 8192x8192"):
+            export_tiles(self.manifest, self.material, too_large, "all")
+        self.assertFalse(os.path.exists(too_large.out_dir))
+
+    def test_detail_maps_preserve_control_weights_and_physical_collision_assignments(self):
+        from adm_blender.core import gputex
+
+        self.material.terrain_shader_version = "2.1.0"
+        self.params.collision_max_error_m = 0.8
+        self.params.collision_max_triangles_per_tile = 4096
+        physical = PhysicalMaterial("Terrain", 0.65, 0.1, "adm.phys.ground.v1")
+        self.material.physical_materials.append(physical)
+        self.material.ensure_physical_paint(65, 49)
+        self.material.physical_paint.fill(0)
+        self.settings.control_map_resolution = 16
+        build(self.params, self.material)
+        manifest = load_manifest(self.params.out_dir)
+        tile_id = manifest["tiles"][0]["id"]
+
+        baseline_dir = os.path.join(self.tmp.name, "adm-detail-baseline")
+        self.settings.out_dir = baseline_dir
+        export_tiles(manifest, self.material, self.settings, "selected", [tile_id])
+        baseline_doc, baseline_chunks = _read_adm(os.path.join(baseline_dir, tile_id + ".adm"))
+
+        surface = self.material.surface("grass")
+        surface.normal_strength = 0.65
+        surface.blend_softness = 0.65
+        with self.assertRaisesRegex(ValueError, "profile 2.2.0"):
+            export_tiles(manifest, self.material, self.settings, "selected", [tile_id])
+        self.material.terrain_shader_version = "2.2.0"
+        self.material.terrain_porosity_enabled = True
+        surface.porosity = 0.35
+        detail_paths = {}
+        for name, pixels in (
+            ("albedo", (90, 150, 70)),
+            ("normal", (160, 128, 255)),
+            ("roughness", (96, 96, 96)),
+        ):
+            path = os.path.join(self.tmp.name, f"detail-{name}.png")
+            Image.new("RGB", (8, 8), pixels).save(path)
+            detail_paths[name] = path
+            setattr(surface.detail_maps, name, path)
+        surface.detail_maps.scale = [8.0, 4.0]
+        surface.detail_maps.offset = [0.25, -0.5]
+        surface.detail_maps.fade_start_distance = 20.0
+        surface.detail_maps.fade_end_distance = 80.0
+
+        detail_dir = os.path.join(self.tmp.name, "adm-detail-enabled")
+        self.settings.out_dir = detail_dir
+        export_tiles(manifest, self.material, self.settings, "selected", [tile_id])
+        detail_doc, detail_chunks = _read_adm(os.path.join(detail_dir, tile_id + ".adm"))
+        detail_ext = "ADM_terrain_detail_maps_v1"
+        self.assertIn(detail_ext, detail_doc["extensionsUsed"])
+        self.assertIn(detail_ext, detail_doc["extensionsRequired"])
+        normal_strength_ext = "ADM_terrain_layer_normal_strength_v1"
+        blend_softness_ext = "ADM_terrain_layer_blend_softness_v1"
+        porosity_ext = "ADM_terrain_layer_porosity_v1"
+        self.assertIn(normal_strength_ext, detail_doc["extensionsUsed"])
+        self.assertIn(normal_strength_ext, detail_doc["extensionsRequired"])
+        self.assertIn(blend_softness_ext, detail_doc["extensionsUsed"])
+        self.assertIn(blend_softness_ext, detail_doc["extensionsRequired"])
+        self.assertIn(porosity_ext, detail_doc["extensionsUsed"])
+        self.assertNotIn(porosity_ext, detail_doc["extensionsRequired"])
+
+        def control_pixels(doc, out_dir):
+            material = next(
+                item for item in doc["materials"]
+                if "ADM_terrain_control_map_v1" in item["extensions"]
+            )
+            control = material["extensions"]["ADM_terrain_control_map_v1"]
+            texture = doc["textures"][control["texture"]["index"]]
+            image = doc["images"][texture["source"]]
+            with Image.open(Path(out_dir, image["uri"])) as source:
+                return np.asarray(source.convert("RGBA"))
+
+        np.testing.assert_array_equal(
+            control_pixels(baseline_doc, baseline_dir),
+            control_pixels(detail_doc, detail_dir),
+        )
+
+        def visual_weights(doc, chunks):
+            return [
+                _accessor(doc, chunks, primitive["attributes"]["COLOR_1"])
+                for primitive in doc["meshes"][0]["primitives"]
+            ]
+
+        def collision_snapshot(doc, chunks):
+            collider_mesh = doc["meshes"][doc["colliders"][0]["mesh"]]
+            return [
+                (
+                    _accessor(doc, chunks, primitive["attributes"]["POSITION"]),
+                    _accessor(doc, chunks, primitive["indices"]),
+                    primitive.get("extensions"),
+                )
+                for primitive in collider_mesh["primitives"]
+            ]
+
+        before_weights = visual_weights(baseline_doc, baseline_chunks)
+        after_weights = visual_weights(detail_doc, detail_chunks)
+        self.assertEqual(len(before_weights), len(after_weights))
+        for before, after in zip(before_weights, after_weights):
+            np.testing.assert_array_equal(before, after)
+        before_collision = collision_snapshot(baseline_doc, baseline_chunks)
+        after_collision = collision_snapshot(detail_doc, detail_chunks)
+        self.assertEqual(len(before_collision), len(after_collision))
+        self.assertTrue(any("ADM_physical_surfaces_v1" in (extensions or {})
+                            for _positions, _indices, extensions in before_collision))
+        for before, after in zip(before_collision, after_collision):
+            np.testing.assert_array_equal(before[0], after[0])
+            np.testing.assert_array_equal(before[1], after[1])
+            self.assertEqual(before[2], after[2])
+
+        matching_materials = [
+            item for item in detail_doc["materials"]
+            if detail_ext in item.get("extensions", {})
+            and surface.id in item["extensions"][detail_ext]["surfaceIds"]
+        ]
+        self.assertTrue(matching_materials)
+        layer = next(
+            item for item in matching_materials[0]["extensions"][detail_ext]["layerMaps"]
+            if item["surfaceId"] == surface.id
+        )
+        self.assertEqual(layer["albedo"]["scale"], [8.0, 4.0])
+        self.assertEqual(layer["albedo"]["offset"], [0.25, -0.5])
+        self.assertEqual(layer["fade"], {"startDistance": 20.0, "endDistance": 80.0})
+        strength_data = matching_materials[0]["extensions"][normal_strength_ext]
+        self.assertIn(surface.id, strength_data["surfaceIds"])
+        self.assertEqual(
+            strength_data["normalStrengths"][strength_data["surfaceIds"].index(surface.id)],
+            0.65,
+        )
+        softness_data = matching_materials[0]["extensions"][blend_softness_ext]
+        self.assertIn(surface.id, softness_data["surfaceIds"])
+        self.assertEqual(
+            softness_data["softnesses"][softness_data["surfaceIds"].index(surface.id)],
+            0.65,
+        )
+        porosity_data = matching_materials[0]["extensions"][porosity_ext]
+        self.assertEqual(
+            porosity_data["surfaceIds"],
+            matching_materials[0]["extensions"][detail_ext]["surfaceIds"],
+        )
+        self.assertEqual(
+            porosity_data["porosities"][porosity_data["surfaceIds"].index(surface.id)],
+            0.35,
+        )
+        for name, expected_kind in (("normal", "BC5"), ("roughness", "R8")):
+            texture = detail_doc["textures"][layer[name]["texture"]["index"]]
+            image = detail_doc["images"][texture["source"]]
+            primary_bytes = Path(detail_dir, image["uri"]).read_bytes()
+            info = gputex.parse(primary_bytes, gputex.mime_of(primary_bytes), strict=True)
+            self.assertEqual(info["kind"], expected_kind)
+            self.assertFalse(info["srgb"])
+
+    def test_visual_control_and_preview_projection_effects_do_not_change_physical_colliders(self):
         self.params.collision_max_error_m = 0.8
         self.params.collision_max_triangles_per_tile = 4096
         self.material.physical_materials = [
@@ -413,6 +778,37 @@ class ExportTest(unittest.TestCase):
                 )
                 for primitive in mesh["primitives"]
             ]
+
+        self.material.anti_tiling.enabled = True
+        self.material.anti_tiling.seed = 37
+        self.material.anti_tiling.cell_size = 0.25
+        anti_settings = ExportSettings(
+            out_dir=os.path.join(self.tmp.name, "adm-anti-tiling-preview"),
+            palette_conflict_policy="APPROXIMATE")
+        export_tiles(manifest, self.material, anti_settings, "selected", [tile_id])
+        anti_doc, anti_chunks = _read_adm(
+            os.path.join(anti_settings.out_dir, tile_id + ".adm"))
+        self.assertNotIn("ADM_terrain_anti_tiling_v1", anti_doc["extensionsRequired"])
+        self.assertEqual(
+            collision_snapshot(anti_doc, anti_chunks),
+            collision_snapshot(baseline_doc, baseline_chunks),
+        )
+
+        self.material.triplanar.enabled = True
+        self.material.triplanar.scale = 1.5
+        self.material.triplanar.blend_power = 3
+        self.material.surface("grass").triplanar_scale = 2.0
+        triplanar_settings = ExportSettings(
+            out_dir=os.path.join(self.tmp.name, "adm-triplanar-preview"),
+            palette_conflict_policy="APPROXIMATE")
+        export_tiles(manifest, self.material, triplanar_settings, "selected", [tile_id])
+        triplanar_doc, triplanar_chunks = _read_adm(
+            os.path.join(triplanar_settings.out_dir, tile_id + ".adm"))
+        self.assertNotIn("ADM_terrain_triplanar_v1", triplanar_doc["extensionsRequired"])
+        self.assertEqual(
+            collision_snapshot(triplanar_doc, triplanar_chunks),
+            collision_snapshot(baseline_doc, baseline_chunks),
+        )
 
         baseline_ids = {
             material_id
@@ -497,7 +893,7 @@ class ExportTest(unittest.TestCase):
             surface.id for surface in project.material.surfaces[:4]]
 
         payload = project.to_dict()
-        self.assertEqual(payload["format_version"], 16)
+        self.assertEqual(payload["format_version"], PROJECT_VERSION)
         self.assertEqual(payload["material"]["external_control_map"]["path"], "mask.png")
         restored = Project.from_dict(payload, project_path)
         self.assertEqual(restored.material.external_control_map_path, mask_path)
@@ -537,7 +933,7 @@ class ExportTest(unittest.TestCase):
         original_fingerprint = project.material.fingerprint(64)
 
         payload = project.to_dict()
-        self.assertEqual(payload["format_version"], 16)
+        self.assertEqual(payload["format_version"], PROJECT_VERSION)
         self.assertEqual(payload["material"]["macro_color"]["path"], "macro.png")
         self.assertEqual(payload["material"]["macro_normal"]["path"], "macro-normal.png")
         restored = Project.from_dict(payload, project_path)
@@ -558,6 +954,29 @@ class ExportTest(unittest.TestCase):
                          project.material.macro_color)
         self.assertEqual(Project.from_dict(legacy, project_path).material.macro_normal,
                          MacroNormalSettings())
+
+    def test_project_v20_blend_softness_and_porosity_round_trip(self):
+        project_path = os.path.join(self.tmp.name, "blend-softness.awtp")
+        project = Project(self.params, self.material, self.settings, path=project_path)
+        project.material.terrain_shader_version = "2.2.0"
+        project.material.surfaces[0].blend_softness = 0.4
+        project.material.terrain_porosity_enabled = True
+        project.material.surfaces[0].porosity = 0.35
+        project.save()
+
+        with open(project_path, encoding="utf-8") as handle:
+            payload = json.load(handle)
+        self.assertEqual(payload["format_version"], 20)
+        self.assertEqual(
+            payload["material"]["surfaces"][0]["blend_softness"], 0.4)
+        self.assertTrue(payload["material"]["terrain_porosity_enabled"])
+        self.assertEqual(payload["material"]["surfaces"][0]["porosity"], 0.35)
+
+        loaded = load_project(project_path)
+        self.assertEqual(loaded.material.terrain_shader_version, "2.2.0")
+        self.assertEqual(loaded.material.surfaces[0].blend_softness, 0.4)
+        self.assertTrue(loaded.material.terrain_porosity_enabled)
+        self.assertEqual(loaded.material.surfaces[0].porosity, 0.35)
 
     def test_macro_normal_validation_requires_png_with_two_channels(self):
         grayscale_path = os.path.join(self.tmp.name, "macro-normal-gray.png")
@@ -1160,7 +1579,7 @@ class ExportTest(unittest.TestCase):
         project.material.physical_paint[2:4, 3:6] = 0
         project.export.control_map_resolution = 128
         payload = project.to_dict()
-        self.assertEqual(payload["format_version"], 16)
+        self.assertEqual(payload["format_version"], PROJECT_VERSION)
         self.assertEqual(payload["export"]["control_map_resolution"], 128)
         self.assertEqual(payload["export"]["palette_conflict_policy"], "STRICT")
         restored = Project.from_dict(payload)
@@ -1554,6 +1973,16 @@ class ExportTest(unittest.TestCase):
         }, sort_keys=True))
         self.assertGreater(rendered_errors["spatial_region"]["mean_absolute_rgb"], 0.0)
         self.assertGreater(rendered_errors["face_mask"]["mean_absolute_rgb"], 0.0)
+        source_ids = [project.material.surface(name).id
+                      for name in manifest["texturing"]["surfaces"]]
+        layered_errors = _render_layered_palette_strategy_comparison(
+            manifest, project.material, source_ids, approximate.out_dir,
+            render_tile, region_render_records,
+        )
+        print("REFERENCE_LAYERED_PALETTE_STRATEGY_COMPARISON "
+              + json.dumps(layered_errors, sort_keys=True))
+        self.assertGreater(layered_errors["mean_absolute_rgb"], 0.0)
+        self.assertGreater(layered_errors["changed_pixel_fraction"], 0.0)
 
     def test_palette_metrics_on_noisy_irregular_multibiome_fixture(self):
         project_path = os.path.abspath(os.path.join(
@@ -1718,6 +2147,14 @@ class ExportTest(unittest.TestCase):
         print("PALETTE_RENDER_BENCHMARK " + json.dumps(rendered_errors, sort_keys=True))
         self.assertGreater(rendered_errors["spatial_region"]["mean_absolute_rgb"], 0.0)
         self.assertGreater(rendered_errors["face_mask"]["mean_absolute_rgb"], 0.0)
+        layered_errors = _render_layered_palette_strategy_comparison(
+            manifest, project.material, source_ids, settings.out_dir,
+            render_tile, region_render_records,
+        )
+        print("STRESS_LAYERED_PALETTE_STRATEGY_COMPARISON "
+              + json.dumps(layered_errors, sort_keys=True))
+        self.assertGreater(layered_errors["mean_absolute_rgb"], 0.0)
+        self.assertGreater(layered_errors["changed_pixel_fraction"], 0.0)
         selected_tile = manifest["tiles"][0]
         selected_result = export_tiles(
             manifest, project.material,
@@ -2094,7 +2531,7 @@ class ExportTest(unittest.TestCase):
         self.assertTrue(any("retains R16 in KTX2" in warning for warning in result["warnings"]))
         project = Project(self.params, self.material, self.settings)
         data = project.to_dict()
-        self.assertEqual(data["format_version"], 16)
+        self.assertEqual(data["format_version"], PROJECT_VERSION)
         restored = Project.from_dict(data)
         self.assertEqual((restored.export.gpu_container, restored.export.gpu_encoding), ("KTX2", "RGBA8"))
         self.assertEqual(self.material.rules_digest(), restored.material.rules_digest())
@@ -2189,7 +2626,7 @@ class ExportTest(unittest.TestCase):
                         shared = True
         self.assertTrue(shared)
         data = Project(self.params, self.material, self.settings).to_dict()
-        self.assertEqual(data["format_version"], 16)
+        self.assertEqual(data["format_version"], PROJECT_VERSION)
         self.assertEqual(Project.from_dict(data).material.surface("rock").gpu_encodings, rock.gpu_encodings)
         rock.gpu_encodings["height"] = "UNKNOWN"
         with self.assertRaisesRegex(ValueError, "unsupported per-map GPU encoding"):

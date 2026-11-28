@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 
 
 def _finite(value: float, name: str) -> float:
@@ -416,6 +417,124 @@ def terrain_macro_normal(
     return _blend_macro_normals(normalized_weights, adjusted)
 
 
+def terrain_detail_fade(
+    distance: float,
+    start_distance: float | None = None,
+    end_distance: float | None = None,
+) -> float:
+    """Return a smooth near-to-far detail fade; omitted distances keep full detail."""
+    distance = _finite(distance, "detail distance")
+    if distance < 0.0:
+        raise ValueError("detail distance must be non-negative")
+    if start_distance is None and end_distance is None:
+        return 1.0
+    if start_distance is None or end_distance is None:
+        raise ValueError("detail fade requires both start and end distances")
+    start = _finite(start_distance, "detail fade start")
+    end = _finite(end_distance, "detail fade end")
+    if start < 0.0 or end <= start or end > 1e9:
+        raise ValueError("detail fade distances must satisfy 0 <= start < end <= 1e9")
+    t = min(1.0, max(0.0, (distance - start) / (end - start)))
+    return 1.0 - t * t * (3.0 - 2.0 * t)
+
+
+def terrain_detail_albedo(
+    base_linear: Sequence[float],
+    detail_srgb: Sequence[float] | None,
+    strength: float = 1.0,
+    fade: float = 1.0,
+    blend_mode: str = "MULTIPLY",
+) -> tuple[float, float, float]:
+    """Apply a linearized detail albedo using MULTIPLY or LERP."""
+    if len(base_linear) != 3:
+        raise ValueError("detail albedo base must have three channels")
+    if blend_mode not in {"MULTIPLY", "LERP"}:
+        raise ValueError("detail albedo blend mode must be MULTIPLY or LERP")
+    base = tuple(_unit(value, "linear base albedo") for value in base_linear)
+    amount = _unit(strength, "detail albedo strength") * _unit(fade, "detail fade")
+    if detail_srgb is None:
+        return base
+    if len(detail_srgb) not in (3, 4):
+        raise ValueError("detail albedo sample must have three or four channels")
+    detail = tuple(_srgb_to_linear(value) for value in detail_srgb[:3])
+    if blend_mode == "MULTIPLY":
+        return tuple(old * (1.0 - amount + amount * new)
+                     for old, new in zip(base, detail))
+    return tuple((1.0 - amount) * old + amount * new
+                 for old, new in zip(base, detail))
+
+
+def terrain_detail_roughness(
+    base: float,
+    detail_sample: Sequence[float] | None,
+    strength: float = 1.0,
+    fade: float = 1.0,
+    blend_mode: str = "MULTIPLY",
+) -> float:
+    """Apply a linear red-channel detail roughness using MULTIPLY or LERP."""
+    base = _unit(base, "base roughness")
+    if blend_mode not in {"MULTIPLY", "LERP"}:
+        raise ValueError("detail roughness blend mode must be MULTIPLY or LERP")
+    amount = _unit(strength, "detail roughness strength") * _unit(fade, "detail fade")
+    detail = select_channel(detail_sample, 0)
+    if detail is None:
+        return base
+    if blend_mode == "MULTIPLY":
+        return base * (1.0 - amount + amount * detail)
+    return (1.0 - amount) * base + amount * detail
+
+
+def terrain_layer_normal_strength(
+    normal_tangent: Sequence[float] | None,
+    strength: float = 1.0,
+) -> tuple[float, float, float]:
+    """Scale a layer normal's tangent XY components before layer blending."""
+    strength = _unit(strength, "layer normal strength")
+    if normal_tangent is None:
+        return (0.0, 0.0, 1.0)
+    normal = _normalized_normal(normal_tangent, "layer tangent normal")
+    scaled = (normal[0] * strength, normal[1] * strength, normal[2])
+    length = math.sqrt(sum(component * component for component in scaled))
+    if length <= 1e-12:
+        return (0.0, 0.0, 1.0)
+    return tuple(component / length for component in scaled)
+
+
+def terrain_layer_normals(
+    weights: Sequence[float],
+    normals: Sequence[Sequence[float] | None],
+    strengths: Sequence[float] | None = None,
+) -> tuple[float, float, float]:
+    """Apply each layer's normal strength, then blend in the profile's order."""
+    if len(weights) != len(normals):
+        raise ValueError("layer weights and normals must have equal lengths")
+    if strengths is None:
+        strengths = (1.0,) * len(normals)
+    if len(strengths) != len(normals):
+        raise ValueError("layer normal strengths must match the layer count")
+    adjusted = [
+        terrain_layer_normal_strength(normal, strength)
+        for normal, strength in zip(normals, strengths)
+    ]
+    return blend_normals(weights, adjusted)
+
+
+def terrain_detail_normal(
+    base_tangent: Sequence[float] | None,
+    detail_sample: Sequence[float] | None,
+    strength: float = 1.0,
+    fade: float = 1.0,
+) -> tuple[float, float, float]:
+    """Apply a BC5 detail normal to a tangent-space base normal with RNM."""
+    base = (0.0, 0.0, 1.0) if base_tangent is None else \
+        _normalized_normal(base_tangent, "base tangent normal")
+    if detail_sample is None:
+        return base
+    amount = _unit(strength, "detail normal strength") * _unit(fade, "detail fade")
+    detail = reconstruct_bc5_normal(detail_sample, amount)
+    return reoriented_normal(base, detail)
+
+
 def terrain_macro_normal_frame(
     geometric_normal: Sequence[float],
     position_du: Sequence[float],
@@ -491,6 +610,452 @@ def normal_from_macro_frame(
     ), "world normal")
 
 
+def terrain_triplanar_weights(
+    geometric_normal: Sequence[float],
+    blend_power: int = 4,
+) -> tuple[float, float, float]:
+    """Return normalized X/Y/Z projection weights from a geometric normal."""
+    if len(geometric_normal) != 3:
+        raise ValueError("triplanar geometric normal must have three components")
+    if type(blend_power) is not int or not 1 <= blend_power <= 16:
+        raise ValueError("triplanar blend power must be an integer in 1..16")
+    normal = tuple(_finite(value, "triplanar geometric normal") for value in geometric_normal)
+    length = math.hypot(*normal)
+    if length <= 1e-12:
+        return (0.0, 1.0, 0.0)
+    weights = [abs(value / length) ** blend_power for value in normal]
+    total = sum(weights)
+    return tuple(value / total for value in weights)
+
+
+def terrain_triplanar_frames(
+    geometric_normal: Sequence[float],
+) -> tuple[
+    tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]],
+    tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]],
+    tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]],
+]:
+    """Return right-handed tangent/bitangent/normal frames for X, Y, and Z projections."""
+    if len(geometric_normal) != 3:
+        raise ValueError("triplanar geometric normal must have three components")
+    normal = tuple(_finite(value, "triplanar geometric normal") for value in geometric_normal)
+    if math.hypot(*normal) <= 1e-12:
+        normal = (0.0, 1.0, 0.0)
+    signs = tuple(-1.0 if value < 0.0 else 1.0 for value in normal)
+    sx, sy, sz = signs
+    return (
+        ((0.0, 0.0, -sx), (0.0, 1.0, 0.0), (sx, 0.0, 0.0)),
+        ((1.0, 0.0, 0.0), (0.0, 0.0, -sy), (0.0, sy, 0.0)),
+        ((sz, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, sz)),
+    )
+
+
+def terrain_triplanar_coordinates(
+    position: Sequence[float],
+    geometric_normal: Sequence[float],
+    scale: float = 1.0,
+    offset: Sequence[float] = (0.0, 0.0),
+) -> tuple[tuple[float, float], tuple[float, float], tuple[float, float]]:
+    """Project asset-space position into the three signed, oriented triplanar frames."""
+    if len(position) != 3 or len(offset) != 2:
+        raise ValueError("triplanar position and offset must have three and two components")
+    point = tuple(_finite(value, "triplanar position") for value in position)
+    scale = _finite(scale, "triplanar scale")
+    shift = tuple(_finite(value, "triplanar offset") for value in offset)
+    if not 0.0 < scale <= 1e6:
+        raise ValueError("triplanar scale must be in (0,1e6]")
+    frames = terrain_triplanar_frames(geometric_normal)
+    return tuple(
+        tuple(scale * sum(point[axis] * frame_axis[axis] for axis in range(3)) + shift[i]
+              for i, frame_axis in enumerate(frame[:2]))
+        for frame in frames
+    )
+
+
+def terrain_triplanar_derivatives(
+    position_dx: Sequence[float],
+    position_dy: Sequence[float],
+    geometric_normal: Sequence[float],
+    scale: float = 1.0,
+) -> tuple[
+    tuple[tuple[float, float], tuple[float, float]],
+    tuple[tuple[float, float], tuple[float, float]],
+    tuple[tuple[float, float], tuple[float, float]],
+]:
+    """Return per-axis screen derivatives for mip selection in X/Y/Z projection order."""
+    if len(position_dx) != 3 or len(position_dy) != 3:
+        raise ValueError("triplanar position derivatives must have three components")
+    dx = tuple(_finite(value, "triplanar position derivative") for value in position_dx)
+    dy = tuple(_finite(value, "triplanar position derivative") for value in position_dy)
+    scale = _finite(scale, "triplanar scale")
+    if not 0.0 < scale <= 1e6:
+        raise ValueError("triplanar scale must be in (0,1e6]")
+    frames = terrain_triplanar_frames(geometric_normal)
+    return tuple(
+        (
+            tuple(scale * sum(dx[axis] * frame_axis[axis] for axis in range(3))
+                  for frame_axis in frame[:2]),
+            tuple(scale * sum(dy[axis] * frame_axis[axis] for axis in range(3))
+                  for frame_axis in frame[:2]),
+        )
+        for frame in frames
+    )
+
+
+def terrain_triplanar_color(
+    samples: Sequence[Sequence[float]],
+    geometric_normal: Sequence[float],
+    blend_power: int = 4,
+) -> tuple[float, ...]:
+    """Blend three linear color samples using geometric-normal projection weights."""
+    if len(samples) != 3 or not samples or not samples[0]:
+        raise ValueError("triplanar color requires three non-empty projection samples")
+    channels = len(samples[0])
+    if any(len(sample) != channels for sample in samples):
+        raise ValueError("triplanar projection samples must have equal channel counts")
+    values = tuple(
+        tuple(_finite(channel, "triplanar color sample") for channel in sample)
+        for sample in samples
+    )
+    weights = terrain_triplanar_weights(geometric_normal, blend_power)
+    return tuple(sum(weights[axis] * values[axis][channel] for axis in range(3))
+                 for channel in range(channels))
+
+
+def terrain_triplanar_normal(
+    tangent_samples: Sequence[Sequence[float]],
+    geometric_normal: Sequence[float],
+    blend_power: int = 4,
+    normal_strength: float = 1.0,
+) -> tuple[float, float, float]:
+    """Scale each tangent sample, transform it to asset space, then blend."""
+    if len(tangent_samples) != 3:
+        raise ValueError("triplanar normal requires three projection samples")
+    if len(geometric_normal) != 3:
+        raise ValueError("triplanar geometric normal must have three components")
+    source_normal = tuple(_finite(value, "triplanar geometric normal") for value in geometric_normal)
+    source_length = math.hypot(*source_normal)
+    if source_length <= 1e-12:
+        source_normal = (0.0, 1.0, 0.0)
+    else:
+        source_normal = tuple(value / source_length for value in source_normal)
+    frames = terrain_triplanar_frames(geometric_normal)
+    weights = terrain_triplanar_weights(geometric_normal, blend_power)
+    world_samples = [
+        normal_from_macro_frame(terrain_layer_normal_strength(sample, normal_strength), frame)
+        for sample, frame in zip(tangent_samples, frames)
+    ]
+    result = tuple(
+        sum(weights[axis] * world_samples[axis][component] for axis in range(3))
+        for component in range(3)
+    )
+    if math.hypot(*result) <= 1e-12:
+        return source_normal
+    return _normalized_normal(result, "triplanar blended normal")
+
+
+@dataclass(frozen=True)
+class TerrainAntiTilingTap:
+    """One deterministic anti-tiling sample and its local UV transform."""
+
+    uv: tuple[float, float]
+    weight: float
+    transform: tuple[tuple[float, float], tuple[float, float]]
+
+
+@dataclass(frozen=True)
+class TerrainStochasticTap:
+    """One deterministic translation-only stochastic sample."""
+
+    uv: tuple[float, float]
+    weight: float
+    cell: tuple[int, int]
+
+
+def _anti_tiling_hash(cell_x: int, cell_y: int, seed: int) -> int:
+    mask = 0xFFFFFFFF
+    value = ((cell_x & mask) * 0x9E3779B1) & mask
+    value ^= ((cell_y & mask) * 0x85EBCA77) & mask
+    value ^= seed
+    value ^= value >> 16
+    value = (value * 0x7FEB352D) & mask
+    value ^= value >> 15
+    value = (value * 0x846CA68B) & mask
+    return value ^ (value >> 16)
+
+
+def _anti_tiling_matrix(cell_x: int, cell_y: int, seed: int) -> tuple[
+    tuple[float, float], tuple[float, float]
+]:
+    hash_value = _anti_tiling_hash(cell_x, cell_y, seed)
+    rotation = hash_value & 3
+    mirror = (hash_value >> 2) & 1
+    rotations = (
+        ((1.0, 0.0), (0.0, 1.0)),
+        ((0.0, -1.0), (1.0, 0.0)),
+        ((-1.0, 0.0), (0.0, -1.0)),
+        ((0.0, 1.0), (-1.0, 0.0)),
+    )
+    rotated = rotations[rotation]
+    if not mirror:
+        return rotated
+    return ((-rotated[0][0], rotated[0][1]), (-rotated[1][0], rotated[1][1]))
+
+
+def _validated_anti_tiling_matrix(
+    transform: Sequence[Sequence[float]],
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    if len(transform) != 2 or any(len(row) != 2 for row in transform):
+        raise ValueError("anti-tiling transform must be two-dimensional")
+    matrix = tuple(tuple(_finite(value, "anti-tiling transform") for value in row) for row in transform)
+    if (not math.isclose(sum(value * value for value in matrix[0]), 1.0, abs_tol=1e-12)
+            or not math.isclose(sum(value * value for value in matrix[1]), 1.0, abs_tol=1e-12)
+            or not math.isclose(sum(matrix[0][i] * matrix[1][i] for i in range(2)), 0.0, abs_tol=1e-12)):
+        raise ValueError("anti-tiling transform must be an orthogonal rotation or reflection")
+    return matrix
+
+
+def terrain_anti_tiling_taps(
+    uv: Sequence[float],
+    seed: int = 0,
+    cell_size: float = 1.0,
+) -> tuple[TerrainAntiTilingTap, TerrainAntiTilingTap, TerrainAntiTilingTap, TerrainAntiTilingTap]:
+    """Return four deterministic, smoothly weighted cell samples for anti-tiling."""
+    if len(uv) != 2:
+        raise ValueError("anti-tiling coordinates must have two components")
+    if type(seed) is not int or not 0 <= seed <= 0xFFFFFFFF:
+        raise ValueError("anti-tiling seed must be an unsigned 32-bit integer")
+    cell_size = _finite(cell_size, "anti-tiling cell size")
+    if not 0.0 < cell_size <= 1e6:
+        raise ValueError("anti-tiling cell size must be in (0,1e6]")
+    x, y = (_finite(value, "anti-tiling coordinate") / cell_size for value in uv)
+    base_x, base_y = math.floor(x), math.floor(y)
+    if any(value < -0x80000000 or value > 0x7FFFFFFF for value in
+           (base_x, base_x + 1, base_y, base_y + 1)):
+        raise ValueError("anti-tiling cell coordinates must fit signed 32-bit integers")
+    fx, fy = x - base_x, y - base_y
+    blend_x = fx * fx * (3.0 - 2.0 * fx)
+    blend_y = fy * fy * (3.0 - 2.0 * fy)
+    cells = (
+        (base_x, base_y, (1.0 - blend_x) * (1.0 - blend_y)),
+        (base_x + 1, base_y, blend_x * (1.0 - blend_y)),
+        (base_x, base_y + 1, (1.0 - blend_x) * blend_y),
+        (base_x + 1, base_y + 1, blend_x * blend_y),
+    )
+    taps = []
+    for cell_x, cell_y, weight in cells:
+        matrix = _anti_tiling_matrix(cell_x, cell_y, seed)
+        hash_value = _anti_tiling_hash(cell_x ^ 0xA511E9B3, cell_y ^ 0x63D83595,
+                                       (seed ^ 0x9E3779B9) & 0xFFFFFFFF)
+        offset_x = (hash_value & 0xFFFF) / 65536.0
+        offset_y = ((hash_value >> 16) & 0xFFFF) / 65536.0
+        local_x, local_y = x - cell_x, y - cell_y
+        sample_uv = (
+            matrix[0][0] * local_x + matrix[0][1] * local_y + offset_x,
+            matrix[1][0] * local_x + matrix[1][1] * local_y + offset_y,
+        )
+        taps.append(TerrainAntiTilingTap(sample_uv, weight, matrix))
+    return tuple(taps)
+
+
+def terrain_stochastic_taps(
+    uv: Sequence[float],
+    seed: int = 0,
+    cell_size: float = 1.0,
+    offset_strength: float = 1.0,
+    blend_sharpness: float = 1.0,
+) -> tuple[TerrainStochasticTap, TerrainStochasticTap, TerrainStochasticTap, TerrainStochasticTap]:
+    """Return four deterministic, smoothly weighted translation-only texture samples."""
+    if len(uv) != 2 or any(isinstance(value, bool) for value in uv):
+        raise ValueError("stochastic sampling coordinates must have two components")
+    if type(seed) is not int or not 0 <= seed <= 0xFFFFFFFF:
+        raise ValueError("stochastic sampling seed must be an unsigned 32-bit integer")
+    if isinstance(cell_size, bool) or isinstance(offset_strength, bool) or isinstance(blend_sharpness, bool):
+        raise ValueError("stochastic sampling numeric parameters must not be booleans")
+    cell_size = _finite(cell_size, "stochastic sampling cell size")
+    if not 0.0 < cell_size <= 1e6:
+        raise ValueError("stochastic sampling cell size must be in (0,1e6]")
+    offset_strength = _unit(offset_strength, "stochastic sampling offset strength")
+    blend_sharpness = _finite(blend_sharpness, "stochastic sampling blend sharpness")
+    if not 1.0 <= blend_sharpness <= 8.0:
+        raise ValueError("stochastic sampling blend sharpness must be in [1,8]")
+    x, y = (_finite(value, "stochastic sampling coordinate") / cell_size for value in uv)
+    base_x, base_y = math.floor(x), math.floor(y)
+    if any(value < -0x80000000 or value > 0x7FFFFFFF for value in
+           (base_x, base_x + 1, base_y, base_y + 1)):
+        raise ValueError("stochastic sampling cells must fit signed 32-bit integers")
+
+    def blend_axis(fraction: float) -> float:
+        smooth = fraction * fraction * (3.0 - 2.0 * fraction)
+        lower = (1.0 - smooth) ** blend_sharpness
+        upper = smooth ** blend_sharpness
+        return upper / (lower + upper)
+
+    blend_x = blend_axis(x - base_x)
+    blend_y = blend_axis(y - base_y)
+    cells = (
+        (base_x, base_y, (1.0 - blend_x) * (1.0 - blend_y)),
+        (base_x + 1, base_y, blend_x * (1.0 - blend_y)),
+        (base_x, base_y + 1, (1.0 - blend_x) * blend_y),
+        (base_x + 1, base_y + 1, blend_x * blend_y),
+    )
+    taps = []
+    for cell_x, cell_y, weight in cells:
+        value = _anti_tiling_hash(
+            cell_x ^ 0xA511E9B3,
+            cell_y ^ 0x63D83595,
+            (seed ^ 0x9E3779B9) & 0xFFFFFFFF,
+        )
+        offset_x = offset_strength * (value & 0xFFFF) / 65536.0
+        offset_y = offset_strength * ((value >> 16) & 0xFFFF) / 65536.0
+        taps.append(TerrainStochasticTap(
+            (x - cell_x + offset_x, y - cell_y + offset_y),
+            weight,
+            (cell_x, cell_y),
+        ))
+    return tuple(taps)
+
+
+def terrain_stochastic_transform_derivatives(
+    duvdx: Sequence[float],
+    duvdy: Sequence[float],
+    cell_size: float = 1.0,
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    """Return per-tap derivatives; cell translations do not change their direction."""
+    if (len(duvdx) != 2 or len(duvdy) != 2
+            or any(isinstance(value, bool) for derivative in (duvdx, duvdy) for value in derivative)
+            or isinstance(cell_size, bool)):
+        raise ValueError("stochastic sampling derivatives must be two-dimensional")
+    cell_size = _finite(cell_size, "stochastic sampling cell size")
+    if not 0.0 < cell_size <= 1e6:
+        raise ValueError("stochastic sampling cell size must be in (0,1e6]")
+    return tuple(
+        tuple(_finite(value, "stochastic sampling derivative") / cell_size for value in derivative)
+        for derivative in (duvdx, duvdy)
+    )
+
+
+def terrain_stochastic_blend(
+    samples: Sequence[Sequence[float]],
+    weights: Sequence[float],
+    base_sample: Sequence[float],
+    variation_strength: float = 1.0,
+) -> tuple[float, ...]:
+    """Blend four stochastic samples, then crossfade from the unmodified sample."""
+    variation_strength = _unit(variation_strength, "stochastic sampling variation strength")
+    if isinstance(variation_strength, bool):
+        raise ValueError("stochastic sampling variation strength must be numeric, not boolean")
+    if (any(isinstance(value, bool) for value in base_sample)
+            or any(isinstance(value, bool) for sample in samples for value in sample)
+            or any(isinstance(value, bool) for value in weights)):
+        raise ValueError("stochastic sampling values must not be booleans")
+    stochastic = terrain_anti_tiling_blend(samples, weights)
+    if len(base_sample) != len(stochastic):
+        raise ValueError("stochastic sampling base and tap samples must have equal channel counts")
+    base = tuple(_finite(value, "stochastic sampling base sample") for value in base_sample)
+    return tuple(
+        (1.0 - variation_strength) * base[channel] + variation_strength * stochastic[channel]
+        for channel in range(len(base))
+    )
+
+
+def terrain_stochastic_normal(
+    samples: Sequence[Sequence[float]],
+    weights: Sequence[float],
+    base_sample: Sequence[float],
+    variation_strength: float = 1.0,
+) -> tuple[float, float, float]:
+    """Blend normalized tangent normals across taps and variation strength."""
+    if len(base_sample) != 3 or len(samples) != 4 or any(len(sample) != 3 for sample in samples):
+        raise ValueError("stochastic normal blending requires four three-component taps and one base normal")
+    if (any(isinstance(value, bool) for value in base_sample)
+            or any(isinstance(value, bool) for sample in samples for value in sample)
+            or any(isinstance(value, bool) for value in weights)):
+        raise ValueError("stochastic normal components must not be booleans")
+    normalized_base = _normalized_normal(base_sample, "stochastic base normal")
+    normalized_samples = tuple(
+        _normalized_normal(sample, "stochastic tap normal") for sample in samples
+    )
+    variation = _unit(variation_strength, "stochastic sampling variation strength")
+    if isinstance(variation_strength, bool):
+        raise ValueError("stochastic sampling variation strength must not be a boolean")
+    stochastic = _normalized_normal(
+        terrain_anti_tiling_blend(normalized_samples, weights),
+        "stochastic blended normal",
+    )
+    crossfade = tuple(
+        (1.0 - variation) * normalized_base[axis] + variation * stochastic[axis]
+        for axis in range(3)
+    )
+    return _normalized_normal(crossfade, "stochastic crossfade normal")
+
+
+def terrain_anti_tiling_transform_derivatives(
+    duvdx: Sequence[float],
+    duvdy: Sequence[float],
+    transform: Sequence[Sequence[float]],
+    cell_size: float = 1.0,
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    """Transform UV derivatives per tap for correct mip selection."""
+    if len(duvdx) != 2 or len(duvdy) != 2 or len(transform) != 2 \
+            or any(len(row) != 2 for row in transform):
+        raise ValueError("anti-tiling derivatives and transform must be two-dimensional")
+    cell_size = _finite(cell_size, "anti-tiling cell size")
+    if not 0.0 < cell_size <= 1e6:
+        raise ValueError("anti-tiling cell size must be in (0,1e6]")
+    matrix = _validated_anti_tiling_matrix(transform)
+    derivatives = tuple(
+        tuple(_finite(value, "anti-tiling derivative") for value in derivative)
+        for derivative in (duvdx, duvdy)
+    )
+    return tuple(
+        tuple(
+            (matrix[row][0] * derivative[0] + matrix[row][1] * derivative[1]) / cell_size
+            for row in range(2)
+        )
+        for derivative in derivatives
+    )
+
+
+def terrain_anti_tiling_normal(
+    tangent_normal: Sequence[float],
+    transform: Sequence[Sequence[float]],
+) -> tuple[float, float, float]:
+    """Transform one tangent normal back through its anti-tiling UV isometry."""
+    if len(tangent_normal) != 3 or len(transform) != 2 or any(len(row) != 2 for row in transform):
+        raise ValueError("anti-tiling normal and UV transform must have three and two-dimensional shapes")
+    normal = _normalized_normal(tangent_normal, "anti-tiling tangent normal")
+    matrix = _validated_anti_tiling_matrix(transform)
+    transformed = (
+        matrix[0][0] * normal[0] + matrix[1][0] * normal[1],
+        matrix[0][1] * normal[0] + matrix[1][1] * normal[1],
+        normal[2],
+    )
+    return _normalized_normal(transformed, "transformed anti-tiling normal")
+
+
+def terrain_anti_tiling_blend(
+    samples: Sequence[Sequence[float]],
+    weights: Sequence[float],
+) -> tuple[float, ...]:
+    """Blend four equal-width samples with finite non-negative normalized weights."""
+    if len(samples) != 4 or len(weights) != 4 or not samples[0]:
+        raise ValueError("anti-tiling blend requires four samples and four weights")
+    channels = len(samples[0])
+    if any(len(sample) != channels for sample in samples):
+        raise ValueError("anti-tiling samples must have equal channel counts")
+    values = tuple(tuple(_finite(channel, "anti-tiling sample") for channel in sample)
+                   for sample in samples)
+    blend = [_finite(weight, "anti-tiling weight") for weight in weights]
+    if any(weight < 0.0 for weight in blend):
+        raise ValueError("anti-tiling weights must be non-negative")
+    total = sum(blend)
+    if not math.isclose(total, 1.0, rel_tol=0.0, abs_tol=1e-9):
+        raise ValueError("anti-tiling weights must sum to one")
+    return tuple(sum(blend[tap] * values[tap][channel] for tap in range(4))
+                 for channel in range(channels))
+
+
 def _bounded_offset(x: float, y: float, scale: float) -> tuple[float, float]:
     length = math.hypot(x, y)
     if length > scale:
@@ -539,6 +1104,42 @@ def height_blend_weights(
     return [value / total for value in result]
 
 
+def terrain_layer_blend_softness(
+    weights: Sequence[float],
+    softnesses: Sequence[float],
+) -> list[float]:
+    """Apply per-layer softness to final normalized terrain weights."""
+    if len(weights) != len(softnesses):
+        raise ValueError("weights and blend softness values must have equal lengths")
+    if not weights:
+        raise ValueError("at least one layer weight is required")
+    values = [_finite(value, "layer weight") for value in weights]
+    if any(value < 0.0 for value in values):
+        raise ValueError("layer weights must be non-negative")
+    scale = max(values)
+    if scale == 0.0:
+        base = [1.0] + [0.0] * (len(values) - 1)
+    else:
+        scaled = [value / scale for value in values]
+        total = sum(scaled)
+        base = [value / total for value in scaled]
+    softness = [_unit(value, "layer blend softness") for value in softnesses]
+    if all(value == 0.0 for value in softness) or sum(weight > 0.0 for weight in base) <= 1:
+        return base
+
+    scores = [
+        math.log(weight) / (1.0 + amount) if weight > 0.0 else -math.inf
+        for weight, amount in zip(base, softness)
+    ]
+    highest = max(scores)
+    softened = [
+        math.exp(max(-745.0, score - highest)) if math.isfinite(score) else 0.0
+        for score in scores
+    ]
+    total = sum(softened)
+    return [value / total for value in softened]
+
+
 def parallax_offset(
     uv: Sequence[float],
     view_tangent: Sequence[float],
@@ -569,6 +1170,67 @@ def parallax_offset(
     return _bounded_offset(-vx / denominator * depth, -vy / denominator * depth, scale)
 
 
+def _validate_parallax_inputs(
+    uv: Sequence[float],
+    view_tangent: Sequence[float],
+    scale: float,
+    min_steps: int,
+    max_steps: int,
+    minimum_view_z: float,
+) -> tuple[float, float, float, float, float, float, float]:
+    if len(uv) != 2 or len(view_tangent) != 3:
+        raise ValueError("UV and tangent-space view direction must have 2 and 3 components")
+    x, y = (_finite(v, "UV") for v in uv)
+    vx, vy, vz = (_finite(v, "view direction") for v in view_tangent)
+    scale = _finite(scale, "parallax scale")
+    minimum_view_z = _finite(minimum_view_z, "minimum view z")
+    if scale < 0.0 or not 0.0 < minimum_view_z <= 1.0:
+        raise ValueError("parallax scale must be non-negative and minimum view z must be in (0, 1]")
+    if type(min_steps) is not int or type(max_steps) is not int or not 1 <= min_steps <= max_steps <= 256:
+        raise ValueError("POM steps must satisfy 1 <= min_steps <= max_steps <= 256")
+    return x, y, vx, vy, vz, scale, minimum_view_z
+
+
+def _parallax_trace(
+    uv: Sequence[float],
+    view_tangent: Sequence[float],
+    sample_height: Callable[[tuple[float, float]], float],
+    scale: float = 0.05,
+    min_steps: int = 8,
+    max_steps: int = 32,
+    minimum_view_z: float = 0.1,
+) -> tuple[tuple[float, float], float, int]:
+    """Return the refined UV offset, normalized hit depth, and step count."""
+    x, y, vx, vy, vz, scale, minimum_view_z = _validate_parallax_inputs(
+        uv, view_tangent, scale, min_steps, max_steps, minimum_view_z)
+    length = math.hypot(vx, vy, vz)
+    if length <= 1e-12:
+        raise ValueError("view direction must be non-zero")
+    vx, vy, vz = vx / length, vy / length, vz / length
+    if vz <= 0.0 or scale == 0.0:
+        return (0.0, 0.0), 0.0, 0
+
+    cosine = min(1.0, vz)
+    count = round(min_steps + (max_steps - min_steps) * (1.0 - cosine))
+    denominator = max(minimum_view_z, cosine)
+    ray_u, ray_v = _bounded_offset(-vx / denominator * scale, -vy / denominator * scale, scale)
+    previous_depth = 0.0
+    initial_height = _unit(sample_height((x, y)), "sampled height")
+    previous_delta = -(1.0 - initial_height)
+    if previous_delta >= 0.0:
+        return (0.0, 0.0), 0.0, 0
+    for index in range(1, count + 1):
+        depth = index / count
+        sampled = _unit(sample_height((x + ray_u * depth, y + ray_v * depth)), "sampled height")
+        delta = depth - (1.0 - sampled)
+        if delta >= 0.0:
+            fraction = 0.0 if delta == previous_delta else -previous_delta / (delta - previous_delta)
+            refined = previous_depth + (depth - previous_depth) * min(1.0, max(0.0, fraction))
+            return (ray_u * refined, ray_v * refined), refined, index
+        previous_depth, previous_delta = depth, delta
+    return (ray_u, ray_v), 1.0, count
+
+
 def parallax_occlusion(
     uv: Sequence[float],
     view_tangent: Sequence[float],
@@ -579,39 +1241,226 @@ def parallax_occlusion(
     minimum_view_z: float = 0.1,
 ) -> tuple[tuple[float, float], int]:
     """Ray-march a linear height field and return refined UV offset and step count."""
-    if len(uv) != 2 or len(view_tangent) != 3:
-        raise ValueError("UV and tangent-space view direction must have 2 and 3 components")
-    x, y = (_finite(v, "UV") for v in uv)
-    vx, vy, vz = (_finite(v, "view direction") for v in view_tangent)
-    scale = _finite(scale, "parallax scale")
-    minimum_view_z = _finite(minimum_view_z, "minimum view z")
-    if scale < 0.0 or not 0.0 < minimum_view_z <= 1.0:
-        raise ValueError("parallax scale must be non-negative and minimum view z must be in (0, 1]")
-    if not isinstance(min_steps, int) or not isinstance(max_steps, int) or not 1 <= min_steps <= max_steps <= 256:
-        raise ValueError("POM steps must satisfy 1 <= min_steps <= max_steps <= 256")
-    length = math.sqrt(vx * vx + vy * vy + vz * vz)
-    if length <= 1e-12:
-        raise ValueError("view direction must be non-zero")
-    vx, vy, vz = vx / length, vy / length, vz / length
-    if vz <= 0.0 or scale == 0.0:
-        return (0.0, 0.0), 0
+    offset, _hit_depth, steps = _parallax_trace(
+        uv, view_tangent, sample_height, scale, min_steps, max_steps,
+        minimum_view_z)
+    return offset, steps
 
-    cosine = min(1.0, vz)
-    count = round(min_steps + (max_steps - min_steps) * (1.0 - cosine))
-    denominator = max(minimum_view_z, cosine)
-    ray_u, ray_v = _bounded_offset(-vx / denominator * scale, -vy / denominator * scale, scale)
-    previous_depth = 0.0
-    initial_height = _unit(sample_height((x, y)), "sampled height")
-    previous_delta = -(1.0 - initial_height)
-    if previous_delta >= 0.0:
-        return (0.0, 0.0), 0
-    for index in range(1, count + 1):
-        depth = index / count
-        sampled = _unit(sample_height((x + ray_u * depth, y + ray_v * depth)), "sampled height")
-        delta = depth - (1.0 - sampled)
-        if delta >= 0.0:
-            fraction = 0.0 if delta == previous_delta else -previous_delta / (delta - previous_delta)
-            refined = previous_depth + (depth - previous_depth) * min(1.0, max(0.0, fraction))
-            return (ray_u * refined, ray_v * refined), index
-        previous_depth, previous_delta = depth, delta
-    return (ray_u, ray_v), count
+
+def parallax_self_shadow(
+    uv: Sequence[float],
+    view_tangent: Sequence[float],
+    light_tangent: Sequence[float],
+    sample_height: Callable[[tuple[float, float]], float] | None,
+    scale: float = 0.05,
+    strength: float = 1.0,
+    bias: float = 0.002,
+    min_steps: int = 8,
+    max_steps: int = 32,
+    pom_min_steps: int = 8,
+    pom_max_steps: int = 32,
+    minimum_view_z: float = 0.1,
+    minimum_light_z: float = 0.1,
+    enabled: bool = True,
+) -> tuple[float, int, int]:
+    """Return direct-light visibility and bounded view/light ray step counts."""
+    if type(enabled) is not bool:
+        raise ValueError("self-shadow enabled must be a boolean")
+    if len(uv) != 2 or len(view_tangent) != 3 or len(light_tangent) != 3:
+        raise ValueError("UV, view direction, and light direction must have 2, 3, and 3 components")
+    if any(isinstance(value, bool) for value in (*uv, *view_tangent, *light_tangent)):
+        raise ValueError("UV and tangent-space directions must contain numeric values")
+    if any(isinstance(value, bool) for value in
+           (scale, strength, bias, minimum_view_z, minimum_light_z)):
+        raise ValueError("parallax and self-shadow parameters must be numeric values")
+    x, y, _vx, _vy, _vz, scale, minimum_view_z = _validate_parallax_inputs(
+        uv, view_tangent, scale, pom_min_steps, pom_max_steps, minimum_view_z)
+    lx, ly, lz = (_finite(value, "light direction") for value in light_tangent)
+    scale = _finite(scale, "parallax scale")
+    strength = _unit(strength, "self-shadow strength")
+    bias = _finite(bias, "self-shadow bias")
+    minimum_light_z = _finite(minimum_light_z, "minimum light z")
+    if not 0.0 <= scale <= 1.0 or not 0.0 <= bias <= 0.1:
+        raise ValueError("parallax scale must be in [0,1] and self-shadow bias must be in [0,0.1]")
+    if not 0.0 < minimum_light_z <= 1.0:
+        raise ValueError("minimum light z must be in (0,1]")
+    if type(min_steps) is not int or type(max_steps) is not int or not 1 <= min_steps <= max_steps <= 256:
+        raise ValueError("self-shadow steps must satisfy 1 <= min_steps <= max_steps <= 256")
+    if math.hypot(lx, ly, lz) <= 1e-12:
+        raise ValueError("light direction must be non-zero")
+    if sample_height is not None and not callable(sample_height):
+        raise ValueError("height sampler must be callable or None")
+    if not enabled or sample_height is None or strength == 0.0 or scale == 0.0:
+        return 1.0, 0, 0
+
+    offset, hit_depth, view_steps = _parallax_trace(
+        (x, y), view_tangent, sample_height, scale, pom_min_steps, pom_max_steps,
+        minimum_view_z)
+    if hit_depth <= 0.0:
+        return 1.0, view_steps, 0
+
+    light_length = math.hypot(lx, ly, lz)
+    if light_length <= 1e-12:
+        raise ValueError("light direction must be non-zero")
+    lx, ly, lz = lx / light_length, ly / light_length, lz / light_length
+    if lz <= 0.0:
+        return 1.0, view_steps, 0
+
+    light_steps = math.floor(
+        min_steps + (max_steps - min_steps) * (1.0 - min(1.0, lz)) + 0.5)
+    light_u, light_v = _bounded_offset(
+        lx / max(lz, minimum_light_z) * scale,
+        ly / max(lz, minimum_light_z) * scale,
+        scale)
+    hit_uv = (
+        _finite(x + offset[0], "POM intersection UV"),
+        _finite(y + offset[1], "POM intersection UV"),
+    )
+    for index in range(1, light_steps + 1):
+        rise = hit_depth * index / light_steps
+        ray_depth = hit_depth - rise
+        sample_uv = (
+            _finite(hit_uv[0] + light_u * rise, "light-ray UV"),
+            _finite(hit_uv[1] + light_v * rise, "light-ray UV"),
+        )
+        surface_depth = 1.0 - _unit(
+            sample_height(sample_uv), "sampled height")
+        if ray_depth > surface_depth + bias:
+            return 1.0 - strength, view_steps, index
+    return 1.0, view_steps, light_steps
+
+
+def material_displacement_meters(
+    sample_height: float,
+    scale_meters: float,
+    reference_height: float,
+    max_displacement_meters: float,
+    invert: bool = False,
+    enabled: bool = True,
+    geometry_state: str = "BASE",
+) -> float:
+    """Return bounded signed displacement in meters for an unbaked surface."""
+    if type(invert) is not bool or type(enabled) is not bool:
+        raise ValueError("displacement invert and enabled settings must be booleans")
+    if any(isinstance(value, bool) for value in
+           (sample_height, scale_meters, reference_height, max_displacement_meters)):
+        raise ValueError("displacement values must be numeric, not booleans")
+    if geometry_state not in ("BASE", "DISPLACEMENT_BAKED"):
+        raise ValueError("displacement geometry state must be BASE or DISPLACEMENT_BAKED")
+    if geometry_state == "DISPLACEMENT_BAKED" and enabled:
+        raise ValueError("baked displacement must not be applied again")
+    sample = _unit(sample_height, "displacement height")
+    scale = _finite(scale_meters, "displacement scale")
+    reference = _unit(reference_height, "displacement reference height")
+    maximum = _finite(max_displacement_meters, "maximum displacement")
+    if not 0.0 <= scale <= 1000.0:
+        raise ValueError("displacement scale must be in [0,1000] meters")
+    if not 0.0 <= maximum <= scale:
+        raise ValueError("maximum displacement must be in [0,scaleMeters]")
+    if not enabled or geometry_state == "DISPLACEMENT_BAKED":
+        return 0.0
+    if invert:
+        sample = 1.0 - sample
+    displacement = (sample - reference) * scale
+    return min(maximum, max(-maximum, displacement))
+
+
+def displace_position(
+    position: Sequence[float],
+    geometric_normal: Sequence[float],
+    displacement_meters: float,
+) -> tuple[float, float, float]:
+    """Offset a position along its normalized geometric normal."""
+    if len(position) != 3 or len(geometric_normal) != 3:
+        raise ValueError("position and geometric normal must have three components")
+    if any(isinstance(value, bool) for value in (*position, *geometric_normal, displacement_meters)):
+        raise ValueError("position, normal, and displacement values must be numeric")
+    point = tuple(_finite(value, "position component") for value in position)
+    normal = tuple(_finite(value, "geometric normal component") for value in geometric_normal)
+    magnitude = _finite(displacement_meters, "displacement")
+    normal_length = math.sqrt(sum(value * value for value in normal))
+    if normal_length <= 1e-12:
+        raise ValueError("geometric normal must be non-zero")
+    result = tuple(
+        point[axis] + normal[axis] / normal_length * magnitude for axis in range(3)
+    )
+    return tuple(_finite(value, "displaced position") for value in result)
+
+
+def displaced_geometry_bounds(
+    minimum: Sequence[float],
+    maximum: Sequence[float],
+    max_displacement_meters: float,
+) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """Return conservative axis-aligned bounds expanded by displacement."""
+    if len(minimum) != 3 or len(maximum) != 3:
+        raise ValueError("geometry bounds must contain three components")
+    if any(isinstance(value, bool) for value in (*minimum, *maximum, max_displacement_meters)):
+        raise ValueError("geometry bounds and displacement must be numeric")
+    lower = tuple(_finite(value, "minimum bound") for value in minimum)
+    upper = tuple(_finite(value, "maximum bound") for value in maximum)
+    padding = _finite(max_displacement_meters, "maximum displacement")
+    if padding < 0.0 or any(lo > hi for lo, hi in zip(lower, upper)):
+        raise ValueError("bounds must be ordered and displacement must be non-negative")
+    expanded_lower = tuple(_finite(value - padding, "expanded minimum bound") for value in lower)
+    expanded_upper = tuple(_finite(value + padding, "expanded maximum bound") for value in upper)
+    return expanded_lower, expanded_upper
+
+
+def displaced_triangle_count(source_triangles: int, subdivision_level: int) -> int:
+    """Return the bounded uniform-subdivision triangle count."""
+    if type(source_triangles) is not int or source_triangles < 0:
+        raise ValueError("source triangle count must be a non-negative integer")
+    if type(subdivision_level) is not int or not 0 <= subdivision_level <= 8:
+        raise ValueError("subdivision level must be an integer in [0,8]")
+    result = source_triangles * 4 ** subdivision_level
+    if result > 1_000_000:
+        raise ValueError("displaced geometry exceeds the 1,000,000 triangle budget")
+    return result
+
+
+def material_distance_lod_weights(
+    distance_meters: float,
+    bands: Sequence[Sequence[float]],
+) -> tuple[float, ...]:
+    """Return one or two adjacent distance-band weights with smooth transitions."""
+    if isinstance(distance_meters, bool):
+        raise ValueError("material LOD distance must be numeric")
+    distance = _finite(distance_meters, "material LOD distance")
+    if not 0.0 <= distance <= 1e9:
+        raise ValueError("material LOD distance must be in [0,1e9] meters")
+    if not isinstance(bands, Sequence) or isinstance(bands, (str, bytes)):
+        raise ValueError("material distance LOD bands must be a sequence")
+    if not 2 <= len(bands) <= 8:
+        raise ValueError("material distance LOD must contain 2..8 bands")
+    checked = []
+    for band in bands:
+        if (not isinstance(band, Sequence) or isinstance(band, (str, bytes))
+                or len(band) != 3 or any(isinstance(value, bool) for value in band)):
+            raise ValueError("each material LOD band must contain three numeric values")
+        start, end, transition = (
+            _finite(value, "material LOD band distance") for value in band
+        )
+        if not 0.0 <= start < end <= 1e9:
+            raise ValueError("material LOD bands must have ordered bounds in [0,1e9]")
+        if not 0.0 <= transition <= end - start:
+            raise ValueError("material LOD transition must fit within its band")
+        checked.append((start, end, transition))
+    if checked[0][0] != 0.0 or checked[-1][2] != 0.0:
+        raise ValueError("material LOD bands must start at zero and end without a transition")
+    if any(left[1] != right[0] for left, right in zip(checked, checked[1:])):
+        raise ValueError("material LOD bands must be contiguous")
+
+    weights = [0.0] * len(checked)
+    for index, (_start, end, transition) in enumerate(checked[:-1]):
+        if distance < end:
+            if transition > 0.0 and distance >= end - transition:
+                amount = (distance - (end - transition)) / transition
+                blend = amount * amount * (3.0 - 2.0 * amount)
+                weights[index] = 1.0 - blend
+                weights[index + 1] = blend
+            else:
+                weights[index] = 1.0
+            return tuple(weights)
+    weights[-1] = 1.0
+    return tuple(weights)

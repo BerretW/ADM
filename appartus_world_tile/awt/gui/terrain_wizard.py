@@ -5,12 +5,15 @@ from __future__ import annotations
 import copy
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QMessageBox,
-                               QScrollArea, QVBoxLayout, QWizard, QWizardPage, QWidget)
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
+                               QMessageBox, QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWizard, QWizardPage,
+                               QWidget)
 
 from ..material import BiomeSurface, SURFACES_PER_BIOME, TerrainMaterial, prepare_texture
+from ..pipeline import BuildParams
 from ..terrain_setup import PROFILES, apply_profile
 from .material_panel import BandEdit, TexturePicker, swatch
+from .physical_material_dialog import PhysicalMaterialDialog
 
 
 class _ProfilePage(QWizardPage):
@@ -254,8 +257,151 @@ class _SurfaceTexturesPage(QWizardPage):
         return True
 
 
+class _PhysicalAssignmentsPage(QWizardPage):
+    def __init__(self, wizard: "TerrainSetupWizard"):
+        super().__init__()
+        self._wizard = wizard
+        self.setTitle("Assign physical materials")
+        self.setSubTitle("Physical materials describe collision response, not the terrain's visual appearance.")
+        self.note = QLabel(
+            "Create physical materials, then assign one to each surface. The dominant visual surface supplies "
+            "the automatic collision assignment. Leave a surface unassigned to keep its collision faces "
+            "unassigned; physical paint on the Map tab can override these links.")
+        self.note.setWordWrap(True)
+        self.manage = QPushButton("Manage physical materials...")
+        self.manage.clicked.connect(self._manage_materials)
+        self.body = QWidget()
+        self.body_layout = QVBoxLayout(self.body)
+        self.body_layout.setContentsMargins(2, 2, 2, 2)
+        self.body_layout.setSpacing(8)
+        self.assignments: dict[str, QComboBox] = {}
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(self.body)
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.note)
+        layout.addWidget(self.manage, 0, Qt.AlignmentFlag.AlignLeft)
+        layout.addWidget(scroll, 1)
+        self.refresh()
+
+    def initializePage(self) -> None:  # noqa: N802
+        self.refresh()
+
+    def refresh(self) -> None:
+        while self.body_layout.count():
+            item = self.body_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+        materials = self._wizard.working.physical_materials
+        self.assignments.clear()
+        for surface in self._wizard.working.surfaces:
+            group = QGroupBox(surface.name)
+            row = QFormLayout(group)
+            assignment = QComboBox()
+            assignment.addItem("No automatic assignment", "")
+            for physical in materials:
+                assignment.addItem(physical.name, physical.id)
+            if surface.physical_material_id and assignment.findData(surface.physical_material_id) < 0:
+                assignment.addItem(f"Missing material ({surface.physical_material_id})",
+                                   surface.physical_material_id)
+            assignment.setCurrentIndex(max(0, assignment.findData(surface.physical_material_id)))
+            assignment.currentIndexChanged.connect(
+                lambda _index, surface_id=surface.id, combo=assignment:
+                self._assign(surface_id, combo.currentData()))
+            row.addRow("Collision material", assignment)
+            self.body_layout.addWidget(group)
+            self.assignments[surface.id] = assignment
+        self.body_layout.addStretch(1)
+
+    def _assign(self, surface_id: str, physical_material_id: str) -> None:
+        surface = next((item for item in self._wizard.working.surfaces if item.id == surface_id), None)
+        if surface is not None:
+            surface.physical_material_id = physical_material_id
+
+    def _manage_materials(self) -> None:
+        dialog = PhysicalMaterialDialog(self._wizard.working, self)
+        dialog.exec()
+        if dialog.changed:
+            self.refresh()
+
+    def validatePage(self) -> bool:  # noqa: N802
+        try:
+            self._wizard.working.validate_physical_materials()
+        except ValueError as error:
+            QMessageBox.warning(self, "Physical materials", str(error))
+            return False
+        return True
+
+
+class _CollisionBuildPage(QWizardPage):
+    def __init__(self, wizard: "TerrainSetupWizard", collision_max_error_m: float,
+                 collision_boundary_max_edge_m: float, collision_max_triangles_per_tile: int):
+        super().__init__()
+        self._wizard = wizard
+        self.setTitle("Build collision meshes")
+        self.setSubTitle("Choose the independent collision detail for the terrain tiles.")
+
+        self.error = QDoubleSpinBox()
+        self.error.setRange(0.0, 1000.0)
+        self.error.setDecimals(2)
+        self.error.setSingleStep(0.1)
+        self.error.setSuffix(" m")
+        self.error.setSpecialValueText("Off")
+        self.error.setToolTip("Maximum vertical error for collision geometry. Zero disables collision generation.")
+        self.error.setValue(collision_max_error_m)
+
+        self.boundary_edge = QDoubleSpinBox()
+        self.boundary_edge.setRange(0.1, 10000.0)
+        self.boundary_edge.setDecimals(2)
+        self.boundary_edge.setSingleStep(0.5)
+        self.boundary_edge.setSuffix(" m")
+        self.boundary_edge.setToolTip("Maximum split-edge length near physical-material boundaries.")
+        self.boundary_edge.setValue(collision_boundary_max_edge_m)
+
+        self.triangles = QSpinBox()
+        self.triangles.setRange(2, 2_097_152)
+        self.triangles.setSingleStep(4096)
+        self.triangles.setToolTip("Hard maximum number of triangles in each collision tile.")
+        self.triangles.setValue(collision_max_triangles_per_tile)
+
+        self.note = QLabel(
+            "Example: use 1.0 m collision error, a 4 m physical-boundary edge and a 262,144-triangle cap. "
+            "Collision meshes are created during Build, not ADM export. After changing these settings, rebuild "
+            "the tiles before exporting. A collision error of 0 keeps collision generation off.")
+        self.note.setWordWrap(True)
+        form = QFormLayout()
+        form.addRow("Collision error", self.error)
+        form.addRow("Physical-boundary edge", self.boundary_edge)
+        form.addRow("Triangles per tile", self.triangles)
+        layout = QVBoxLayout(self)
+        layout.addLayout(form)
+        layout.addWidget(self.note)
+        layout.addStretch(1)
+
+    def validatePage(self) -> bool:  # noqa: N802
+        params = BuildParams(
+            collision_max_error_m=self.error.value(),
+            collision_boundary_max_edge_m=self.boundary_edge.value(),
+            collision_max_triangles_per_tile=self.triangles.value(),
+        )
+        try:
+            params.validate()
+        except ValueError as error:
+            QMessageBox.warning(self, "Collision settings", str(error))
+            return False
+        return True
+
+    def settings(self) -> tuple[float, float, int]:
+        return self.error.value(), self.boundary_edge.value(), self.triangles.value()
+
+
 class TerrainSetupWizard(QWizard):
-    def __init__(self, material: TerrainMaterial, heights_m, parent=None):
+    def __init__(self, material: TerrainMaterial, heights_m, parent=None, *,
+                 collision_max_error_m: float = 0.0,
+                 collision_boundary_max_edge_m: float = 4.0,
+                 collision_max_triangles_per_tile: int = 262144):
         super().__init__(parent)
         self.setWindowTitle("Terrain setup")
         self.setWizardStyle(QWizard.WizardStyle.ModernStyle)
@@ -269,9 +415,14 @@ class TerrainSetupWizard(QWizard):
         self.profile_page = _ProfilePage(self)
         self.bands_page = _BandsPage(self)
         self.textures_page = _SurfaceTexturesPage(self)
+        self.physical_page = _PhysicalAssignmentsPage(self)
+        self.collision_page = _CollisionBuildPage(
+            self, collision_max_error_m, collision_boundary_max_edge_m, collision_max_triangles_per_tile)
         self.setPage(0, self.profile_page)
         self.setPage(1, self.bands_page)
         self.setPage(2, self.textures_page)
+        self.setPage(3, self.physical_page)
+        self.setPage(4, self.collision_page)
         self.setStartId(0)
 
     def select_profile(self, profile: str) -> None:
@@ -279,10 +430,21 @@ class TerrainSetupWizard(QWizard):
             return
         if profile == "current":
             texture_paths = {surface.name: surface.albedo for surface in self.working.surfaces}
+            physical_materials = copy.deepcopy(self.working.physical_materials)
+            physical_assignments = {surface.id: surface.physical_material_id for surface in self.working.surfaces}
+            physical_paint = (self.working.physical_paint.copy()
+                              if self.working.physical_paint is not None else None)
+            physical_paint_cell = self.working.physical_paint_cell
             self.working = copy.deepcopy(self._base)
             for name, path in texture_paths.items():
                 if name in self.working.surface_names():
                     self.working.surface(name).albedo = path
+            self.working.physical_materials = physical_materials
+            for surface in self.working.surfaces:
+                if surface.id in physical_assignments:
+                    surface.physical_material_id = physical_assignments[surface.id]
+            self.working.physical_paint = physical_paint
+            self.working.physical_paint_cell = physical_paint_cell
         else:
             if self._selected_profile == "arid":
                 original = next((biome for biome in self._base.biomes if biome.name == "lowland"), None)
@@ -295,6 +457,11 @@ class TerrainSetupWizard(QWizard):
             self.bands_page.refresh()
         if hasattr(self, "textures_page"):
             self.textures_page.reset_profile()
+        if hasattr(self, "physical_page"):
+            self.physical_page.refresh()
 
     def material(self) -> TerrainMaterial:
         return self.working
+
+    def collision_settings(self) -> tuple[float, float, int]:
+        return self.collision_page.settings()

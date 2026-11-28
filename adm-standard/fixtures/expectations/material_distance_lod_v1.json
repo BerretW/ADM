@@ -1,0 +1,18 @@
+{
+  "extension": "ADM_material_distance_lod_v1",
+  "version": "1.0.0",
+  "bands": [
+    [0.0, 100.0, 20.0],
+    [100.0, 300.0, 30.0],
+    [300.0, 500.0, 0.0]
+  ],
+  "vectors": [
+    {"name": "near start", "distanceMeters": 0.0, "weights": [1.0, 0.0, 0.0]},
+    {"name": "before transition", "distanceMeters": 80.0, "weights": [1.0, 0.0, 0.0]},
+    {"name": "midpoint of first transition", "distanceMeters": 90.0, "weights": [0.5, 0.5, 0.0]},
+    {"name": "first band end", "distanceMeters": 100.0, "weights": [0.0, 1.0, 0.0]},
+    {"name": "midpoint of second transition", "distanceMeters": 285.0, "weights": [0.0, 0.5, 0.5]},
+    {"name": "far band", "distanceMeters": 400.0, "weights": [0.0, 0.0, 1.0]},
+    {"name": "beyond final range", "distanceMeters": 900.0, "weights": [0.0, 0.0, 1.0]}
+  ]
+}

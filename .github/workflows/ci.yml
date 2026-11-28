@@ -42,6 +42,13 @@ jobs:
           python adm-standard/tools/test_terrain_control_maps.py
           python adm-standard/tools/test_terrain_macro_color.py
           python adm-standard/tools/test_terrain_macro_normal.py
+          python adm-standard/tools/test_terrain_stochastic_sampling.py
+          python adm-standard/tools/test_terrain_layer_normal_strength.py
+          python adm-standard/tools/test_terrain_layer_blend_softness.py
+          python adm-standard/tools/test_terrain_layer_porosity.py
+          python adm-standard/tools/test_parallax_self_shadow.py
+          python adm-standard/tools/test_material_displacement.py
+          python adm-standard/tools/test_material_distance_lod.py
           python adm-standard/tools/test_reference_catalog.py
       - name: Validate shader registry and development changes
         env:

@@ -15,6 +15,18 @@
         "ADM_layered_height_profiles_v1.md",
         "../ADM-1.0-SPEC.md#84-standard-optional-layered-shader-adm-shader-layered-1"
       ]
+    },
+    {
+      "id": "terrain-layer-blend-softness",
+      "date": "2026-11-28",
+      "summary": "Added the required Blend Softness extension and four-layer terrain profile 2.2.0.",
+      "changelog": "CHANGELOG.md#unreleased",
+      "profiles": [
+        "adm.terrain.four_layer@2.2.0"
+      ],
+      "contracts": [
+        "../extensions/ADM_terrain_layer_blend_softness_v1.md"
+      ]
     }
   ]
 }

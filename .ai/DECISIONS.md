@@ -18,17 +18,13 @@ confirmed.
   working copy.
 
 ## Pending audit and design decisions
-- Compare boundary refinement, Control Maps, wider profiles and texture arrays
-  against actual seam/render fixtures. The Control Map boundary is accepted as
-  an architectural constraint, not as proof that Control Maps are the best
-  general palette strategy. Spatial-region palettes are now measured on the
-  rebuilt reference and a noisy 12-tile stress asset, including albedo-only
-  VTK renders. Compare full layered-shader output, compatibility and repeated
-  export cost before changing the four-slot export policy.
+- Compare full layered-shader output, compatibility and repeated export cost
+  for palette strategies before changing the confirmed four-slot architecture.
+  The current measurements justify retaining face-mask reduction as the
+  existing profile's export strategy; they do not prove universal superiority
+  over boundary refinement, wider profiles or texture arrays.
 - Audit existing physical material/collider schemas before adding fields or
   registries; avoid duplicate friction/restitution semantics.
-- Compare versioned BC5 fallback designs and prove primary-byte preservation,
-  sampler/UV retention, core-PBR behavior and layered-shader compatibility.
 - Derive parameter ranges, equations, sampling order, fallbacks and capabilities
   from explicit contracts and reference tests, not renderer assumptions.
 - Verify VTK/Blender shader-hook behavior and budgets against actual supported
@@ -36,7 +32,22 @@ confirmed.
 
 ## Evidence log
 
-### Palette export policy (implemented; provisional within M2)
+### BC5 role-specific core-PBR fallback (confirmed)
+- Preserve the historical BC5 source and two-channel generic `fallbackSource`.
+  Add `ADM_texture_role_fallback_v1@1.0.0` on the texture, mapping
+  `CORE_PBR_NORMAL` to a separate same-size lossless RGB PNG.
+- The `normalTexture` reference remains authoritative for sampler, UV set, and
+  normal strength. Layered shader references continue to sample BC5 primary
+  bytes, so one source texture can safely serve both uses.
+- The extension is required whenever emitted; readers that do not support the
+  role mapping must reject rather than misread the two-channel fallback.
+- Validation and reference vectors cover extension structure and BC5 normal
+  reconstruction. Blender DDS/KTX2 embedded and external paths preserve exact
+  primary bytes, normal sampler/UV/strength, and portable RGB output through
+  import/re-export and `.blend` save/reload. Independent-reader rendering
+  remains open.
+
+### Four-slot terrain palette architecture (confirmed; M2 renderer comparison remains open)
 - Keep the existing four-layer shader profile unchanged. New AWTP projects use
   strict export; legacy AWTP projects without a policy load as approximate to
   preserve their previous export behavior.
@@ -66,19 +77,27 @@ confirmed.
   primitives. The checked-in prebuilt PLYs showed zero conflicts because they
   are stale relative to the AWTP rebuild, not because the historical conflict
   report was stale.
-- Preliminary strategy comparison: on the rebuilt reference, the implemented
-  face-mask selection plus deterministic palette packing uses 9 material
-  palettes across tile files, with 1.243% mean and 3.922% maximum error on
-  affected vertices and 100% dominant-surface retention. A competing spatial
-  region strategy that picks four surfaces by aggregate corner weight in
-  4 m, 8 m and 16 m centroid bins uses 27, 26 and 22 palettes, respectively,
-  with about 2.21% mean and 9.80% maximum error; it also retains all dominant
-  surfaces on this fixture. This supports the implemented strategy for this
-  asset only. It does not compare boundary refinement, Control Maps, wider
-  shader profiles or texture arrays, and the region variant was not rendered.
-- Remaining decision: compare this reduction with tile/LOD boundary refinement,
-  control maps and wider palettes before choosing a final cross-boundary
-  contract.
+- Architecture: retain four local slots and stable global surface IDs. Use
+  face-mask palette selection with deterministic packing for the current
+  profile; use Control Maps to reduce dependence on vertex density within
+  those four slots, not to represent five or more active surfaces. Keep
+  physical-boundary refinement separate from visual blending. Do not adopt
+  wider profiles or texture arrays without a new versioned contract and
+  verified reader support.
+- Evidence: on the rebuilt reference, face-mask selection uses 9 material
+  palettes, with 1.243% mean and 3.922% maximum error on affected vertices
+  and 100% dominant-surface retention. Spatial regions use 17/16/16 palettes
+  and measure 2.215% mean / 9.804% maximum error. On the noisy 12-tile stress
+  asset, face-mask uses 34 palettes, retains all dominant samples, and
+  measures 7.158% / 65.098% mean/max error. Spatial regions use 32/30/27
+  palettes, retain fewer dominant samples, and measure 7.929-8.273% /
+  83.137-90.588% mean/max error. Three export samples have median duration
+  1.187 s and 1.203 s for reference and stress respectively. Albedo-only VTK
+  proxy renders also favor face-mask output on both fixtures.
+- Limitation: this is a decision to retain the current architecture, not a
+  claim that it is optimal for every terrain. Full layered-shader renders with
+  height blending and parallax, plus larger-scale export-cost comparisons,
+  remain verification tasks.
 
 ### Physical surface type metadata (implemented; M3 complete)
 - Preserve `ADM_physical_surfaces_v1` unchanged for its registered reaction
@@ -204,7 +223,12 @@ confirmed.
   magnified and high-minification scales, and generated maps use clamp-to-edge
   sampling. The high-minification source-rule test compares the seam jump with
   the adjacent local gradient to avoid mistaking a real painted transition for
-  a seam.
+  a seam. ADM export now creates a world-space Control Map per stable
+  four-surface palette and shares its sidecar image and world mapping across
+  tile documents using that palette. The output-size preflight and export-index
+  version change prevent oversized partial output and stale per-tile maps.
+  Full-footprint rendered conformance, cross-palette seams, and separately
+  tiled third-party maps remain open.
   The height-blend preview renders and tests per-layer shader base/final weights
   and parallax offsets. The Detailed viewer also renders a selected final
   shader-weight channel after Control Map sampling and height blending. Manual
@@ -217,11 +241,47 @@ confirmed.
   shared-world mesh seam. World Tile VTK and Blender Cycles now sample the same
   256-by-256 linear red/green checker on a 32-by-32 plane/UV grid. Both compare
   every pixel against the linear 0.5/0.5 vector at 0.02 tolerance; Blender's
-  mean is 0.499749/0.500251. The renderer outputs are not yet compared directly.
+  mean is 0.499749/0.500251. The standalone
+  `adm-standard/tools/test_control_map_reader_parity.py` harness also compares
+  the raw two-channel arrays directly; the measured maximum difference is
+  0.003323 and the mean is 0.003067, within the shared 0.02 tolerance.
+  Blender Cycles additionally renders adjacent world-planar tiles from one
+  highly minified shared 256-by-256 Control Map; each edge sample matches the
+  balanced 0.5/0.5 vector within 0.02. This covers one shared-image filter
+  footprint, not every mip level, cross-palette boundary, or separately tiled
+  input.
   Explicit Blender mip selection and per-layer POM ordering remain open because
   Blender's current preview does not expose mip levels or implement POM.
   The wider M2 comparison of palette reduction, boundary refinement, Control
   Maps, wider profiles, and arrays remains open.
+
+### Terrain-wide triplanar (contract adopted; consumers partial)
+- Use object-space source positions and the v1 signed, right-handed X/Y/Z
+  projection frames, weighted by normalized geometric-normal components.
+  Preserve Control Map sampling before projection, per-axis map derivatives,
+  per-axis parallax/POM traversal, and tangent-normal transformation.
+- Keep the initial World Tile implementation preview-only. Its AWTP/preset
+  settings do not imply ADM extension support; do not mark the extension
+  required or export it until Blender and ADM import/export have conforming
+  consumers.
+- Do not combine triplanar with preview anti-tiling until the composition is
+  specified and rendered. Never use triplanar results, final color, or
+  view-dependent outputs for physical classification or collider generation.
+- Evidence: `adm-standard/extensions/ADM_terrain_triplanar_v1.md`,
+  `appartus_world_tile/awt/gui/preview_shader.py`, project/preset tests, and
+  the Detailed VTK render regression in `appartus_world_tile/tests/`.
+- Consequences: project and preset settings round-trip, and the Detailed
+  preview renders projection and per-surface scale changes with per-axis POM.
+  A two-actor shared-source seam test passes at magnified and minified scales.
+  Blender has an opt-in, preview-only object-space layer-map path with Cycles
+  coverage for color, scalar/AO, height and normal sampling, per-layer scale,
+  offset, blend power, signed X/Y/Z projection/normal frames, and a tilted
+  normal. That property is not exported and does not implement per-projection
+  POM. Terrain-tile LOD/floating-origin continuity, filtered mip behavior, and
+  unchanged Control Map weights remain open. An export snapshot confirms
+  unchanged collider geometry and assignments when World Tile preview settings
+  change. ADM extension export and full Blender rendering remain open; the
+  preview does not qualify as extension support.
 
 ### Terrain Macro Color contract (M4 contract adopted; World Tile partial)
 - Apply the map after per-layer linear albedo sampling and final Control Map/
@@ -294,21 +354,27 @@ confirmed.
   absolute RGB error is 0.825/1.543 levels (95th-percentile per-pixel maximum
   error 9/14; changed pixels 14.91%/17.28%). On the reference asset it is
   0.004/0.006 levels (changed pixels 0.62%/0.63%). These proxy renders omit
-  layered textures, height blending, normals, and parallax; they are not full
-  terrain-shader quality evidence. Three export runs per asset have median
-  times of 1.187 s for the 1,767,152-byte reference and 1.203 s for the
-  969,408-byte stress export. These are small-asset timing samples, not
-  scalability evidence. Control Map v1,
+  layered textures, height blending, normals, and parallax. A full layered
+  VTK comparison now renders both strategies with project textures, height
+  blending, and POM. Pairwise mean absolute RGB difference / changed-pixel
+  fraction is 0.019 / 3.44% on the reference and 0.292 / 15.53% on the stress
+  asset; stress p95 per-pixel maximum difference is 3 levels. These are
+  strategy-to-strategy differences, not errors against an ideal full-weight
+  reference render. Three export runs per asset have median times of 1.187 s
+  for the 1,767,152-byte reference and 1.203 s for the 969,408-byte stress
+  export. These small-asset timing samples do not establish scalability.
+  Control Map v1,
   boundary-refinement behavior, and physical-classification regressions
   establish their distinct roles.
 - Consequence: shared-position seams are now reconciled without widening
   frozen four-slot profiles. The spatial-region candidate is not adopted:
   it reduces palette count on the stress asset but worsens dominant-ID
   retention, weight error, and proxy pixel error; it also uses more palettes
-  and has greater weight error on the reference. M2 remains open until both
-  strategies are rendered through the layered terrain shader on additional
-  assets and larger-scale cost behavior is measured. Do not expand the
-  four-slot profile based on these two assets.
+  and has greater weight error on the reference. The required layered-shader
+  comparison is complete, but its pairwise pixel differences do not determine
+  which strategy is closer to an ideal render. Larger-scale export-cost
+  behavior remains unmeasured. Do not expand the four-slot profile based on
+  these two assets.
 
 ### Terrain Macro Normal contract (M4 contract adopted; consumers pending)
 - Sample local UV or shared world-XZ, always in linear data. GPU sources are
@@ -338,3 +404,232 @@ confirmed.
   minified views. Filtered border/mip behavior, Blender tile continuity, and
   cross-reader parity remain open. Physical classification remains independent
   of all Macro Normal effects.
+
+### World Tile anti-tiling preview (partial consumer support)
+- Keep the anti-tiling preview opt-in and separate from physical classification.
+  Persist seed and cell size in AWTP, but label these controls preview-only
+  because ADM export and Blender consumption are not implemented.
+- Apply deterministic four-tap sampling to layer color, scalar, and normal
+  maps; transform each tap's screen derivatives for mip selection and each
+  tangent normal through the inverse cell transform. When per-layer height is
+  active, traverse Parallax/POM independently for each tap before sampling the
+  remaining maps.
+- Evidence: `appartus_world_tile/awt/gui/preview_shader.py`,
+  `appartus_world_tile/awt/material.py`, and rendered seed/determinism plus
+  parallax-mode tests in `appartus_world_tile/tests/test_terrain_wizard.py`.
+- Consequences: the VTK detailed preview can demonstrate anti-tiling without
+  implying that saved ADM assets carry or render it. Camera/LOD/tile seams,
+  exporter support, and Blender rendering remain open.
+
+### Terrain Detail Maps contract adopted (consumer integration partial)
+- Apply each layer's detail albedo, normal, and roughness before Control Map
+  or height-based layer blending. Detail strength and camera-distance fade
+  affect sampled material channels only; they never modify layer weights.
+- Use sRGB-to-linear albedo blending, linear roughness blending, and BC5
+  tangent-space normal reconstruction followed by RNM in the layer's base
+  tangent frame. Missing maps and zero strength are neutral.
+- Specify linear filtering and a full derivative-selected mip chain. Generate
+  albedo mips in linear space, average and renormalize normal vectors, and
+  average roughness as a linear scalar.
+- Required data is now supported by the ADM validator, World Tile exporter,
+  and Blender importer/exporter. Keep physical collider assignments based on
+  camera-independent authored data and stable surface links.
+- Evidence: `adm-standard/extensions/ADM_terrain_detail_maps_v1.md`,
+  `adm_blender/core/material_math.py`, `adm_blender/core/validate.py`,
+  independent vectors and focused tests.
+- World Tile persists Detail Maps in projects and presets, exports ordered
+  required references, and renders albedo, roughness, RNM normals, and camera
+  fade before weighted layer combination. Blender authors and round-trips the
+  same map roles and transforms, renders both albedo/roughness blend modes,
+  RNM normals, negative UV scale, and camera-distance fade, and preserves
+  settings through `.blend` save/reload.
+- A World Tile export regression confirms Detail Maps do not change Control
+  Map pixels, `COLOR_1` weights, collision geometry, or physical face IDs.
+- Consequences: required extension support is implemented for the tested
+  paths. Exact mip/filter response, full-footprint separately tiled gutters,
+  and cross-reader filtered parity remain open; do not claim those behaviors
+  from the current linear-filter previews.
+
+### Per-layer Normal Strength contract adopted (AWT and Blender integration verified; parity pending)
+- Keep frozen shader profiles unchanged. The additive
+  `ADM_terrain_layer_normal_strength_v1` extension binds four strengths to the
+  ordered stable surface IDs of a registered four-layer terrain profile.
+- Scale each decoded base tangent normal's X and Y by its layer strength, keep
+  Z unchanged, and normalize before Detail Normal/Macro Normal composition and
+  weighted layer blending. A missing map is neutral; a zero-length result
+  falls back to +Z.
+- Normal Strength is visual-only. It cannot change Control Map weights,
+  collision data, stable IDs, or physical classification.
+- Structural validation and independent reference vectors are implemented.
+- Blender now lists the extension as supported and authors, imports, exports,
+  saves, reloads, and Cycles-renders the tested base-normal strength paths.
+  World Tile authors and persists the value, exports the required extension,
+  and renders base-normal strength including the neutral zero-strength case.
+  AWT export tests preserve Control Map pixels, visual weights, collider
+  geometry, and physical face assignments when the extension is enabled.
+- Cross-reader output remains unverified for triplanar projection,
+  anti-tiling, and Detail/Macro normal composition. Do not claim parity until
+  both readers are compared against the reference evaluator for these paths.
+- Evidence: `adm-standard/extensions/ADM_terrain_layer_normal_strength_v1.md`,
+  its expectation vectors and reference test, `adm_blender/core/material_math.py`,
+  `adm_blender/core/validate.py`, `adm_blender/tests/test_draft4.py`, and
+  `adm_blender/tests/test_shader_preview.py`,
+  `appartus_world_tile/awt/gui/preview_shader.py`,
+  `appartus_world_tile/awt/adm_export.py`, and focused World Tile render/export
+  and preset tests.
+
+### Per-layer Blend Softness contract adopted (renderer pixel parity pending)
+- Keep existing four-layer shader profiles frozen. The additive
+  `ADM_terrain_layer_blend_softness_v1@1.0.0` extension is required with
+  `adm.terrain.four_layer@2.2.0` and binds four softness values to the ordered
+  stable surface IDs.
+- Normalize final weights after existing height blending, then apply
+  `alpha_i = 1 / (1 + softness_i)` in log space and renormalize. Use stable
+  input normalization and max-subtracted log-sum-exp; zero weights and the
+  all-zero first-layer fallback remain unchanged.
+- Blend Softness is visual-only. It does not change Control Map sampling,
+  authored masks, collision geometry, collider materials, or physical
+  classification.
+- World Tile authors and persists the setting in AWTP v19 and terrain
+  presets, exports the required extension, and applies softness after height
+  blending. Blender authors, imports, exports, preserves `.blend` settings,
+  validates the extension, and Cycles-renders the final-weight effect.
+- Focused export tests preserve Control Map input data and physical
+  assignments. Direct rendered-pixel parity between VTK and Cycles remains
+  unverified; do not claim cross-reader parity until both outputs are compared
+  against the same vectors.
+- Evidence: `adm-standard/extensions/ADM_terrain_layer_blend_softness_v1.md`,
+  `adm-standard/fixtures/expectations/terrain_layer_blend_softness_v1.json`,
+  `adm-standard/tools/test_terrain_layer_blend_softness.py`,
+  `adm_blender/core/material_math.py`, `adm_blender/core/validate.py`,
+  `adm_blender/blender/shader_preview.py`,
+  `appartus_world_tile/awt/gui/preview_shader.py`,
+  `appartus_world_tile/awt/adm_export.py`, and focused renderer, export, and
+  persistence tests.
+
+### Per-layer Porosity contract adopted (metadata-only; moisture response open)
+- Define `ADM_terrain_layer_porosity_v1@1.0.0` as optional descriptive
+  dimensionless void-fraction metadata in `[0,1]`, mapped to ordered stable
+  surface IDs on a registered four-layer terrain profile.
+- List it in `extensionsUsed`, never `extensionsRequired`. It has no shader
+  equation or physical meaning and must not affect Control Map weights,
+  rendering, friction, restitution, collider geometry, or classification.
+  Therefore no rendering/effect reference evaluator is appropriate; the
+  validator and descriptor vectors are the reference behavior.
+- Moisture response is outside this contract. Do not infer pore connectivity,
+  fluid accessibility, wetness, or gameplay behavior from the stored value;
+  any future response needs a separate versioned contract.
+- World Tile defaults Porosity to disabled/zero, persists it in AWTP v20 and
+  preset v11, and exports optional values in each local palette's stable-ID
+  order. Blender authors, imports, exports, and saves/reloads values; Cycles
+  output remains identical when the metadata is enabled.
+- Evidence: `adm-standard/extensions/ADM_terrain_layer_porosity_v1.md`,
+  its expectation vectors and reference test, `adm_blender/core/validate.py`,
+  `adm_blender/tests/test_draft4.py`,
+  `adm_blender/tests/test_shader_preview.py`,
+  `appartus_world_tile/awt/material.py`,
+  `appartus_world_tile/awt/adm_export.py`, and focused GUI, persistence,
+  Control Map, and collider regressions.
+
+### Parallax Self-shadowing contract adopted (renderer support pending)
+- Define `ADM_parallax_self_shadow_v1@1.0.0` as required, direct-light-only
+  visibility from an existing POM intersection. Reuse
+  `ADM_material_height_v1` sampling and its sampler/UV rules; do not duplicate
+  height texture or parallax fields.
+- Bound the view-ray march using `pomMinSteps`/`pomMaxSteps` from
+  `ADM_material_height_v1`, and the independent light-ray march using this
+  extension's `minSteps`/`maxSteps`; both limits are capped at 256. Clamp grazing-light travel with
+  `minimumLightZ`, cap UV displacement to the existing parallax scale, and
+  apply normalized-depth bias before treating a sample as an occluder. Missing
+  height, disabled use, zero strength/scale, and below-horizon light are
+  neutral.
+- Apply visibility to each layer's direct contribution before final layer
+  composition. Do not darken emission, albedo, ambient occlusion, indirect
+  lighting, or unrelated lights. Collision data remains independent.
+- Do not advertise reader support until rendered direct-light, multi-layer,
+  missing-height, and physical-independence tests pass. Blender currently
+  rejects the required extension; World Tile has no implementation yet.
+- Evidence: `adm-standard/extensions/ADM_parallax_self_shadow_v1.md`,
+  `adm-standard/fixtures/expectations/parallax_self_shadow_v1.json`,
+  `adm-standard/tools/test_parallax_self_shadow.py`,
+  `adm_blender/core/material_math.py`, `adm_blender/core/validate.py`, and
+  focused material-math and validation tests.
+
+### True material displacement contract adopted (geometry support pending)
+- Define `ADM_material_displacement_v1@1.0.0` as signed, linear-channel
+  displacement in meters along each base triangle's outward geometric normal.
+  Apply inversion before the reference-height subtraction, then clamp the
+  signed result to the declared maximum.
+- Subdivide triangles uniformly before sampling, with a fixed maximum level
+  and per-primitive triangle budget. Recompute each LOD from its own base
+  geometry, require matching boundary samples and subdivision points across
+  adjacent tiles, and reject when a reader cannot meet those requirements.
+- A `DISPLACEMENT_BAKED` material state requires `enabled: false`; duplicate
+  materials when baked and unbaked primitives differ. This prevents a reader
+  from applying the same displacement twice.
+- Expand bounds conservatively by the maximum displacement. Rebuild normals
+  and required tangents from displaced render geometry. Never alter collision
+  geometry or physical assignments; a matching collider is a separate
+  authoring operation.
+- Keep the required extension unsupported in Blender and World Tile until
+  geometry rendering/baking, silhouette, tile/LOD, and collider-independence
+  tests pass.
+- Evidence: `adm-standard/extensions/ADM_material_displacement_v1.md`,
+  `adm-standard/fixtures/expectations/material_displacement_v1.json`,
+  `adm-standard/tools/test_material_displacement.py`,
+  `adm_blender/core/material_math.py`, and the focused validator/math tests.
+
+### Material Distance LOD contract adopted (renderer support pending)
+- Treat the ordered distance bands as advisory material-feature preferences,
+  not hard engine commands or geometry LOD settings. Start at zero, keep bands
+  contiguous, allow at most eight bounded bands, and use the final band beyond
+  its declared end.
+- Crossfade adjacent feature sets only over an explicit positive transition
+  width when they differ. Blend final linear-light output, normalized normals,
+  and corresponding layer weights; keep stable surface-ID order and physical
+  assignments unchanged.
+- Keep the extension in `extensionsUsed` but out of `extensionsRequired`.
+  Readers may ignore it or make their own quality-policy choices without
+  changing the asset's underlying material definition.
+- Evidence: `adm-standard/extensions/ADM_material_distance_lod_v1.md`,
+  `adm-standard/fixtures/expectations/material_distance_lod_v1.json`,
+  `adm-standard/tools/test_material_distance_lod.py`,
+  `adm_blender/core/material_math.py`, and focused validation tests.
+
+### GPU texture resource architecture adopted
+- Keep ADM GPU sources as individual 2D images; do not add texture arrays,
+  cubemaps, or 3D images to the wire format. A renderer may use arrays only as
+  an internal optimization, with compatibility checked across dimensions,
+  encoding, color interpretation, mip chain, channel role, and sampling.
+- Preserve compatible, unchanged GPU source bytes and mip chains by default.
+  Do not silently quantize R16 or multichannel 16-bit data, discard mips, or
+  reuse a preserved source after image pixels change. Requested conversion and
+  precision loss must be explicit.
+- Internal scalar packing must preserve decoded values, use matching
+  dimensions, and never resample or mutate ADM sources. Keep incompatible
+  resources separate.
+- Runtime budgets are implementation-specific. A reference preview must
+  disclose memory or texture-unit exhaustion with an actionable diagnostic;
+  it must not omit visual inputs or alter material capacity or physical
+  classification to fit.
+- Evidence: `adm-standard/ADM-1.0-SPEC.md` §8.6–§8.8,
+  `adm_blender/tests/test_texture_formats.py`,
+  `adm_blender/tests/test_gputex.py`, and World Tile scalar-packing/budget
+  tests in `appartus_world_tile/tests/test_terrain_wizard.py`.
+
+### Terrain stochastic sampling contract adopted (renderer support pending)
+- Define stochastic sampling as an additive, material-scoped optional visual
+  contract rather than changing frozen shader profile identities. Use four
+  deterministic translation-only taps, smooth weighted blending, per-tap
+  derivatives, normalized tangent-space normals, and a bounded untransformed
+  sample crossfade.
+- Apply the transform after existing per-layer UV scale and before parallax,
+  height blending, and other per-layer texture effects. Every map for a layer
+  shares the taps and weights. Keep Control Map inputs and all physical
+  classification and collider outputs independent of the visual sampling.
+- Do not approximate the unsigned 32-bit hash with Blender float nodes.
+  Blender rejects required instances until an exact render path exists; World
+  Tile authoring and rendering remain unimplemented.
+- Evidence: `adm-standard/extensions/ADM_terrain_stochastic_sampling_v1.md`,
+  its independent vectors, `adm_blender/core/material_math.py`, and
+  `adm_blender/core/validate.py`.

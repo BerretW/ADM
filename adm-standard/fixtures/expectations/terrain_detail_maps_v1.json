@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "tolerance": 1e-12,
+  "fadeVectors": [
+    {"distance": 10.0, "startDistance": 10.0, "endDistance": 50.0, "expected": 1.0},
+    {"distance": 30.0, "startDistance": 10.0, "endDistance": 50.0, "expected": 0.5},
+    {"distance": 50.0, "startDistance": 10.0, "endDistance": 50.0, "expected": 0.0}
+  ],
+  "albedoVectors": [
+    {
+      "baseLinear": [0.8, 0.2, 0.4],
+      "detailSrgb": [0.5, 1.0, 0.25],
+      "strength": 0.8,
+      "fade": 0.5,
+      "blendMode": "MULTIPLY",
+      "expected": [0.5484931649543144, 0.2, 0.24814017410744907]
+    },
+    {
+      "baseLinear": [0.8, 0.2, 0.4],
+      "detailSrgb": [0.5, 0.5, 0.5],
+      "strength": 0.5,
+      "fade": 0.5,
+      "blendMode": "LERP",
+      "expected": [0.6535102851205582, 0.20351028512055816, 0.35351028512055815]
+    }
+  ],
+  "roughnessVectors": [
+    {
+      "base": 0.75,
+      "detailSample": [0.2],
+      "strength": 0.5,
+      "fade": 0.5,
+      "blendMode": "MULTIPLY",
+      "expected": 0.6
+    },
+    {
+      "base": 0.75,
+      "detailSample": [0.2],
+      "strength": 0.5,
+      "fade": 0.5,
+      "blendMode": "LERP",
+      "expected": 0.6125
+    }
+  ],
+  "normalVectors": [
+    {
+      "baseTangent": [0.0, 0.0, 1.0],
+      "detailSample": [0.75, 0.5],
+      "strength": 0.5,
+      "fade": 0.5,
+      "expected": [0.125, 0.0, 0.9921567416492215]
+    },
+    {
+      "baseTangent": [0.0, 0.6, 0.8],
+      "detailSample": [0.8, 0.5],
+      "strength": 1.0,
+      "fade": 1.0,
+      "expected": [0.6, 0.48, 0.64]
+    }
+  ],
+  "neutralVectors": [
+    {"baseAlbedo": [0.2, 0.4, 0.6], "baseRoughness": 0.35, "baseNormal": [0.0, 0.6, 0.8]}
+  ]
+}

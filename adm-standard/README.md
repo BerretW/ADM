@@ -15,7 +15,7 @@ record instead of freezing published entries.
 
 ## Contents
 
-- `ADM-1.0-SPEC.md`: current normative specification, including the exact 64-byte header, 80-byte chunk directory entries, chunk-addressed bufferViews, safety rules, model data, animation libraries, morphs, two-bone IK, shaders and PBR fallback.
+- `ADM-1.0-SPEC.md`: current normative specification, including the exact 64-byte header, 80-byte chunk directory entries, chunk-addressed bufferViews, safety rules, model data, animation libraries, morphs, two-bone IK, shaders, PBR fallback, and GPU source/resource rules.
 - `fixtures/valid/`: binary reference examples and their readable JSON manifests, including the
   two-display `interactive_terminal.adm`.
 - `fixtures/invalid/`: intentionally corrupted/invalid container and interactive-surface files.
@@ -34,6 +34,12 @@ record instead of freezing published entries.
   published fixtures; it does not certify full semantic conformance.
 - `tools/test_shader_vertex_masks.py`: independent numerical vectors and v2 profile-channel checks;
   it does not import Blender's implementation.
+- `tools/test_terrain_layer_porosity.py`: ordered per-layer descriptive metadata vectors.
+- `tools/test_parallax_self_shadow.py`: bounded POM/light-ray visibility vectors.
+- `tools/test_material_displacement.py`: signed meter offsets, conservative
+  bounds, and bounded subdivision-count vectors.
+- `tools/test_material_distance_lod.py`: distance-band selection and smooth
+  transition vectors.
 - `shaders/freeze-2026-11-15.json`: historical hash record of the shader publication on 2026-11-15.
 - `shaders/revisions.json` and `tools/check_shader_registry_changes.py`: records intentional
   contract edits; CI detects changed but unrecorded profiles and contracts.
@@ -58,6 +64,11 @@ python3 tools/test_reference_catalog.py
 python3 tools/test_terrain_control_maps.py
 python3 tools/test_terrain_macro_color.py
 python3 tools/test_terrain_macro_normal.py
+python3 tools/test_terrain_detail_maps.py
+python3 tools/test_terrain_layer_normal_strength.py
+python3 tools/test_terrain_layer_blend_softness.py
+python3 tools/test_terrain_layer_porosity.py
+python3 tools/test_parallax_self_shadow.py
 python3 tools/container.py fixtures/valid/triangle.adm
 ```
 
@@ -80,6 +91,9 @@ development asset. See [the version policy](ADM-1.0-SPEC.md#28-development-versi
 - A file starts with an indexable, noncompressed JSON manifest and a directory of independently accessible chunks.
 - Small viewers can implement basic PBR and skip optional shader technology.
 - Every advanced material contains explicitly serialized portable PBR fallback fields.
+- Compatible GPU image sources and mip chains are preserved by default. Texture arrays are not
+  part of the ADM wire format; a renderer may use them internally without changing source data,
+  sampler behavior, material capacity, or physical classification.
 - The machine-readable shader registry preserves Core 20 `1.0.0` profiles, adds 20 compatible
   `2.0.0` `COLOR_1` profiles, the interactive surface and a two-layer surface profile. Blender previews
   the registered mask operations; skin, fur and fabric remain approximations. Interactive surfaces
@@ -131,6 +145,16 @@ Run `python3 tools/test_profiles.py` alongside the existing `python3 tools/run_t
   decoding, blend equations, per-layer influence, and physical-classification boundary.
 - `extensions/ADM_terrain_macro_normal_v1.md`: BC5 terrain normal overlays, local/shared
   projection, deterministic tangent frames, RNM blending, and collision independence.
+- `extensions/ADM_terrain_anti_tiling_v1.md`: deterministic cell hashes, four-tap blending,
+  per-sample derivatives, tangent-normal transforms, and physical independence. Current readers
+  do not implement its renderer behavior; the Blender validator rejects it when required.
+- `extensions/ADM_terrain_stochastic_sampling_v1.md`: deterministic translation-only cell samples,
+  smooth four-tap blending, per-tap derivatives, normalized tangent normals, and physical
+  independence. Current readers do not implement its renderer behavior; Blender rejects it when
+  required.
+- `extensions/ADM_terrain_triplanar_v1.md`: terrain-wide object-space projections, signed
+  right-handed frames, normal transforms, and physical independence. The Blender validator rejects
+  this required extension until a renderer implements it.
 - `extensions/ADM_physical_surface_types_v1.md`: descriptive physical type, subtype and tag metadata
   added to existing physical materials without changing their physics coefficients.
 - `extensions/ADM_physical_surfaces_v1.md`: collider defaults, stable per-triangle assignments and
@@ -179,6 +203,11 @@ These techniques operate at different stages and are not interchangeable:
   local-UV or shared-world tangent frames and RNM. Its independent vectors are recorded in
   `fixtures/expectations/terrain_macro_normal_v1.json`; contract and reference math do not imply
   renderer support.
+- **Stochastic sampling** translates texture coordinates to deterministic cell offsets and blends
+  four taps before the existing per-layer effects. Its contract and independent vectors are
+  recorded in `extensions/ADM_terrain_stochastic_sampling_v1.md` and
+  `fixtures/expectations/terrain_stochastic_sampling_v1.json`; contract and reference math do not
+  imply renderer support.
 - **Height Based Blending** adjusts the base layer weights using the sampled
   height of each active layer. It does not move terrain vertices.
 - **Parallax** offsets material texture coordinates according to the view direction

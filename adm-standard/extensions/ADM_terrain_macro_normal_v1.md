@@ -8,7 +8,8 @@ weights, surface identity, geometry, or physical collision assignments.
 
 Version 1.0.0 applies to the registered four-layer terrain profiles:
 `adm.terrain.four_layer@1.0.0`, `adm.terrain.four_layer@2.0.0`,
-`adm.terrain.four_layer@1.1.0`, `adm.terrain.four_layer@2.1.0`, and
+`adm.terrain.four_layer@1.1.0`, `adm.terrain.four_layer@2.1.0`,
+`adm.terrain.four_layer@2.2.0`, and
 `adm.pbr.layered@2.1.0`. Custom profiles and profiles with a different layer
 count are not valid for this extension version. The material MUST map its four
 local layers to four stable IDs in `ADM_terrain_surface_v1.surfaceIds`.

@@ -365,7 +365,8 @@ class TexturePicker(QWidget):
     changed = Signal()
     encoding_changed = Signal()
 
-    def __init__(self, title: str, parent=None, allow_bc5: bool = False, allow_scalar: bool = False):
+    def __init__(self, title: str, parent=None, allow_bc5: bool = False, allow_scalar: bool = False,
+                 allow_color: bool = True):
         super().__init__(parent)
         self._title = title
         self._path = ""
@@ -382,8 +383,9 @@ class TexturePicker(QWidget):
         self.encoding = QComboBox()
         self.encoding.addItem("GPU: use export setting", "")
         self.encoding.addItem("GPU: automatic by role", "AUTO")
-        self.encoding.addItem("GPU: BC7 (lossy)", "BC7")
-        self.encoding.addItem("GPU: RGBA8 (uncompressed)", "RGBA8")
+        if allow_color:
+            self.encoding.addItem("GPU: BC7 (lossy)", "BC7")
+            self.encoding.addItem("GPU: RGBA8 (uncompressed)", "RGBA8")
         if allow_bc5:
             self.encoding.addItem("GPU: BC5 normal (lossy)", "BC5")
         if allow_scalar:
@@ -602,8 +604,63 @@ class SurfaceEditor(QGroupBox):
         self.parallax_scale.setSingleStep(0.005)
         self.parallax_scale.setSuffix(" m")
         self.parallax_scale.setToolTip("Maximum apparent depth for this surface")
+        self.triplanar_scale = QDoubleSpinBox()
+        self.triplanar_scale.setRange(0.000001, 1_000_000)
+        self.triplanar_scale.setDecimals(4)
+        self.triplanar_scale.setSingleStep(0.1)
+        self.triplanar_scale.setToolTip("Relative projection scale used when triplanar preview is enabled")
+        self.detail_albedo = TexturePicker("Detail albedo texture")
+        self.detail_normal = TexturePicker("Detail normal texture", allow_bc5=True, allow_color=False)
+        self.detail_roughness = TexturePicker(
+            "Detail roughness texture", allow_scalar=True, allow_color=False)
+        self.detail_scale = [QDoubleSpinBox(), QDoubleSpinBox()]
+        self.detail_offset = [QDoubleSpinBox(), QDoubleSpinBox()]
+        for control in self.detail_scale:
+            control.setRange(-1_000_000, 1_000_000)
+            control.setDecimals(4)
+        for control in self.detail_offset:
+            control.setRange(-1_000_000_000, 1_000_000_000)
+            control.setDecimals(4)
+        self.detail_albedo_strength = QDoubleSpinBox()
+        self.detail_normal_strength = QDoubleSpinBox()
+        self.detail_roughness_strength = QDoubleSpinBox()
+        for control in (self.detail_albedo_strength, self.detail_normal_strength,
+                        self.detail_roughness_strength):
+            control.setRange(0.0, 1.0)
+            control.setDecimals(3)
+            control.setSingleStep(0.05)
+        self.detail_albedo_mode = QComboBox()
+        self.detail_roughness_mode = QComboBox()
+        for control in (self.detail_albedo_mode, self.detail_roughness_mode):
+            control.addItem("Multiply", "MULTIPLY")
+            control.addItem("Lerp", "LERP")
+        self.detail_fade_enabled = QCheckBox("Fade by camera distance")
+        self.detail_fade_start = QDoubleSpinBox()
+        self.detail_fade_end = QDoubleSpinBox()
+        for control in (self.detail_fade_start, self.detail_fade_end):
+            control.setRange(0.0, 1_000_000_000)
+            control.setDecimals(2)
+        self.detail_fade_start.setValue(30.0)
+        self.detail_fade_end.setValue(120.0)
         self.emission = TexturePicker("Emission texture")
         self.normal = TexturePicker("Normal map", allow_bc5=True)
+        self.normal_strength = QDoubleSpinBox()
+        self.normal_strength.setRange(0.0, 1.0)
+        self.normal_strength.setDecimals(3)
+        self.normal_strength.setSingleStep(0.05)
+        self.normal_strength.setToolTip("Scales tangent-space X and Y before terrain layers are blended")
+        self.blend_softness = QDoubleSpinBox()
+        self.blend_softness.setRange(0.0, 1.0)
+        self.blend_softness.setDecimals(3)
+        self.blend_softness.setSingleStep(0.05)
+        self.blend_softness.setToolTip(
+            "0 preserves linear weights; 1 applies a square root before normalization")
+        self.porosity = QDoubleSpinBox()
+        self.porosity.setRange(0.0, 1.0)
+        self.porosity.setDecimals(3)
+        self.porosity.setSingleStep(0.05)
+        self.porosity.setToolTip(
+            "Descriptive dimensionless void fraction; does not change rendering or collision assignments")
         form = QFormLayout()
         form.addRow("Albedo", self.albedo)
         row = QHBoxLayout()
@@ -621,8 +678,29 @@ class SurfaceEditor(QGroupBox):
         form.addRow("Height", self.height)
         form.addRow("Height offset", self.height_bias)
         form.addRow("Parallax depth", self.parallax_scale)
+        form.addRow("Triplanar scale", self.triplanar_scale)
+        detail_form = QFormLayout()
+        detail_form.addRow("Albedo", self.detail_albedo)
+        detail_form.addRow("Albedo strength / mode",
+                           self._detail_row(self.detail_albedo_strength, self.detail_albedo_mode))
+        detail_form.addRow("Normal", self.detail_normal)
+        detail_form.addRow("Normal strength", self.detail_normal_strength)
+        detail_form.addRow("Roughness", self.detail_roughness)
+        detail_form.addRow("Roughness strength / mode",
+                           self._detail_row(self.detail_roughness_strength, self.detail_roughness_mode))
+        detail_form.addRow("UV scale", self._detail_row(*self.detail_scale))
+        detail_form.addRow("UV offset", self._detail_row(*self.detail_offset))
+        detail_form.addRow(self.detail_fade_enabled)
+        detail_form.addRow("Fade start / end (m)",
+                           self._detail_row(self.detail_fade_start, self.detail_fade_end))
+        self.detail_group = QGroupBox("Per-surface detail maps")
+        self.detail_group.setLayout(detail_form)
+        form.addRow(self.detail_group)
         form.addRow("Emission", self.emission)
         form.addRow("Normal", self.normal)
+        form.addRow("Normal strength", self.normal_strength)
+        form.addRow("Blend softness", self.blend_softness)
+        form.addRow("Porosity metadata", self.porosity)
         self.show_terrain = QPushButton("Show blended terrain")
         self.show_terrain.setToolTip("Open the 3D terrain preview with the current biome blending")
         self.show_preview = QPushButton("Show large preview")
@@ -637,6 +715,9 @@ class SurfaceEditor(QGroupBox):
         layout.addLayout(row)
         for name in ("tint", "albedo", "emission", "normal"):
             getattr(self, name).changed.connect(lambda name=name: self.changed.emit(name))
+        for name in ("detail_albedo", "detail_normal", "detail_roughness"):
+            getattr(self, name).changed.connect(lambda name=name: self.changed.emit(name))
+            getattr(self, name).encoding_changed.connect(lambda name=name: self.changed.emit(f"gpu.{name}"))
         for name in ("metallic", "roughness", "ao", "height"):
             getattr(self, name).changed.connect(
                 lambda field, name=name: self.changed.emit(f"{name}.{field}"))
@@ -644,13 +725,29 @@ class SurfaceEditor(QGroupBox):
             getattr(self, name).encoding_changed.connect(lambda name=name: self.changed.emit(f"gpu.{name}"))
         for name in ("metallic", "roughness", "ao", "height"):
             getattr(self, name).picker.encoding_changed.connect(lambda name=name: self.changed.emit(f"gpu.{name}"))
-        for name in ("repeat", "height_bias", "parallax_scale"):
+        for name in ("repeat", "height_bias", "parallax_scale", "triplanar_scale",
+                     "normal_strength", "blend_softness", "porosity"):
             getattr(self, name).valueChanged.connect(lambda _value, name=name: self.changed.emit(name))
+        for control in (*self.detail_scale, *self.detail_offset, self.detail_albedo_strength,
+                        self.detail_normal_strength, self.detail_roughness_strength,
+                        self.detail_fade_start, self.detail_fade_end):
+            control.valueChanged.connect(lambda _value: self.changed.emit("detail_settings"))
+        for control in (self.detail_albedo_mode, self.detail_roughness_mode):
+            control.currentIndexChanged.connect(lambda: self.changed.emit("detail_settings"))
+        self.detail_fade_enabled.toggled.connect(lambda: self.changed.emit("detail_settings"))
         self.show_terrain.clicked.connect(self.terrain_requested)
         self.show_preview.clicked.connect(self.large_preview_requested)
         self.show_blend_preview.clicked.connect(self.height_blend_preview_requested)
         self.physical_material.currentIndexChanged.connect(
             lambda: self.changed.emit("physical_material_id"))
+
+    @staticmethod
+    def _detail_row(*widgets):
+        row = QHBoxLayout()
+        for widget in widgets:
+            row.addWidget(widget)
+        row.addStretch(1)
+        return row
 
     def set_physical_materials(self, physical_materials) -> None:
         selected = self.physical_material.currentData()
@@ -674,8 +771,29 @@ class SurfaceEditor(QGroupBox):
         self.height.set_values(surface.height_scale, surface.height_map)
         self.height_bias.setValue(surface.height_bias)
         self.parallax_scale.setValue(surface.parallax_scale)
+        self.triplanar_scale.setValue(surface.triplanar_scale)
+        detail = surface.detail_maps
+        self.detail_albedo.set_path(detail.albedo)
+        self.detail_normal.set_path(detail.normal)
+        self.detail_roughness.set_path(detail.roughness)
+        self.detail_albedo_strength.setValue(detail.albedo_strength)
+        self.detail_normal_strength.setValue(detail.normal_strength)
+        self.detail_roughness_strength.setValue(detail.roughness_strength)
+        self.detail_albedo_mode.setCurrentIndex(self.detail_albedo_mode.findData(detail.albedo_blend_mode))
+        self.detail_roughness_mode.setCurrentIndex(
+            self.detail_roughness_mode.findData(detail.roughness_blend_mode))
+        for index in range(2):
+            self.detail_scale[index].setValue(detail.scale[index])
+            self.detail_offset[index].setValue(detail.offset[index])
+        self.detail_fade_enabled.setChecked(detail.fade_start_distance is not None)
+        if detail.fade_start_distance is not None:
+            self.detail_fade_start.setValue(detail.fade_start_distance)
+            self.detail_fade_end.setValue(detail.fade_end_distance)
         self.emission.set_path(surface.emission)
         self.normal.set_path(surface.normal)
+        self.normal_strength.setValue(surface.normal_strength)
+        self.blend_softness.setValue(surface.blend_softness)
+        self.porosity.setValue(surface.porosity)
         index = self.physical_material.findData(surface.physical_material_id)
         if index < 0 and surface.physical_material_id:
             self.physical_material.addItem(
@@ -686,6 +804,8 @@ class SurfaceEditor(QGroupBox):
             getattr(self, name).set_encoding(surface.gpu_encodings.get(name, ""))
         for name in ("metallic", "roughness", "ao", "height"):
             getattr(self, name).picker.set_encoding(surface.gpu_encodings.get(name, ""))
+        for name in ("detail_albedo", "detail_normal", "detail_roughness"):
+            getattr(self, name).set_encoding(surface.gpu_encodings.get(name, ""))
 
     def apply(self, surface: Surface, field: str) -> None:
         if field.startswith("gpu."):
@@ -697,6 +817,24 @@ class SurfaceEditor(QGroupBox):
                 surface.gpu_encodings[name] = value
             else:
                 surface.gpu_encodings.pop(name, None)
+        elif field.startswith("detail_") and field in ("detail_albedo", "detail_normal", "detail_roughness"):
+            setattr(surface.detail_maps, field.removeprefix("detail_"),
+                    getattr(self, field).path())
+        elif field == "detail_settings":
+            detail = surface.detail_maps
+            detail.scale = [control.value() for control in self.detail_scale]
+            detail.offset = [control.value() for control in self.detail_offset]
+            detail.albedo_strength = self.detail_albedo_strength.value()
+            detail.albedo_blend_mode = self.detail_albedo_mode.currentData()
+            detail.normal_strength = self.detail_normal_strength.value()
+            detail.roughness_strength = self.detail_roughness_strength.value()
+            detail.roughness_blend_mode = self.detail_roughness_mode.currentData()
+            detail.fade_start_distance = (
+                self.detail_fade_start.value() if self.detail_fade_enabled.isChecked() else None
+            )
+            detail.fade_end_distance = (
+                self.detail_fade_end.value() if self.detail_fade_enabled.isChecked() else None
+            )
         elif "." in field:
             name, part = field.split(".", 1)
             row = getattr(self, name)
@@ -715,6 +853,10 @@ class SurfaceEditor(QGroupBox):
                         "repeat": ("repeat_m", self.repeat.value),
                         "height_bias": ("height_bias", self.height_bias.value),
                         "parallax_scale": ("parallax_scale", self.parallax_scale.value),
+                        "triplanar_scale": ("triplanar_scale", self.triplanar_scale.value),
+                        "normal_strength": ("normal_strength", self.normal_strength.value),
+                        "blend_softness": ("blend_softness", self.blend_softness.value),
+                        "porosity": ("porosity", self.porosity.value),
                         "emission": ("emission", self.emission.path), "normal": ("normal", self.normal.path)}
             name, value = controls[field]
             setattr(surface, name, value())
@@ -1040,16 +1182,25 @@ class MaterialPanel(QWidget):
         form.addRow(preset_row)
         form.addRow(self.fit)
 
+        metadata = QGroupBox("Surface metadata")
+        metadata_form = QVBoxLayout(metadata)
+        self.terrain_porosity_enabled = QCheckBox("Export per-surface porosity descriptors")
+        self.terrain_porosity_enabled.setToolTip(
+            "Exports dimensionless porosity values as descriptive metadata; it does not change rendering or physics")
+        metadata_form.addWidget(self.terrain_porosity_enabled)
+
         effects = QGroupBox("Terrain shader settings")
         effects_form = QFormLayout(effects)
         self.terrain_shader_version = QComboBox()
         self.terrain_shader_version.addItem("Legacy layered profile (2.0.0)", "2.0.0")
         self.terrain_shader_version.addItem("AO, height and parallax profile (2.1.0)", "2.1.0")
+        self.terrain_shader_version.addItem("Soft transitions profile (2.2.0)", "2.2.0")
         self.terrain_shader_version.setToolTip(
-            "Choose 2.1.0 explicitly to export AO, height blending, emission maps or parallax settings")
+            "Choose 2.1.0 for advanced layer data or 2.2.0 to add per-layer Blend Softness")
         self.auto_upgrade_shader = QCheckBox("Automatically upgrade the legacy profile for advanced settings")
         self.auto_upgrade_shader.setToolTip(
-            "Opt in for this material while the editor is open. Upgrades to 2.1.0 when advanced settings are used.")
+            "Opt in for this material while the editor is open. Upgrades to 2.1.0 for advanced settings or 2.2.0 "
+            "when per-layer Blend Softness is used.")
         self.shader_upgrade_status = QLabel()
         self.shader_upgrade_status.setWordWrap(True)
         self.height_blend = QCheckBox("Blend surfaces by height")
@@ -1088,6 +1239,7 @@ class MaterialPanel(QWidget):
         layout.addWidget(self.warnings)
         layout.addWidget(biomes)
         layout.addWidget(surfaces)
+        layout.addWidget(metadata)
         layout.addWidget(blending)
         layout.addWidget(effects)
         layout.addStretch(1)
@@ -1114,6 +1266,7 @@ class MaterialPanel(QWidget):
         self.terrain_shader_version.currentIndexChanged.connect(self._global_edited)
         self.auto_upgrade_shader.toggled.connect(self._auto_upgrade_toggled)
         self.height_blend.toggled.connect(self._global_edited)
+        self.terrain_porosity_enabled.toggled.connect(self._global_edited)
         for spin in (self.height_blend_transition, self.height_blend_strength,
                      self.parallax_min_steps, self.parallax_max_steps):
             spin.valueChanged.connect(self._global_edited)
@@ -1134,6 +1287,7 @@ class MaterialPanel(QWidget):
         self.slope_radius.setValue(material.slope_radius_m)
         self.paint_softness.setValue(material.paint_softness_m)
         self.double_sided.setChecked(material.double_sided)
+        self.terrain_porosity_enabled.setChecked(material.terrain_porosity_enabled)
         if self._unknown_shader_version is not None:
             self.terrain_shader_version.removeItem(
                 self.terrain_shader_version.findData(self._unknown_shader_version))
@@ -1258,6 +1412,8 @@ class MaterialPanel(QWidget):
             self.slope_radius: ("slope_radius_m", self.slope_radius.value),
             self.paint_softness: ("paint_softness_m", self.paint_softness.value),
             self.double_sided: ("double_sided", self.double_sided.isChecked),
+            self.terrain_porosity_enabled: ("terrain_porosity_enabled",
+                                             self.terrain_porosity_enabled.isChecked),
             self.terrain_shader_version: ("terrain_shader_version", self.terrain_shader_version.currentData),
             self.height_blend: ("height_blend_enabled", self.height_blend.isChecked),
             self.height_blend_transition: ("height_blend_transition", self.height_blend_transition.value),
@@ -1287,20 +1443,30 @@ class MaterialPanel(QWidget):
         material = self._material
         if not self.auto_upgrade_shader.isChecked():
             return False
-        if material.terrain_shader_version not in ("2.0.0", "2.1.0"):
+        if material.terrain_shader_version not in ("2.0.0", "2.1.0", "2.2.0"):
             self.shader_upgrade_status.setText("Automatic upgrade unavailable for an unsupported profile.")
             return False
         if (material.unknown_terrain_shader_settings
                 or material.parallax_mode not in ("NONE", "PARALLAX", "PARALLAX_OCCLUSION")):
             self.shader_upgrade_status.setText("Automatic upgrade unavailable for unsupported shader settings.")
             return False
-        if material.terrain_shader_version != "2.0.0" or not material.has_advanced_shader_features():
+        if not material.has_advanced_shader_features():
             return False
-        material.terrain_shader_version = "2.1.0"
+        target_version = (
+            "2.2.0" if any(surface.blend_softness > 0.0 for surface in material.surfaces)
+            else "2.1.0"
+        )
+        if (material.terrain_shader_version == target_version
+                or material.terrain_shader_version == "2.2.0"
+                or (material.terrain_shader_version == "2.1.0" and target_version == "2.1.0")):
+            return False
+        previous_version = material.terrain_shader_version
+        material.terrain_shader_version = target_version
         self._loading = True
-        self.terrain_shader_version.setCurrentIndex(self.terrain_shader_version.findData("2.1.0"))
+        self.terrain_shader_version.setCurrentIndex(self.terrain_shader_version.findData(target_version))
         self._loading = False
-        self.shader_upgrade_status.setText("Upgraded the terrain shader profile from 2.0.0 to 2.1.0.")
+        self.shader_upgrade_status.setText(
+            f"Upgraded the terrain shader profile from {previous_version} to {target_version}.")
         return True
 
     def _ask_name(self, title: str, current: str, taken: list[str]) -> str | None:

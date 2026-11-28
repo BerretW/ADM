@@ -1,6 +1,7 @@
 """ADM data model stored on Blender datablocks (objects, bones, armatures, materials, scene)."""
 
 from contextlib import ExitStack
+import json
 from uuid import uuid4
 
 import bpy
@@ -518,7 +519,7 @@ _SHADER_VERSION_ITEM_CACHE = {}
 
 
 def _shader_version_items(self, context):
-    versions = ("1.0.0", "1.1.0", "2.0.0", "2.1.0")
+    versions = ("1.0.0", "1.1.0", "2.0.0", "2.1.0", K.SHADER_PROFILE_LAYERED_HEIGHT_V3)
     labels = {
         ("CORE", "1.0.0"): ("1.0.0 (legacy)", "Preserve the original PBR behavior"),
         ("CORE", "2.0.0"): ("2.0.0 (COLOR_1)", "Enable this profile's COLOR_1 mask contract"),
@@ -530,6 +531,8 @@ def _shader_version_items(self, context):
             "1.1.0 (height layers)", "Add per-layer AO, height blending, and parallax metadata"),
         ("TERRAIN_4", K.SHADER_PROFILE_LAYERED_HEIGHT_V2): (
             "2.1.0 (height layers)", "Add per-layer AO, height blending, and parallax to COLOR_1 weights"),
+        ("TERRAIN_4", K.SHADER_PROFILE_LAYERED_HEIGHT_V3): (
+            "2.2.0 (soft transitions)", "Add per-layer Blend Softness after height blending"),
         ("TWO_LAYER", "1.0.0"): ("1.0.0 (legacy)", "Use the original two-layer profile"),
         ("TWO_LAYER", K.SHADER_PROFILE_LAYERED_HEIGHT_V1): (
             "1.1.0 (height layers)", "Add per-layer AO, height blending, and parallax metadata"),
@@ -640,6 +643,73 @@ class ADMLayerRecord(PropertyGroup):
                                        update=_preview_update)
 
 
+def _terrain_detail_image_update(image_attr, preview_attr, color_space):
+    def update(self, context):
+        source = getattr(self, image_attr)
+        setattr(self, preview_attr, None)
+        if source is not None:
+            preview = source.copy()
+            preview.name = f"{source.name} ADM Terrain Detail"
+            preview.colorspace_settings.name = color_space
+            setattr(self, preview_attr, preview)
+        _preview_update(self, context)
+    return update
+
+
+class ADMTerrainDetailLayer(PropertyGroup):
+    surface_id: StringProperty(name="Surface ID")
+    albedo_image: PointerProperty(
+        name="Albedo", type=bpy.types.Image,
+        update=_terrain_detail_image_update("albedo_image", "albedo_preview_image", "sRGB"),
+    )
+    albedo_preview_image: PointerProperty(type=bpy.types.Image, options={"HIDDEN"})
+    albedo_sampler_json: StringProperty(options={"HIDDEN"})
+    albedo_tex_coord: IntProperty(name="UV Map", min=0, max=1, update=_preview_update)
+    albedo_scale: FloatVectorProperty(name="UV Scale", size=2, default=(1.0, 1.0),
+                                      min=-1e6, max=1e6, update=_preview_update)
+    albedo_offset: FloatVectorProperty(name="UV Offset", size=2, default=(0.0, 0.0),
+                                       min=-1e9, max=1e9, update=_preview_update)
+    albedo_strength: FloatProperty(name="Strength", default=1.0, min=0.0, max=1.0,
+                                   update=_preview_update)
+    albedo_blend_mode: EnumProperty(name="Blend Mode", default="MULTIPLY", items=[
+        ("MULTIPLY", "Multiply", ""), ("LERP", "Lerp", ""),
+    ], update=_preview_update)
+    normal_image: PointerProperty(
+        name="Normal", type=bpy.types.Image,
+        update=_terrain_detail_image_update("normal_image", "normal_preview_image", "Non-Color"),
+    )
+    normal_preview_image: PointerProperty(type=bpy.types.Image, options={"HIDDEN"})
+    normal_sampler_json: StringProperty(options={"HIDDEN"})
+    normal_tex_coord: IntProperty(name="UV Map", min=0, max=1, update=_preview_update)
+    normal_scale: FloatVectorProperty(name="UV Scale", size=2, default=(1.0, 1.0),
+                                      min=-1e6, max=1e6, update=_preview_update)
+    normal_offset: FloatVectorProperty(name="UV Offset", size=2, default=(0.0, 0.0),
+                                       min=-1e9, max=1e9, update=_preview_update)
+    normal_strength: FloatProperty(name="Strength", default=1.0, min=0.0, max=1.0,
+                                   update=_preview_update)
+    roughness_image: PointerProperty(
+        name="Roughness", type=bpy.types.Image,
+        update=_terrain_detail_image_update("roughness_image", "roughness_preview_image", "Non-Color"),
+    )
+    roughness_preview_image: PointerProperty(type=bpy.types.Image, options={"HIDDEN"})
+    roughness_sampler_json: StringProperty(options={"HIDDEN"})
+    roughness_tex_coord: IntProperty(name="UV Map", min=0, max=1, update=_preview_update)
+    roughness_scale: FloatVectorProperty(name="UV Scale", size=2, default=(1.0, 1.0),
+                                         min=-1e6, max=1e6, update=_preview_update)
+    roughness_offset: FloatVectorProperty(name="UV Offset", size=2, default=(0.0, 0.0),
+                                          min=-1e9, max=1e9, update=_preview_update)
+    roughness_strength: FloatProperty(name="Strength", default=1.0, min=0.0, max=1.0,
+                                      update=_preview_update)
+    roughness_blend_mode: EnumProperty(name="Blend Mode", default="MULTIPLY", items=[
+        ("MULTIPLY", "Multiply", ""), ("LERP", "Lerp", ""),
+    ], update=_preview_update)
+    fade_enabled: BoolProperty(name="Fade by Camera Distance", update=_preview_update)
+    fade_start_distance: FloatProperty(name="Fade Start", min=0.0, max=1e9, unit="LENGTH",
+                                        update=_preview_update)
+    fade_end_distance: FloatProperty(name="Fade End", default=1.0, min=1e-6, max=1e9, unit="LENGTH",
+                                      update=_preview_update)
+
+
 # --- materials -------------------------------------------------------------------------------------
 def _texture_pick_update(slot):
     attr = "pick_" + slot.lower()
@@ -706,6 +776,49 @@ _CHANNEL_ITEMS = [("R", "R", "Red", 0), ("G", "G", "Green", 1),
                   ("B", "B", "Blue", 2), ("A", "A", "Alpha", 3)]
 
 
+def _ensure_terrain_surface_ids(mat):
+    from .materials import MATERIAL_TERRAIN_SURFACE
+
+    try:
+        terrain = json.loads(mat.get(MATERIAL_TERRAIN_SURFACE, "{}"))
+    except (TypeError, ValueError):
+        terrain = {}
+    surface_ids = terrain.get("surfaceIds") if isinstance(terrain, dict) else None
+    if (not isinstance(surface_ids, list) or len(surface_ids) != 4
+            or any(not isinstance(value, str) or not value for value in surface_ids)
+            or len(set(surface_ids)) != 4):
+        surface_ids = [f"surface.{uuid4().hex}" for _ in range(4)]
+        mat[MATERIAL_TERRAIN_SURFACE] = json.dumps({
+            "version": "1.0.0", "surfaceIds": surface_ids,
+        }, ensure_ascii=False, allow_nan=False)
+    return surface_ids
+
+
+def _terrain_detail_enabled_update(self, context):
+    if self.terrain_detail_preview_enabled and len(self.terrain_detail_layers) == 0:
+        surface_ids = _ensure_terrain_surface_ids(self.id_data)
+        for surface_id in surface_ids:
+            self.terrain_detail_layers.add().surface_id = surface_id
+    _preview_update(self, context)
+
+
+def _terrain_layer_normal_strength_enabled_update(self, context):
+    if self.terrain_layer_normal_strength_enabled:
+        _ensure_terrain_surface_ids(self.id_data)
+    _preview_update(self, context)
+
+
+def _terrain_layer_blend_softness_enabled_update(self, context):
+    if self.terrain_layer_blend_softness_enabled:
+        _ensure_terrain_surface_ids(self.id_data)
+    _preview_update(self, context)
+
+
+def _terrain_layer_porosity_enabled_update(self, context):
+    if self.terrain_layer_porosity_enabled:
+        _ensure_terrain_surface_ids(self.id_data)
+
+
 class ADMMaterialProps(PropertyGroup):
     pick_base_color: _pick("BASE_COLOR", "Base Color")
     pick_metallic_roughness: _pick("METALLIC_ROUGHNESS", "Metallic-Roughness")
@@ -744,6 +857,53 @@ class ADMMaterialProps(PropertyGroup):
     control_map_enabled: BoolProperty(
         name="Preview Control Map", default=False, update=_control_map_enabled_update,
         description="Use Control Map data in Blender's preview; imported extension data remains preserved on export",
+    )
+    terrain_triplanar_preview_enabled: BoolProperty(
+        name="Preview Triplanar", default=False, update=_preview_update,
+        description="Preview object-space triplanar sampling for terrain layer maps; not exported",
+    )
+    terrain_triplanar_preview_scale: FloatProperty(
+        name="Scale", default=1.0, min=1e-6, max=1e6, update=_preview_update,
+    )
+    terrain_triplanar_preview_blend_power: IntProperty(
+        name="Blend Power", default=4, min=1, max=16, update=_preview_update,
+    )
+    terrain_triplanar_preview_layer_scale: FloatVectorProperty(
+        name="Layer Scale", size=4, default=(1.0, 1.0, 1.0, 1.0),
+        min=1e-6, max=1e6, update=_preview_update,
+    )
+    terrain_triplanar_preview_offset: FloatVectorProperty(
+        name="Offset", size=2, default=(0.0, 0.0), min=-1e6, max=1e6,
+        update=_preview_update,
+    )
+    terrain_detail_preview_enabled: BoolProperty(
+        name="Preview Terrain Detail Maps", update=_terrain_detail_enabled_update,
+        description="Preview per-layer detail maps; required extension data stays separate from collider data",
+    )
+    terrain_detail_layers: CollectionProperty(type=ADMTerrainDetailLayer)
+    terrain_layer_normal_strength_enabled: BoolProperty(
+        name="Per-layer Normal Strength", update=_terrain_layer_normal_strength_enabled_update,
+        description="Scale each terrain layer's base normal without changing layer weights or physical assignments",
+    )
+    terrain_layer_normal_strengths: FloatVectorProperty(
+        name="Normal Strengths", size=4, default=(1.0, 1.0, 1.0, 1.0),
+        min=0.0, max=1.0, update=_preview_update,
+    )
+    terrain_layer_blend_softness_enabled: BoolProperty(
+        name="Per-layer Blend Softness", update=_terrain_layer_blend_softness_enabled_update,
+        description="Soften final terrain weights per layer after height blending",
+    )
+    terrain_layer_blend_softnesses: FloatVectorProperty(
+        name="Blend Softness", size=4, default=(0.0, 0.0, 0.0, 0.0),
+        min=0.0, max=1.0, update=_preview_update,
+    )
+    terrain_layer_porosity_enabled: BoolProperty(
+        name="Per-layer Porosity", update=_terrain_layer_porosity_enabled_update,
+        description="Store dimensionless porosity values as descriptive metadata only",
+    )
+    terrain_layer_porosities: FloatVectorProperty(
+        name="Porosities", size=4, default=(0.0, 0.0, 0.0, 0.0),
+        min=0.0, max=1.0,
     )
     control_map_surface_0: StringProperty(name="Layer 1 Surface ID")
     control_map_surface_1: StringProperty(name="Layer 2 Surface ID")
@@ -1033,7 +1193,8 @@ CLASSES = (
     ADMFaceBinding, ADMExpressionBinding, ADMExpression, ADMLodLevel,
     ADMPhysicalMaterial, ADMModelComponent, ADMHitbox, ADMObjectProps,
     ADMBoneProps, ADMIKChain, ADMSkeletonProps,
-    ADMShaderParamDef, ADMShaderDef, ADMShaderParamValue, ADMTintPaletteEntry, ADMLayerRecord, ADMMaterialProps,
+    ADMShaderParamDef, ADMShaderDef, ADMShaderParamValue, ADMTintPaletteEntry, ADMLayerRecord,
+    ADMTerrainDetailLayer, ADMMaterialProps,
     ADMAnimEvent, ADMAnimClip, ADMAnimLibrary, ADMSceneProps,
     ADMReportItem, ADMRoleName, ADMWindowProps, ADMHumanoidWizardState,
 )

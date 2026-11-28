@@ -15,7 +15,9 @@ from adm_blender.core.component_animation import component_track_issues, sample_
 from adm_blender.core.container import ChunkCollection, read_container, write_container
 from adm_blender.core.png import encode_png
 from adm_blender.core import physical_surfaces as PS
-from adm_blender.core.validate import validate_adm, validate_adm_resolved, validate_anim
+from adm_blender.core.validate import (
+    AdmValidator, Report, validate_adm, validate_adm_resolved, validate_anim,
+)
 
 
 FIXTURES = Path(__file__).resolve().parents[2] / "adm-standard" / "fixtures" / "valid"
@@ -108,6 +110,648 @@ class Draft4Tests(unittest.TestCase):
         ]
         doc["extensionsRequired"] = [K.EXTERNAL_IMAGES_EXT, K.TERRAIN_MACRO_COLOR_EXT]
         return doc
+
+    def terrain_anti_tiling_doc(self):
+        doc = self.terrain_macro_color_doc()
+        material = doc["materials"][0]
+        material["extensions"].pop(K.TERRAIN_MACRO_COLOR_EXT)
+        material["extensions"][K.TERRAIN_ANTI_TILING_EXT] = {
+            "version": "1.0.0", "seed": 37, "cellSize": 1.0,
+        }
+        doc["extensionsUsed"].remove(K.TERRAIN_MACRO_COLOR_EXT)
+        doc["extensionsUsed"].append(K.TERRAIN_ANTI_TILING_EXT)
+        doc["extensionsRequired"].remove(K.TERRAIN_MACRO_COLOR_EXT)
+        doc["extensionsRequired"].append(K.TERRAIN_ANTI_TILING_EXT)
+        return doc
+
+    def terrain_stochastic_sampling_doc(self):
+        doc = self.terrain_macro_color_doc()
+        material = doc["materials"][0]
+        material["extensions"].pop(K.TERRAIN_MACRO_COLOR_EXT)
+        material["extensions"][K.TERRAIN_STOCHASTIC_SAMPLING_EXT] = {
+            "version": "1.0.0",
+            "mode": "STOCHASTIC_BLEND",
+            "seed": 73,
+            "cellSize": 1.0,
+            "offsetStrength": 0.65,
+            "blendSharpness": 2.0,
+            "variationStrength": 1.0,
+        }
+        doc["extensionsUsed"].remove(K.TERRAIN_MACRO_COLOR_EXT)
+        doc["extensionsUsed"].append(K.TERRAIN_STOCHASTIC_SAMPLING_EXT)
+        doc["extensionsRequired"].remove(K.TERRAIN_MACRO_COLOR_EXT)
+        doc["extensionsRequired"].append(K.TERRAIN_STOCHASTIC_SAMPLING_EXT)
+        return doc
+
+    def terrain_triplanar_doc(self):
+        doc = self.terrain_anti_tiling_doc()
+        material = doc["materials"][0]
+        material["extensions"].pop(K.TERRAIN_ANTI_TILING_EXT)
+        material["extensions"][K.TERRAIN_TRIPLANAR_EXT] = {"version": "1.0.0"}
+        doc["extensionsUsed"].remove(K.TERRAIN_ANTI_TILING_EXT)
+        doc["extensionsUsed"].append(K.TERRAIN_TRIPLANAR_EXT)
+        doc["extensionsRequired"].remove(K.TERRAIN_ANTI_TILING_EXT)
+        doc["extensionsRequired"].append(K.TERRAIN_TRIPLANAR_EXT)
+        return doc
+
+    def terrain_detail_maps_doc(self):
+        doc = self.terrain_macro_color_doc()
+        material = doc["materials"][0]
+        material["extensions"].pop(K.TERRAIN_MACRO_COLOR_EXT)
+        material["extensions"][K.TERRAIN_DETAIL_MAPS_EXT] = {
+            "version": "1.0.0",
+            "surfaceIds": ["a", "b", "c", "d"],
+            "layerMaps": [
+                {"surfaceId": "a", "albedo": {"texture": {"index": 0}}},
+                {"surfaceId": "b"},
+                {"surfaceId": "c"},
+                {"surfaceId": "d"},
+            ],
+        }
+        doc["extensionsUsed"].remove(K.TERRAIN_MACRO_COLOR_EXT)
+        doc["extensionsUsed"].append(K.TERRAIN_DETAIL_MAPS_EXT)
+        doc["extensionsRequired"].remove(K.TERRAIN_MACRO_COLOR_EXT)
+        doc["extensionsRequired"].append(K.TERRAIN_DETAIL_MAPS_EXT)
+        return doc
+
+    def terrain_layer_normal_strength_doc(self):
+        doc = self.terrain_macro_color_doc()
+        material = doc["materials"][0]
+        material["extensions"].pop(K.TERRAIN_MACRO_COLOR_EXT)
+        material["extensions"][K.TERRAIN_LAYER_NORMAL_STRENGTH_EXT] = {
+            "version": "1.0.0",
+            "surfaceIds": ["a", "b", "c", "d"],
+            "normalStrengths": [1.0, 0.5, 0.0, 0.75],
+        }
+        doc["extensionsUsed"].remove(K.TERRAIN_MACRO_COLOR_EXT)
+        doc["extensionsUsed"].append(K.TERRAIN_LAYER_NORMAL_STRENGTH_EXT)
+        doc["extensionsRequired"].remove(K.TERRAIN_MACRO_COLOR_EXT)
+        doc["extensionsRequired"].append(K.TERRAIN_LAYER_NORMAL_STRENGTH_EXT)
+        return doc
+
+    def terrain_layer_blend_softness_doc(self):
+        doc = self.terrain_layer_normal_strength_doc()
+        material = doc["materials"][0]
+        material["extensions"].pop(K.TERRAIN_LAYER_NORMAL_STRENGTH_EXT)
+        material["extensions"][K.TERRAIN_LAYER_BLEND_SOFTNESS_EXT] = {
+            "version": "1.0.0",
+            "surfaceIds": ["a", "b", "c", "d"],
+            "softnesses": [0.0, 0.25, 0.5, 1.0],
+        }
+        material["shader"]["version"] = K.SHADER_PROFILE_LAYERED_HEIGHT_V3
+        doc["extensionsUsed"].remove(K.TERRAIN_LAYER_NORMAL_STRENGTH_EXT)
+        doc["extensionsUsed"].append(K.TERRAIN_LAYER_BLEND_SOFTNESS_EXT)
+        doc["extensionsRequired"].remove(K.TERRAIN_LAYER_NORMAL_STRENGTH_EXT)
+        doc["extensionsRequired"].append(K.TERRAIN_LAYER_BLEND_SOFTNESS_EXT)
+        return doc
+
+    def terrain_layer_porosity_doc(self):
+        doc = self.terrain_layer_normal_strength_doc()
+        material = doc["materials"][0]
+        material["extensions"].pop(K.TERRAIN_LAYER_NORMAL_STRENGTH_EXT)
+        material["extensions"][K.TERRAIN_LAYER_POROSITY_EXT] = {
+            "version": "1.0.0",
+            "surfaceIds": ["a", "b", "c", "d"],
+            "porosities": [0.0, 0.25, 0.5, 1.0],
+        }
+        doc["extensionsUsed"].remove(K.TERRAIN_LAYER_NORMAL_STRENGTH_EXT)
+        doc["extensionsUsed"].append(K.TERRAIN_LAYER_POROSITY_EXT)
+        doc["extensionsRequired"].remove(K.TERRAIN_LAYER_NORMAL_STRENGTH_EXT)
+        return doc
+
+    def parallax_self_shadow_doc(self):
+        doc = self.terrain_macro_color_doc()
+        material = doc["materials"][0]
+        material["extensions"].pop(K.TERRAIN_MACRO_COLOR_EXT)
+        material["extensions"][K.MATERIAL_HEIGHT_EXT] = {
+            "version": "1.0.0",
+            "heightTexture": {"index": 0},
+            "parallaxMode": "PARALLAX_OCCLUSION",
+            "parallaxScale": 0.05,
+        }
+        material["extensions"][K.PARALLAX_SELF_SHADOW_EXT] = {
+            "version": "1.0.0",
+            "strength": 0.75,
+            "bias": 0.002,
+            "minimumLightZ": 0.1,
+            "minSteps": 4,
+            "maxSteps": 16,
+        }
+        doc["extensionsUsed"].remove(K.TERRAIN_MACRO_COLOR_EXT)
+        doc["extensionsUsed"].extend((
+            K.MATERIAL_HEIGHT_EXT,
+            K.PARALLAX_SELF_SHADOW_EXT,
+        ))
+        doc["extensionsRequired"].remove(K.TERRAIN_MACRO_COLOR_EXT)
+        doc["extensionsRequired"].extend((
+            K.MATERIAL_HEIGHT_EXT,
+            K.PARALLAX_SELF_SHADOW_EXT,
+        ))
+        return doc
+
+    def material_displacement_doc(self):
+        doc = self.terrain_macro_color_doc()
+        material = doc["materials"][0]
+        material["extensions"].pop(K.TERRAIN_MACRO_COLOR_EXT)
+        material["extensions"][K.MATERIAL_DISPLACEMENT_EXT] = {
+            "version": "1.0.0",
+            "enabled": True,
+            "displacementTexture": {"index": 0, "texCoord": 0},
+            "channel": "R",
+            "invert": False,
+            "scaleMeters": 2.0,
+            "referenceHeight": 0.5,
+            "maxDisplacementMeters": 1.0,
+            "direction": "GEOMETRIC_NORMAL",
+            "geometryState": "BASE",
+            "subdivisionLevel": 3,
+            "lodPolicy": "RECOMPUTE_EACH_LOD",
+        }
+        doc["extensionsUsed"].remove(K.TERRAIN_MACRO_COLOR_EXT)
+        doc["extensionsUsed"].append(K.MATERIAL_DISPLACEMENT_EXT)
+        doc["extensionsRequired"].remove(K.TERRAIN_MACRO_COLOR_EXT)
+        doc["extensionsRequired"].append(K.MATERIAL_DISPLACEMENT_EXT)
+        return doc
+
+    def material_distance_lod_doc(self):
+        doc = self.terrain_macro_color_doc()
+        doc["materials"][0]["extensions"][K.MATERIAL_DISTANCE_LOD_EXT] = {
+            "version": "1.0.0",
+            "bands": [
+                {
+                    "startMeters": 0.0,
+                    "endMeters": 100.0,
+                    "transitionMeters": 20.0,
+                    "preferredFeatures": ["MACRO_COLOR"],
+                },
+                {
+                    "startMeters": 100.0,
+                    "endMeters": 1000.0,
+                    "transitionMeters": 0.0,
+                    "preferredFeatures": ["MACRO_COLOR"],
+                },
+            ],
+        }
+        doc["extensionsUsed"].append(K.MATERIAL_DISTANCE_LOD_EXT)
+        return doc
+
+    def test_terrain_anti_tiling_contract_validation_and_unsupported_reader(self):
+        doc = self.terrain_anti_tiling_doc()
+        self.assertEqual(self.codes(doc), {"EXTENSION_UNSUPPORTED"})
+
+        invalid_cases = (
+            ("version", "2.0.0", "TERRAIN_ANTI_TILING_VERSION"),
+            ("seed", True, "TERRAIN_ANTI_TILING_SEED"),
+            ("seed", 0x100000000, "TERRAIN_ANTI_TILING_SEED"),
+            ("cellSize", 0.0, "TERRAIN_ANTI_TILING_CELL_SIZE"),
+            ("cellSize", 1e6 + 1.0, "TERRAIN_ANTI_TILING_CELL_SIZE"),
+        )
+        for field, value, code in invalid_cases:
+            with self.subTest(field=field, value=value):
+                changed = copy.deepcopy(doc)
+                changed["materials"][0]["extensions"][K.TERRAIN_ANTI_TILING_EXT][field] = value
+                self.assertIn(code, self.codes(changed))
+
+        changed = copy.deepcopy(doc)
+        changed["materials"][0]["shader"] = {"id": K.SHADER_CORE[0], "version": K.SHADER_CORE[1]}
+        self.assertIn("TERRAIN_ANTI_TILING_PROFILE", self.codes(changed))
+
+        changed = copy.deepcopy(doc)
+        changed["materials"][0]["extensions"][K.TERRAIN_SURFACE_EXT]["surfaceIds"] = ["a", "b", "c"]
+        self.assertIn("TERRAIN_ANTI_TILING_SURFACES", self.codes(changed))
+
+        changed = copy.deepcopy(doc)
+        changed["extensionsRequired"].remove(K.TERRAIN_ANTI_TILING_EXT)
+        self.assertIn("TERRAIN_ANTI_TILING_REQUIRED", self.codes(changed))
+
+    def test_terrain_stochastic_sampling_contract_validation_and_unsupported_reader(self):
+        doc = self.terrain_stochastic_sampling_doc()
+        self.assertEqual(self.codes(doc), {"EXTENSION_UNSUPPORTED"})
+
+        invalid_cases = (
+            ("version", "2.0.0", "TERRAIN_STOCHASTIC_SAMPLING_VERSION"),
+            ("mode", "RANDOMIZED_TILING", "TERRAIN_STOCHASTIC_SAMPLING_MODE"),
+            ("seed", True, "TERRAIN_STOCHASTIC_SAMPLING_SEED"),
+            ("seed", 0x100000000, "TERRAIN_STOCHASTIC_SAMPLING_SEED"),
+            ("cellSize", True, "TERRAIN_STOCHASTIC_SAMPLING_CELL_SIZE"),
+            ("cellSize", 0.0, "TERRAIN_STOCHASTIC_SAMPLING_CELL_SIZE"),
+            ("cellSize", 1e6 + 1.0, "TERRAIN_STOCHASTIC_SAMPLING_CELL_SIZE"),
+            ("offsetStrength", True, "TERRAIN_STOCHASTIC_SAMPLING_OFFSET"),
+            ("offsetStrength", 1.01, "TERRAIN_STOCHASTIC_SAMPLING_OFFSET"),
+            ("blendSharpness", True, "TERRAIN_STOCHASTIC_SAMPLING_SHARPNESS"),
+            ("blendSharpness", 8.01, "TERRAIN_STOCHASTIC_SAMPLING_SHARPNESS"),
+            ("variationStrength", True, "TERRAIN_STOCHASTIC_SAMPLING_VARIATION"),
+            ("variationStrength", -0.01, "TERRAIN_STOCHASTIC_SAMPLING_VARIATION"),
+        )
+        for field, value, code in invalid_cases:
+            with self.subTest(field=field, value=value):
+                changed = copy.deepcopy(doc)
+                changed["materials"][0]["extensions"][
+                    K.TERRAIN_STOCHASTIC_SAMPLING_EXT][field] = value
+                self.assertIn(code, self.codes(changed))
+
+        changed = copy.deepcopy(doc)
+        changed["materials"][0]["shader"] = {"id": K.SHADER_CORE[0], "version": K.SHADER_CORE[1]}
+        self.assertIn("TERRAIN_STOCHASTIC_SAMPLING_PROFILE", self.codes(changed))
+
+        changed = copy.deepcopy(doc)
+        changed["materials"][0]["extensions"][K.TERRAIN_SURFACE_EXT]["surfaceIds"] = ["a", "b", "c"]
+        self.assertIn("TERRAIN_STOCHASTIC_SAMPLING_SURFACES", self.codes(changed))
+
+        changed = copy.deepcopy(doc)
+        changed["extensionsRequired"].remove(K.TERRAIN_STOCHASTIC_SAMPLING_EXT)
+        self.assertIn("TERRAIN_STOCHASTIC_SAMPLING_REQUIRED", self.codes(changed))
+
+    def test_terrain_triplanar_contract_validation_and_unsupported_reader(self):
+        doc = self.terrain_triplanar_doc()
+        self.assertEqual(self.codes(doc), {"EXTENSION_UNSUPPORTED"})
+
+        invalid_cases = (
+            ("version", "2.0.0", "TERRAIN_TRIPLANAR_VERSION"),
+            ("scale", 0.0, "TERRAIN_TRIPLANAR_SCALE"),
+            ("scale", 1e6 + 1.0, "TERRAIN_TRIPLANAR_SCALE"),
+            ("blendPower", True, "TERRAIN_TRIPLANAR_BLEND_POWER"),
+            ("blendPower", 17, "TERRAIN_TRIPLANAR_BLEND_POWER"),
+            ("layerScale", [1.0, 1.0, 1.0], "TERRAIN_TRIPLANAR_LAYER_SCALE"),
+            ("layerScale", [1.0, 1.0, 0.0, 1.0], "TERRAIN_TRIPLANAR_LAYER_SCALE"),
+            ("offset", [0.0, 1e9 + 1.0], "TERRAIN_TRIPLANAR_OFFSET"),
+        )
+        for field, value, code in invalid_cases:
+            with self.subTest(field=field, value=value):
+                changed = copy.deepcopy(doc)
+                changed["materials"][0]["extensions"][K.TERRAIN_TRIPLANAR_EXT][field] = value
+                self.assertIn(code, self.codes(changed))
+
+        changed = copy.deepcopy(doc)
+        changed["materials"][0]["shader"] = {"id": K.SHADER_CORE[0], "version": K.SHADER_CORE[1]}
+        self.assertIn("TERRAIN_TRIPLANAR_PROFILE", self.codes(changed))
+
+        changed = copy.deepcopy(doc)
+        changed["materials"][0]["extensions"][K.TERRAIN_SURFACE_EXT]["surfaceIds"] = ["a", "b", "c"]
+        self.assertIn("TERRAIN_TRIPLANAR_SURFACES", self.codes(changed))
+
+        changed = copy.deepcopy(doc)
+        changed["extensionsRequired"].remove(K.TERRAIN_TRIPLANAR_EXT)
+        self.assertIn("TERRAIN_TRIPLANAR_REQUIRED", self.codes(changed))
+
+    def test_terrain_layer_normal_strength_contract_validation_and_supported_reader(self):
+        doc = self.terrain_layer_normal_strength_doc()
+        self.assertEqual(self.codes(doc), set())
+
+        invalid_cases = (
+            ("version", "2.0.0", "TERRAIN_LAYER_NORMAL_STRENGTH_VERSION"),
+            ("surfaceIds", ["a", "b", "d", "c"],
+             "TERRAIN_LAYER_NORMAL_STRENGTH_SURFACES"),
+            ("normalStrengths", [1.0, 0.5, 0.0],
+             "TERRAIN_LAYER_NORMAL_STRENGTH_COUNT"),
+            ("normalStrengths", [1.0, 0.5, 1.01, 0.75],
+             "TERRAIN_LAYER_NORMAL_STRENGTH_RANGE"),
+            ("normalStrengths", [1.0, 0.5, True, 0.75],
+             "TERRAIN_LAYER_NORMAL_STRENGTH_RANGE"),
+        )
+        for field, value, code in invalid_cases:
+            with self.subTest(field=field, value=value):
+                changed = copy.deepcopy(doc)
+                changed["materials"][0]["extensions"][
+                    K.TERRAIN_LAYER_NORMAL_STRENGTH_EXT
+                ][field] = value
+                self.assertIn(code, self.codes(changed))
+
+        changed = copy.deepcopy(doc)
+        changed["materials"][0]["shader"] = {
+            "id": K.SHADER_CORE[0], "version": K.SHADER_CORE[1],
+        }
+        self.assertIn("TERRAIN_LAYER_NORMAL_STRENGTH_PROFILE", self.codes(changed))
+
+        changed = copy.deepcopy(doc)
+        changed["extensionsRequired"].remove(K.TERRAIN_LAYER_NORMAL_STRENGTH_EXT)
+        self.assertIn("TERRAIN_LAYER_NORMAL_STRENGTH_REQUIRED", self.codes(changed))
+
+    def test_terrain_layer_blend_softness_contract_validation_and_supported_reader(self):
+        doc = self.terrain_layer_blend_softness_doc()
+        self.assertEqual(self.codes(doc), set())
+
+        invalid_cases = (
+            ("version", "2.0.0", "TERRAIN_LAYER_BLEND_SOFTNESS_VERSION"),
+            ("surfaceIds", ["a", "b", "d", "c"],
+             "TERRAIN_LAYER_BLEND_SOFTNESS_SURFACES"),
+            ("softnesses", [0.0, 0.25, 0.5],
+             "TERRAIN_LAYER_BLEND_SOFTNESS_COUNT"),
+            ("softnesses", [0.0, 0.25, 1.01, 1.0],
+             "TERRAIN_LAYER_BLEND_SOFTNESS_RANGE"),
+            ("softnesses", [0.0, 0.25, True, 1.0],
+             "TERRAIN_LAYER_BLEND_SOFTNESS_RANGE"),
+        )
+        for field, value, code in invalid_cases:
+            with self.subTest(field=field, value=value):
+                changed = copy.deepcopy(doc)
+                changed["materials"][0]["extensions"][
+                    K.TERRAIN_LAYER_BLEND_SOFTNESS_EXT
+                ][field] = value
+                self.assertIn(code, self.codes(changed))
+
+        changed = copy.deepcopy(doc)
+        changed["materials"][0]["shader"]["version"] = K.SHADER_PROFILE_LAYERED_HEIGHT_V2
+        self.assertIn("TERRAIN_LAYER_BLEND_SOFTNESS_PROFILE", self.codes(changed))
+
+        changed = copy.deepcopy(doc)
+        changed["extensionsRequired"].remove(K.TERRAIN_LAYER_BLEND_SOFTNESS_EXT)
+        self.assertIn("TERRAIN_LAYER_BLEND_SOFTNESS_REQUIRED", self.codes(changed))
+
+    def test_terrain_layer_porosity_metadata_validation(self):
+        doc = self.terrain_layer_porosity_doc()
+        self.assertEqual(self.codes(doc), set())
+
+        invalid_cases = (
+            ("version", "2.0.0", "TERRAIN_LAYER_POROSITY_VERSION"),
+            ("surfaceIds", ["a", "b", "d", "c"],
+             "TERRAIN_LAYER_POROSITY_SURFACES"),
+            ("porosities", [0.0, 0.25, 0.5],
+             "TERRAIN_LAYER_POROSITY_COUNT"),
+            ("porosities", [0.0, 0.25, -0.01, 1.0],
+             "TERRAIN_LAYER_POROSITY_RANGE"),
+        )
+        for field, value, code in invalid_cases:
+            with self.subTest(field=field, value=value):
+                changed = copy.deepcopy(doc)
+                changed["materials"][0]["extensions"][
+                    K.TERRAIN_LAYER_POROSITY_EXT
+                ][field] = value
+                self.assertIn(code, self.codes(changed))
+
+        changed = copy.deepcopy(doc)
+        changed["materials"][0]["extensions"][
+            K.TERRAIN_LAYER_POROSITY_EXT
+        ]["porosities"][3] = float("nan")
+        report = Report("ADM")
+        validator = AdmValidator(report)
+        validator.doc = changed
+        validator.materials = changed["materials"]
+        validator._mi = 0
+        validator.check_terrain_layer_porosity(
+            changed["materials"][0], "materials[0]")
+        self.assertIn(
+            "TERRAIN_LAYER_POROSITY_RANGE",
+            {issue.code for issue in report.errors},
+        )
+
+        changed = copy.deepcopy(doc)
+        changed["extensionsRequired"].append(K.TERRAIN_LAYER_POROSITY_EXT)
+        self.assertIn("TERRAIN_LAYER_POROSITY_REQUIRED", self.codes(changed))
+
+        changed = copy.deepcopy(doc)
+        changed["extensionsUsed"].remove(K.TERRAIN_LAYER_POROSITY_EXT)
+        self.assertIn("TERRAIN_LAYER_POROSITY_USED", self.codes(changed))
+
+        changed = copy.deepcopy(doc)
+        changed["materials"][0]["shader"] = {"id": "adm.pbr", "version": "1.0.0"}
+        self.assertIn("TERRAIN_LAYER_POROSITY_PROFILE", self.codes(changed))
+
+        changed = copy.deepcopy(doc)
+        changed["materials"][0]["extensions"].pop(K.TERRAIN_SURFACE_EXT)
+        self.assertIn("TERRAIN_LAYER_POROSITY_SURFACES", self.codes(changed))
+
+        changed = copy.deepcopy(doc)
+        changed["materials"][0]["extensions"][
+            K.TERRAIN_LAYER_POROSITY_EXT
+        ]["moistureResponse"] = 0.5
+        self.assertIn("UNKNOWN_FIELD", self.codes(changed))
+
+    def test_parallax_self_shadow_contract_validation(self):
+        doc = self.parallax_self_shadow_doc()
+        self.assertEqual(self.codes(doc), {"EXTENSION_UNSUPPORTED"})
+        report = Report("ADM")
+        validator = AdmValidator(report)
+        validator.doc = doc
+        validator.check_parallax_self_shadow(
+            doc["materials"][0], "materials[0]")
+        self.assertEqual(report.errors, [])
+        ext = K.PARALLAX_SELF_SHADOW_EXT
+        invalid_cases = (
+            ("version", "2.0.0", "PARALLAX_SELF_SHADOW_VERSION"),
+            ("strength", 1.01, "PARALLAX_SELF_SHADOW_STRENGTH"),
+            ("bias", -0.001, "PARALLAX_SELF_SHADOW_BIAS"),
+            ("minimumLightZ", 0.0, "PARALLAX_SELF_SHADOW_MIN_LIGHT_Z"),
+            ("minSteps", 0, "PARALLAX_SELF_SHADOW_STEPS"),
+            ("maxSteps", 257, "PARALLAX_SELF_SHADOW_STEPS"),
+            ("minSteps", True, "PARALLAX_SELF_SHADOW_STEPS"),
+        )
+        for field, value, code in invalid_cases:
+            with self.subTest(field=field, value=value):
+                changed = copy.deepcopy(doc)
+                changed["materials"][0]["extensions"][ext][field] = value
+                self.assertIn(code, self.codes(changed))
+
+        changed = copy.deepcopy(doc)
+        changed["extensionsUsed"].remove(ext)
+        self.assertIn("PARALLAX_SELF_SHADOW_USED", self.codes(changed))
+        changed = copy.deepcopy(doc)
+        changed["extensionsRequired"].remove(ext)
+        self.assertIn("PARALLAX_SELF_SHADOW_REQUIRED", self.codes(changed))
+        changed = copy.deepcopy(doc)
+        changed["materials"][0]["extensions"][K.MATERIAL_HEIGHT_EXT][
+            "parallaxMode"
+        ] = "PARALLAX"
+        self.assertIn("PARALLAX_SELF_SHADOW_HEIGHT", self.codes(changed))
+        changed = copy.deepcopy(doc)
+        changed["materials"][0]["extensions"].pop(K.MATERIAL_HEIGHT_EXT)
+        self.assertIn("PARALLAX_SELF_SHADOW_HEIGHT", self.codes(changed))
+        changed = copy.deepcopy(doc)
+        changed["materials"][0]["extensions"][ext]["unboundedTaps"] = 1024
+        self.assertIn("UNKNOWN_FIELD", self.codes(changed))
+        changed = copy.deepcopy(doc)
+        changed["nodes"][0]["extensions"] = {
+            ext: changed["materials"][0]["extensions"][ext]
+        }
+        self.assertIn("PARALLAX_SELF_SHADOW_SCOPE", self.codes(changed))
+
+        changed = copy.deepcopy(doc)
+        changed["materials"][0]["extensions"][ext]["strength"] = float("nan")
+        report = Report("ADM")
+        validator = AdmValidator(report)
+        validator.doc = changed
+        validator.check_parallax_self_shadow(
+            changed["materials"][0], "materials[0]")
+        self.assertIn(
+            "PARALLAX_SELF_SHADOW_STRENGTH",
+            {issue.code for issue in report.errors},
+        )
+
+    def test_material_displacement_contract_validation_and_unsupported_reader(self):
+        doc = self.material_displacement_doc()
+        self.assertEqual(self.codes(doc), {"EXTENSION_UNSUPPORTED"})
+        report = Report("ADM")
+        validator = AdmValidator(report)
+        validator.doc = doc
+        validator.materials = doc["materials"]
+        validator._mi = 0
+        validator.material_uv_needs = {0: set()}
+        validator.check_material_displacement(doc["materials"][0], "materials[0]", 1)
+        self.assertEqual(report.errors, [])
+        self.assertIn("TEXCOORD_0", validator.material_uv_needs[0])
+
+        ext = K.MATERIAL_DISPLACEMENT_EXT
+        invalid_cases = (
+            ("version", "2.0.0", "MATERIAL_DISPLACEMENT_VERSION"),
+            ("enabled", 1, "MATERIAL_DISPLACEMENT_ENABLED"),
+            ("channel", "Q", "MATERIAL_DISPLACEMENT_CHANNEL"),
+            ("scaleMeters", -1.0, "MATERIAL_DISPLACEMENT_SCALE"),
+            ("referenceHeight", 1.1, "MATERIAL_DISPLACEMENT_REFERENCE"),
+            ("maxDisplacementMeters", 2.1, "MATERIAL_DISPLACEMENT_MAXIMUM"),
+            ("direction", "TANGENT", "MATERIAL_DISPLACEMENT_DIRECTION"),
+            ("geometryState", "UNKNOWN", "MATERIAL_DISPLACEMENT_GEOMETRY_STATE"),
+            ("subdivisionLevel", 9, "MATERIAL_DISPLACEMENT_SUBDIVISION"),
+            ("lodPolicy", "COPY_FINEST", "MATERIAL_DISPLACEMENT_LOD_POLICY"),
+        )
+        for field, value, code in invalid_cases:
+            with self.subTest(field=field):
+                changed = copy.deepcopy(doc)
+                changed["materials"][0]["extensions"][ext][field] = value
+                self.assertIn(code, self.codes(changed))
+
+        changed = copy.deepcopy(doc)
+        changed["materials"][0]["extensions"][ext]["geometryState"] = "DISPLACEMENT_BAKED"
+        self.assertIn("MATERIAL_DISPLACEMENT_DOUBLE_APPLICATION", self.codes(changed))
+        changed["materials"][0]["extensions"][ext]["enabled"] = False
+        changed["extensionsRequired"].remove(ext)
+        self.assertNotIn("MATERIAL_DISPLACEMENT_DOUBLE_APPLICATION", self.codes(changed))
+        changed = copy.deepcopy(doc)
+        changed["extensionsUsed"].remove(ext)
+        self.assertIn("MATERIAL_DISPLACEMENT_USED", self.codes(changed))
+        changed = copy.deepcopy(doc)
+        changed["extensionsRequired"].remove(ext)
+        self.assertIn("MATERIAL_DISPLACEMENT_REQUIRED", self.codes(changed))
+        changed = copy.deepcopy(doc)
+        changed["materials"][0]["extensions"][ext]["enabled"] = False
+        changed["extensionsRequired"].remove(ext)
+        self.assertNotIn("MATERIAL_DISPLACEMENT_REQUIRED", self.codes(changed))
+        changed = copy.deepcopy(doc)
+        changed["materials"][0]["extensions"][ext]["displacementTexture"]["texCoord"] = 2
+        self.assertIn("MATERIAL_DISPLACEMENT_TEXCOORD", self.codes(changed))
+        changed = copy.deepcopy(doc)
+        changed["materials"][0]["extensions"][ext]["displacementTexture"]["index"] = 1
+        self.assertIn("INDEX_RANGE", self.codes(changed))
+        changed = copy.deepcopy(doc)
+        changed["nodes"][0]["extensions"] = {
+            ext: changed["materials"][0]["extensions"][ext]
+        }
+        self.assertIn("MATERIAL_DISPLACEMENT_SCOPE", self.codes(changed))
+
+    def test_material_distance_lod_contract_validation(self):
+        doc = self.material_distance_lod_doc()
+        self.assertEqual(self.codes(doc), set())
+        ext = K.MATERIAL_DISTANCE_LOD_EXT
+        invalid_cases = (
+            ("version", "2.0.0", "MATERIAL_DISTANCE_LOD_VERSION"),
+            ("bands", [], "MATERIAL_DISTANCE_LOD_BANDS"),
+        )
+        for field, value, code in invalid_cases:
+            with self.subTest(field=field):
+                changed = copy.deepcopy(doc)
+                changed["materials"][0]["extensions"][ext][field] = value
+                self.assertIn(code, self.codes(changed))
+
+        invalid_band_cases = (
+            (0, "startMeters", 1.0, "MATERIAL_DISTANCE_LOD_RANGE"),
+            (0, "endMeters", 99.0, "MATERIAL_DISTANCE_LOD_CONTIGUOUS"),
+            (0, "preferredFeatures", ["UNKNOWN"], "MATERIAL_DISTANCE_LOD_FEATURES"),
+            (0, "preferredFeatures", ["POM"], "MATERIAL_DISTANCE_LOD_FEATURE_UNAVAILABLE"),
+        )
+        for index, field, value, code in invalid_band_cases:
+            with self.subTest(index=index, field=field, value=value):
+                changed = copy.deepcopy(doc)
+                changed["materials"][0]["extensions"][ext]["bands"][index][field] = value
+                self.assertIn(code, self.codes(changed))
+
+        changed = copy.deepcopy(doc)
+        changed["materials"][0]["extensions"][ext]["bands"][0]["transitionMeters"] = 0.0
+        changed["materials"][0]["extensions"][ext]["bands"][1]["preferredFeatures"] = []
+        self.assertIn("MATERIAL_DISTANCE_LOD_TRANSITION", self.codes(changed))
+        changed = copy.deepcopy(doc)
+        changed["extensionsRequired"].append(ext)
+        self.assertIn("MATERIAL_DISTANCE_LOD_REQUIRED", self.codes(changed))
+        changed = copy.deepcopy(doc)
+        changed["extensionsUsed"].remove(ext)
+        self.assertIn("MATERIAL_DISTANCE_LOD_USED", self.codes(changed))
+        changed = copy.deepcopy(doc)
+        changed["nodes"][0]["extensions"] = {
+            ext: changed["materials"][0]["extensions"][ext]
+        }
+        self.assertIn("MATERIAL_DISTANCE_LOD_SCOPE", self.codes(changed))
+
+    def test_terrain_detail_maps_contract_validation_and_supported_reader(self):
+        doc = self.terrain_detail_maps_doc()
+        self.assertEqual(self.codes(doc), set())
+
+        invalid_cases = (
+            ("version", "2.0.0", "TERRAIN_DETAIL_MAPS_VERSION"),
+            ("surfaceIds", ["a", "b", "d", "c"], "TERRAIN_DETAIL_MAPS_SURFACES"),
+            ("layerMaps", [{"surfaceId": "a"}], "TERRAIN_DETAIL_MAPS_LAYERS"),
+        )
+        for field, value, code in invalid_cases:
+            with self.subTest(field=field):
+                changed = copy.deepcopy(doc)
+                changed["materials"][0]["extensions"][K.TERRAIN_DETAIL_MAPS_EXT][field] = value
+                self.assertIn(code, self.codes(changed))
+
+        invalid_layer_fields = (
+            ("scale", [0.0, 0.0], "TERRAIN_DETAIL_MAPS_SCALE"),
+            ("scale", [1e6 + 1.0, 1.0], "TERRAIN_DETAIL_MAPS_RANGE"),
+            ("offset", [0.0, 1e9 + 1.0], "TERRAIN_DETAIL_MAPS_RANGE"),
+            ("strength", 1.1, "TERRAIN_DETAIL_MAPS_STRENGTH"),
+            ("blendMode", "SCREEN", "TERRAIN_DETAIL_MAPS_BLEND_MODE"),
+        )
+        for field, value, code in invalid_layer_fields:
+            with self.subTest(field=field, value=value):
+                changed = copy.deepcopy(doc)
+                changed["materials"][0]["extensions"][K.TERRAIN_DETAIL_MAPS_EXT][
+                    "layerMaps"
+                ][0]["albedo"][field] = value
+                self.assertIn(code, self.codes(changed))
+
+        changed = copy.deepcopy(doc)
+        changed["materials"][0]["extensions"][K.TERRAIN_DETAIL_MAPS_EXT][
+            "layerMaps"
+        ][0]["surfaceId"] = "b"
+        self.assertIn("TERRAIN_DETAIL_MAPS_LAYER_ID", self.codes(changed))
+
+        changed = copy.deepcopy(doc)
+        changed["materials"][0]["extensions"][K.TERRAIN_DETAIL_MAPS_EXT][
+            "layerMaps"
+        ][0]["albedo"]["texture"]["texCoord"] = 2
+        self.assertIn("TERRAIN_DETAIL_MAPS_TEXCOORD", self.codes(changed))
+
+        changed = copy.deepcopy(doc)
+        changed["materials"][0]["extensions"][K.TERRAIN_DETAIL_MAPS_EXT][
+            "layerMaps"
+        ][0]["normal"] = {"texture": {"index": 0}, "blendMode": "MULTIPLY"}
+        self.assertIn("TERRAIN_DETAIL_MAPS_BLEND_MODE", self.codes(changed))
+
+        changed = copy.deepcopy(doc)
+        changed["materials"][0]["extensions"][K.TERRAIN_DETAIL_MAPS_EXT][
+            "layerMaps"
+        ][0]["fade"] = {"startDistance": 10.0, "endDistance": 10.0}
+        self.assertIn("TERRAIN_DETAIL_MAPS_FADE", self.codes(changed))
+
+        changed = copy.deepcopy(doc)
+        changed["images"][0]["mimeType"] = "image/jpeg"
+        self.assertIn("TERRAIN_DETAIL_MAPS_IMAGE_FORMAT", self.codes(changed))
+
+        changed = copy.deepcopy(doc)
+        changed["samplers"] = [{"magFilter": "NEAREST"}]
+        changed["textures"][0]["sampler"] = 0
+        self.assertIn("TERRAIN_DETAIL_MAPS_FILTER", self.codes(changed))
+
+        changed = copy.deepcopy(doc)
+        for layer in changed["materials"][0]["extensions"][K.TERRAIN_DETAIL_MAPS_EXT]["layerMaps"]:
+            layer.pop("albedo", None)
+            layer.pop("normal", None)
+            layer.pop("roughness", None)
+        self.assertIn("TERRAIN_DETAIL_MAPS_EMPTY", self.codes(changed))
+
+        changed = copy.deepcopy(doc)
+        changed["extensionsRequired"].remove(K.TERRAIN_DETAIL_MAPS_EXT)
+        self.assertIn("TERRAIN_DETAIL_MAPS_REQUIRED", self.codes(changed))
 
     def test_terrain_macro_color_contract_and_resolved_rgb_image(self):
         doc = self.terrain_macro_color_doc()

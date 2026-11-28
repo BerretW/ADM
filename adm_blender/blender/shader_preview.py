@@ -186,14 +186,14 @@ class _Graph:
         self.nt.links.new(tex_node.outputs["Color"], sep.inputs[0])
         return sep.outputs["Red"]
 
-    def scalar_map_factor(self, name, scale=None):
+    def scalar_map_factor(self, name, scale=None, vector=None):
         factor = self.num(name)
         tex_name = f"{name}_texture"
         param = self._param(tex_name)
         if param is None or param.image is None:
             return factor
-        uv = None
-        if scale is not None:
+        uv = vector
+        if uv is None and scale is not None:
             uv = self.vmath("SCALE", self.uv(param.tex_coord))
             self.link(scale, uv.node.inputs["Scale"])
         tex = self.tex(tex_name, vector=uv)
@@ -483,11 +483,325 @@ def _rock(g):
     return b
 
 
+def _terrain_triplanar_setup(g):
+    props = g.a
+    if not props.terrain_triplanar_preview_enabled:
+        return None
+    tc = g.new("ShaderNodeTexCoord", "Terrain Triplanar Object Coordinates")
+    normal = tc.outputs["Normal"]
+    components = g.separate(normal)
+    absolute = [g.math("ABSOLUTE", components[i]) for i in range(3)]
+    raw_weights = [
+        g.math("POWER", component, props.terrain_triplanar_preview_blend_power)
+        for component in absolute
+    ]
+    total = g.math("ADD", g.math("ADD", raw_weights[0], raw_weights[1]), raw_weights[2])
+    safe_total = g.math("MAXIMUM", total, 1e-8)
+    zero_normal = g.math("LESS_THAN", total, 1e-8)
+    weights = [g.math("DIVIDE", value, safe_total) for value in raw_weights]
+    weights[1] = g.math("ADD", weights[1], zero_normal)
+    normal = g.vmath("NORMALIZE", g.mix(
+        "VECTOR", g.vmath("NORMALIZE", normal), (0.0, 1.0, 0.0), zero_normal))
+    signs = [
+        g.math("MULTIPLY_ADD", g.math("LESS_THAN", components[i], 0.0), -2.0, 1.0)
+        for i in range(3)
+    ]
+    return {
+        "position": tc.outputs["Object"],
+        "normal": normal,
+        "weights": weights,
+        "signs": signs,
+    }
+
+
+def _terrain_triplanar_layer_coords(g, setup, index, profile_scale):
+    props = g.a
+    scale = g.math(
+        "MULTIPLY",
+        g.math("MULTIPLY", props.terrain_triplanar_preview_scale,
+               props.terrain_triplanar_preview_layer_scale[index]),
+        profile_scale,
+    )
+    position = g.vmath("SCALE", setup["position"])
+    g.link(scale, position.node.inputs["Scale"])
+    x, y, z = g.separate(position)
+    sx, sy, sz = setup["signs"]
+    offset = props.terrain_triplanar_preview_offset
+    x_projection = g.combine((
+        g.math("ADD", g.math("MULTIPLY", -1.0, g.math("MULTIPLY", sx, z)), offset[0]),
+        g.math("ADD", y, offset[1]),
+        0.0,
+    ))
+    y_projection = g.combine((
+        g.math("ADD", x, offset[0]),
+        g.math("ADD", g.math("MULTIPLY", -1.0, g.math("MULTIPLY", sy, z)), offset[1]),
+        0.0,
+    ))
+    z_projection = g.combine((
+        g.math("ADD", g.math("MULTIPLY", sz, x), offset[0]),
+        g.math("ADD", y, offset[1]),
+        0.0,
+    ))
+    return (x_projection, y_projection, z_projection)
+
+
+def _terrain_triplanar_texture(g, name, coords, weights):
+    samples = [g.tex(name, vector=coords[axis]) for axis in range(3)]
+    if samples[0] is None:
+        return None, None
+    color = alpha = None
+    for sample, weight in zip(samples, weights):
+        color_term = g.vmath("SCALE", sample.outputs["Color"])
+        g.link(weight, color_term.node.inputs["Scale"])
+        color = color_term if color is None else g.vmath("ADD", color, color_term)
+        alpha_term = g.math("MULTIPLY", sample.outputs["Alpha"], weight)
+        alpha = alpha_term if alpha is None else g.math("ADD", alpha, alpha_term)
+    return color, alpha
+
+
+def _terrain_triplanar_layer_channel(g, name, coords, weights):
+    samples = [g.layer_channel(name, coords[axis]) for axis in range(3)]
+    if samples[0] is None:
+        return None
+    result = None
+    for sample, weight in zip(samples, weights):
+        term = g.math("MULTIPLY", sample, weight)
+        result = term if result is None else g.math("ADD", result, term)
+    return result
+
+
+def _terrain_triplanar_scalar_map_factor(g, name, coords, weights):
+    factors = [
+        g.scalar_map_factor(name, vector=coords[axis])
+        for axis in range(3)
+    ]
+    result = None
+    for factor, weight in zip(factors, weights):
+        term = g.math("MULTIPLY", factor, weight)
+        result = term if result is None else g.math("ADD", result, term)
+    return result
+
+
+def _terrain_triplanar_normal(g, name, coords, setup, strength=1.0):
+    samples = [g.tex(name, vector=coords[axis]) for axis in range(3)]
+    if samples[0] is None:
+        object_normal = setup["normal"]
+    else:
+        sx, sy, sz = setup["signs"]
+        result = None
+        for axis, (sample, weight) in enumerate(zip(samples, setup["weights"])):
+            tangent_normal = g.vmath(
+                "MULTIPLY_ADD", sample.outputs["Color"], (2.0, 2.0, 2.0),
+                (-1.0, -1.0, -1.0))
+            tangent_normal = _terrain_layer_normal_strength(g, tangent_normal, strength)
+            nx, ny, nz = g.separate(tangent_normal)
+            components = (
+                (g.math("MULTIPLY", nz, sx), ny, g.math("MULTIPLY", -1.0, g.math("MULTIPLY", nx, sx))),
+                (nx, g.math("MULTIPLY", nz, sy),
+                 g.math("MULTIPLY", -1.0, g.math("MULTIPLY", ny, sy))),
+                (g.math("MULTIPLY", nx, sz), ny, g.math("MULTIPLY", nz, sz)),
+            )[axis]
+            transformed = g.vmath("NORMALIZE", g.combine(components))
+            weighted = g.vmath("SCALE", transformed)
+            g.link(weight, weighted.node.inputs["Scale"])
+            result = weighted if result is None else g.vmath("ADD", result, weighted)
+        object_normal = g.vmath("NORMALIZE", result)
+    transform = g.new(
+        "ShaderNodeVectorTransform", "Terrain Triplanar Normal To World",
+        vector_type="NORMAL", convert_from="OBJECT", convert_to="WORLD",
+    )
+    g.link(object_normal, transform.inputs[0])
+    return transform.outputs[0]
+
+
+def _terrain_layer_normal_strength(g, tangent_normal, strength):
+    strength = float(strength)
+    if strength >= 1.0:
+        return tangent_normal
+    scaled = g.vmath(
+        "MULTIPLY", tangent_normal, (strength, strength, 1.0)
+    )
+    length = g.vmath("LENGTH", scaled)
+    normalized = g.vmath("NORMALIZE", scaled)
+    return g.mix(
+        "VECTOR", normalized, (0.0, 0.0, 1.0),
+        g.math("LESS_THAN", length, 1e-12),
+    )
+
+
+def _terrain_detail_uv(g, layer, role):
+    coord = int(getattr(layer, f"{role}_tex_coord"))
+    uv = g.uv(coord)
+    scaled = g.vmath(
+        "MULTIPLY", uv,
+        (float(getattr(layer, f"{role}_scale")[0]),
+         float(getattr(layer, f"{role}_scale")[1]), 1.0),
+    )
+    offset = getattr(layer, f"{role}_offset")
+    return g.vmath("ADD", scaled, (float(offset[0]), float(offset[1]), 0.0))
+
+
+def _terrain_detail_texture(g, layer, role, layer_index):
+    image = getattr(layer, f"{role}_preview_image") or getattr(layer, f"{role}_image")
+    if image is None:
+        return None
+    try:
+        sampler = json.loads(getattr(layer, f"{role}_sampler_json") or "null")
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"material '{g.mat.name}' has invalid Terrain Detail Maps {role} sampler") from exc
+    if sampler is not None and not isinstance(sampler, dict):
+        raise ValueError(f"material '{g.mat.name}' has invalid Terrain Detail Maps {role} sampler")
+    wrap_s = (sampler or {}).get("wrapS", "REPEAT")
+    wrap_t = (sampler or {}).get("wrapT", "REPEAT")
+    if wrap_s != wrap_t:
+        g.mat["_adm_terrain_detail_preview_fallback"] = (
+            "Blender uses the S-axis wrap mode for Terrain Detail Maps")
+    n = g.new("ShaderNodeTexImage", f"Terrain Detail {role.title()} {layer_index + 1}")
+    n.image = image
+    n.interpolation = "Linear"
+    n.extension = {"CLAMP_TO_EDGE": "EXTEND", "MIRRORED_REPEAT": "MIRROR"}.get(wrap_s, "REPEAT")
+    g.nt.links.new(_terrain_detail_uv(g, layer, role), n.inputs["Vector"])
+    return n
+
+
+def _terrain_detail_fade(g, layer, layer_index):
+    if not layer.fade_enabled:
+        return 1.0
+    start = float(layer.fade_start_distance)
+    end = float(layer.fade_end_distance)
+    if not 0.0 <= start < end <= 1e9:
+        raise ValueError(f"material '{g.mat.name}' Terrain Detail Maps layer {layer_index + 1} "
+                         "fade must satisfy 0 <= start < end <= 1e9")
+    camera = g.new("ShaderNodeCameraData", f"Terrain Detail Camera Distance {layer_index + 1}")
+    distance = camera.outputs["View Distance"]
+    t = g.math("DIVIDE", g.math("SUBTRACT", distance, start), end - start)
+    t = g.math("MINIMUM", g.math("MAXIMUM", t, 0.0), 1.0)
+    smooth = g.math("MULTIPLY", g.math("MULTIPLY", t, t),
+                    g.math("SUBTRACT", 3.0, g.math("MULTIPLY", 2.0, t)))
+    return g.math("SUBTRACT", 1.0, smooth)
+
+
+def _terrain_detail_amount(g, layer, role, fade):
+    return g.math("MULTIPLY", float(getattr(layer, f"{role}_strength")), fade)
+
+
+def _terrain_detail_albedo(g, base, layer, index, fade):
+    texture = _terrain_detail_texture(g, layer, "albedo", index)
+    if texture is None:
+        return base
+    amount = _terrain_detail_amount(g, layer, "albedo", fade)
+    mode = layer.albedo_blend_mode
+    if mode == "MULTIPLY":
+        amount_vector = g.combine((amount, amount, amount))
+        inverse_vector = g.combine((
+            g.math("SUBTRACT", 1.0, amount),
+            g.math("SUBTRACT", 1.0, amount),
+            g.math("SUBTRACT", 1.0, amount),
+        ))
+        factor = g.vmath("MULTIPLY_ADD", texture.outputs["Color"], amount_vector, inverse_vector)
+        return g.vmath("MULTIPLY", base, factor)
+    if mode != "LERP":
+        raise ValueError(f"material '{g.mat.name}' has unsupported Terrain Detail Albedo blend mode {mode!r}")
+    inverse = g.math("SUBTRACT", 1.0, amount)
+    base_term = g.vmath("SCALE", base)
+    g.link(inverse, base_term.node.inputs["Scale"])
+    detail_term = g.vmath("SCALE", texture.outputs["Color"])
+    g.link(amount, detail_term.node.inputs["Scale"])
+    return g.vmath("ADD", base_term, detail_term)
+
+
+def _terrain_detail_roughness(g, base, layer, index, fade):
+    texture = _terrain_detail_texture(g, layer, "roughness", index)
+    if texture is None:
+        return base
+    amount = _terrain_detail_amount(g, layer, "roughness", fade)
+    sample = g.red(texture)
+    if layer.roughness_blend_mode == "MULTIPLY":
+        factor = g.math("MULTIPLY_ADD", sample, amount, g.math("SUBTRACT", 1.0, amount))
+        return g.math("MULTIPLY", base, factor)
+    if layer.roughness_blend_mode == "LERP":
+        return g.math("MULTIPLY_ADD", sample, amount,
+                      g.math("MULTIPLY", base, g.math("SUBTRACT", 1.0, amount)))
+    raise ValueError(
+        f"material '{g.mat.name}' has unsupported Terrain Detail Roughness blend mode "
+        f"{layer.roughness_blend_mode!r}"
+    )
+
+
+def _terrain_detail_normal(g, base_world, layer, index, fade):
+    texture = _terrain_detail_texture(g, layer, "normal", index)
+    if texture is None:
+        return base_world
+    tex_coord = int(layer.normal_tex_coord)
+    frame_node = g.new(
+        "ShaderNodeTangent", f"Terrain Detail Tangent {index + 1}",
+        direction_type="UV_MAP", uv_map=g.uv_map_name(tex_coord),
+    )
+    geometry = g.new("ShaderNodeNewGeometry", f"Terrain Detail Frame {index + 1}")
+    normal_axis = g.vmath("NORMALIZE", geometry.outputs["Normal"])
+    base_tangent_axis = g.vmath("NORMALIZE", frame_node.outputs["Tangent"])
+    base_bitangent_axis = g.vmath(
+        "NORMALIZE", g.vmath("CROSS_PRODUCT", normal_axis, base_tangent_axis))
+    tangent_sign = g.math(
+        "SUBTRACT", 1.0, g.math("MULTIPLY", 2.0, g.math("LESS_THAN", layer.normal_scale[0], 0.0)))
+    bitangent_sign = g.math(
+        "SUBTRACT", 1.0, g.math("MULTIPLY", 2.0, g.math("LESS_THAN", layer.normal_scale[1], 0.0)))
+    tangent_axis = g.vmath("SCALE", base_tangent_axis)
+    g.link(tangent_sign, tangent_axis.node.inputs["Scale"])
+    bitangent_axis = g.vmath("SCALE", base_bitangent_axis)
+    g.link(bitangent_sign, bitangent_axis.node.inputs["Scale"])
+    base = g.vmath("NORMALIZE", g.combine(tuple(
+        g.vmath("DOT_PRODUCT", base_world, axis)
+        for axis in (tangent_axis, bitangent_axis, normal_axis)
+    )))
+    components = g.separate(texture.outputs["Color"])
+    x, y = components[0], components[1]
+    x = g.math("SUBTRACT", g.math("MULTIPLY", x, 2.0), 1.0)
+    y = g.math("SUBTRACT", g.math("MULTIPLY", y, 2.0), 1.0)
+    radius = g.math("SQRT", g.math("ADD", g.math("MULTIPLY", x, x), g.math("MULTIPLY", y, y)))
+    disk_scale = g.math("MINIMUM", 1.0, g.math("DIVIDE", 1.0, g.math("MAXIMUM", radius, 1e-8)))
+    amount = _terrain_detail_amount(g, layer, "normal", fade)
+    x = g.math("MULTIPLY", g.math("MULTIPLY", x, disk_scale), amount)
+    y = g.math("MULTIPLY", g.math("MULTIPLY", y, disk_scale), amount)
+    z = g.math("SQRT", g.math("MAXIMUM", 0.0, g.math(
+        "SUBTRACT", 1.0, g.math("ADD", g.math("MULTIPLY", x, x), g.math("MULTIPLY", y, y)))))
+    detail = g.combine((x, y, z))
+    tangent = g.vmath("ADD", base, (0.0, 0.0, 1.0))
+    reoriented = g.vmath("MULTIPLY", detail, (-1.0, -1.0, 1.0))
+    dot = g.vmath("DOT_PRODUCT", tangent, reoriented)
+    tangent_term = g.vmath("SCALE", tangent)
+    g.link(dot, tangent_term.node.inputs["Scale"])
+    tangent_z = g.separate(tangent)[2]
+    detail_term = g.vmath("SCALE", reoriented)
+    g.link(tangent_z, detail_term.node.inputs["Scale"])
+    candidate = g.vmath("SUBTRACT", tangent_term, detail_term)
+    candidate_length = g.vmath("LENGTH", candidate)
+    tangent_length = g.vmath("LENGTH", tangent)
+    degenerate = g.math(
+        "MAXIMUM", g.math("LESS_THAN", candidate_length, 1e-8),
+        g.math("LESS_THAN", tangent_length, 1e-8))
+    result = g.mix("VECTOR", g.vmath("NORMALIZE", candidate), base, degenerate)
+    world_terms = [g.vmath("SCALE", axis) for axis in (tangent_axis, bitangent_axis, normal_axis)]
+    for component, term in zip(g.separate(result), world_terms):
+        g.link(component, term.node.inputs["Scale"])
+    return g.vmath("NORMALIZE", g.vmath(
+        "ADD", g.vmath("ADD", world_terms[0], world_terms[1]), world_terms[2]))
+
+
 def _terrain(g):
     b = g.bsdf()
     control_map_data = _control_map_config(g)
     macro_color_data = _macro_color_config(g)
     macro_normal_data = _macro_normal_config(g)
+    triplanar = _terrain_triplanar_setup(g)
+    detail_layers = g.a.terrain_detail_layers if g.a.terrain_detail_preview_enabled else ()
+    detail_normals_enabled = any(
+        layer.normal_preview_image is not None or layer.normal_image is not None
+        for layer in detail_layers
+    )
+    normal_world_required = (
+        triplanar is not None or macro_normal_data is not None or detail_normals_enabled
+    )
     macro_normal_frame = _macro_normal_frame(g, macro_normal_data) \
         if macro_normal_data is not None else None
     macro_normal_xy = _macro_normal_xy(g, macro_normal_data) \
@@ -529,14 +843,24 @@ def _terrain(g):
         w = _control_map_weights(g, w, control_map_data)
     layer_count = K.SHADER_LAYERED_HEIGHT_COUNTS.get(
         g.a.shader_key(), 2 if g.a.shader == "TWO_LAYER" else 4)
+    uvs = g.separate(g.combine((g.comp("uv_scale", 0), g.comp("uv_scale", 1), g.comp("uv_scale", 2))))
+    scales = [uvs[0], uvs[1], uvs[2], g.comp("uv_scale", 3)]
+    triplanar_coords = [
+        _terrain_triplanar_layer_coords(g, triplanar, i, scales[i])
+        for i in range(layer_count)
+    ] if triplanar is not None else None
     if "height_blend_enabled" in g.schema and g.boolean("height_blend_enabled"):
         height_params = [g._param(f"layer{i}_height_texture") for i in range(layer_count)]
         if any(param is not None and param.image is not None for param in height_params):
             heights = []
             active_heights = []
             for i in range(layer_count):
-                sample = g.layer_channel(f"layer{i}_height", g.uv(
-                    height_params[i].tex_coord if height_params[i] is not None else 0))
+                if triplanar is not None:
+                    sample = _terrain_triplanar_layer_channel(
+                        g, f"layer{i}_height", triplanar_coords[i], triplanar["weights"])
+                else:
+                    sample = g.layer_channel(f"layer{i}_height", g.uv(
+                        height_params[i].tex_coord if height_params[i] is not None else 0))
                 if sample is None:
                     height = 0.5
                 else:
@@ -564,10 +888,21 @@ def _terrain(g):
                       g.num("height_blend_strength"))
                 for base, scaled in zip(w, scaled_weights)
             ]
+    if (g.a.terrain_layer_blend_softness_enabled
+            and g.a.shader_key() in K.TERRAIN_BLEND_SOFTNESS_PROFILES):
+        softnesses = g.a.terrain_layer_blend_softnesses
+        softened = [
+            g.math("POWER", g.math("MAXIMUM", weight, 0.0),
+                   1.0 / (1.0 + float(softnesses[index])))
+            for index, weight in enumerate(w)
+        ]
+        total = softened[0]
+        for weight in softened[1:]:
+            total = g.math("ADD", total, weight)
+        safe_total = g.math("MAXIMUM", total, 1e-8)
+        w = [g.math("DIVIDE", weight, safe_total) for weight in softened]
     albedo = alpha = metal = rough = emis = normal = None
     layer_ao = None
-    uvs = g.separate(g.combine((g.comp("uv_scale", 0), g.comp("uv_scale", 1), g.comp("uv_scale", 2))))
-    scales = [uvs[0], uvs[1], uvs[2], g.comp("uv_scale", 3)]
 
     def acc(total, term):
         return term if total is None else (g.vmath("ADD", total, term) if isinstance(term, bpy.types.NodeSocket)
@@ -585,45 +920,84 @@ def _terrain(g):
                           g.comp(f"layer{i}_base_color", 2)))
         balpha = g.comp(f"layer{i}_base_color", 3)
         v = g._param(f"layer{i}_texture")
-        uv = g.vmath("SCALE", g.uv(v.tex_coord if v else 0))
-        g.link(scales[i], uv.node.inputs["Scale"])
-        t = g.tex(f"layer{i}_texture", vector=uv)
-        if t is not None:
-            base = g.vmath("MULTIPLY", base, t.outputs["Color"])
-            balpha = g.math("MULTIPLY", balpha, t.outputs["Alpha"])
+        if triplanar is None:
+            uv = g.vmath("SCALE", g.uv(v.tex_coord if v else 0))
+            g.link(scales[i], uv.node.inputs["Scale"])
+            t = g.tex(f"layer{i}_texture", vector=uv)
+            sampled_color = t.outputs["Color"] if t is not None else None
+            sampled_alpha = t.outputs["Alpha"] if t is not None else None
+        else:
+            uv = None
+            tri_coords = triplanar_coords[i]
+            sampled_color, sampled_alpha = _terrain_triplanar_texture(
+                g, f"layer{i}_texture", tri_coords, triplanar["weights"])
+        if sampled_color is not None:
+            base = g.vmath("MULTIPLY", base, sampled_color)
+            balpha = g.math("MULTIPLY", balpha, sampled_alpha)
+        detail_layer = detail_layers[i] if i < len(detail_layers) else None
+        detail_fade = _terrain_detail_fade(g, detail_layer, i) if detail_layer is not None else 1.0
+        if detail_layer is not None:
+            base = _terrain_detail_albedo(g, base, detail_layer, i, detail_fade)
         if macro_color_data is not None:
             base = _macro_color_apply(g, base, i, macro_color_data)
         albedo = acc(albedo, wvec(i, base))
         alpha = acc(alpha, g.math("MULTIPLY", w[i], balpha))
         for prop in ("metallic", "roughness"):
-            factor = g.scalar_map_factor(f"layer{i}_{prop}", scale=scales[i])
+            factor = _terrain_triplanar_scalar_map_factor(
+                g, f"layer{i}_{prop}", tri_coords, triplanar["weights"]
+            ) if triplanar is not None else g.scalar_map_factor(
+                f"layer{i}_{prop}", scale=scales[i])
+            if prop == "roughness" and detail_layer is not None:
+                factor = _terrain_detail_roughness(g, factor, detail_layer, i, detail_fade)
             weighted = g.math("MULTIPLY", w[i], factor)
             if prop == "metallic":
                 metal = acc(metal, weighted)
             else:
                 rough = acc(rough, weighted)
         emission = g.vec(f"layer{i}_emissive")
-        emissive_texture = g.tex(f"layer{i}_emissive_texture", vector=uv) \
-            if f"layer{i}_emissive_texture" in g.schema else None
-        if emissive_texture is not None:
-            emission = g.vmath("MULTIPLY", emission, emissive_texture.outputs["Color"])
+        if f"layer{i}_emissive_texture" in g.schema:
+            if triplanar is not None:
+                emissive_color, _ = _terrain_triplanar_texture(
+                    g, f"layer{i}_emissive_texture", tri_coords, triplanar["weights"])
+            else:
+                emissive_texture = g.tex(f"layer{i}_emissive_texture", vector=uv)
+                emissive_color = emissive_texture.outputs["Color"] \
+                    if emissive_texture is not None else None
+            if emissive_color is not None:
+                emission = g.vmath("MULTIPLY", emission, emissive_color)
         emis = acc(emis, wvec(i, emission))
         if f"layer{i}_ao_texture" in g.schema:
-            sample = g.layer_channel(f"layer{i}_ao", uv)
+            sample = _terrain_triplanar_layer_channel(
+                g, f"layer{i}_ao", tri_coords, triplanar["weights"]
+            ) if triplanar is not None else g.layer_channel(f"layer{i}_ao", uv)
             ao = g.mix("FLOAT", 1.0, sample, g.num(f"layer{i}_ao_strength")) \
                 if sample is not None else 1.0
             layer_ao = acc(layer_ao, g.math("MULTIPLY", w[i], ao))
         normal_param = g._param(f"layer{i}_normal")
-        normal_uv = g.vmath("SCALE", g.uv(normal_param.tex_coord)) if normal_param and normal_param.image else None
-        if normal_uv is not None:
-            g.link(scales[i], normal_uv.node.inputs["Scale"])
-        nt = g.tex(f"layer{i}_normal", vector=normal_uv)
-        tn = g.vmath("MULTIPLY_ADD", nt.outputs["Color"], (2.0, 2.0, 2.0), (-1.0, -1.0, -1.0)) \
-            if nt is not None else g.combine((0.0, 0.0, 1.0))
+        layer_normal_strength = (
+            float(g.a.terrain_layer_normal_strengths[i])
+            if g.a.terrain_layer_normal_strength_enabled else 1.0
+        )
+        if triplanar is not None:
+            tn = _terrain_triplanar_normal(
+                g, f"layer{i}_normal", tri_coords, triplanar, layer_normal_strength)
+        else:
+            normal_uv = g.vmath("SCALE", g.uv(normal_param.tex_coord)) \
+                if normal_param and normal_param.image else None
+            if normal_uv is not None:
+                g.link(scales[i], normal_uv.node.inputs["Scale"])
+            nt = g.tex(f"layer{i}_normal", vector=normal_uv)
+            tn = g.vmath("MULTIPLY_ADD", nt.outputs["Color"], (2.0, 2.0, 2.0),
+                         (-1.0, -1.0, -1.0)) if nt is not None else g.combine((0.0, 0.0, 1.0))
+            tn = _terrain_layer_normal_strength(g, tn, layer_normal_strength)
+        if normal_world_required and triplanar is None:
+            tn = _layer_normal_world(g, tn, normal_param, scales[i])
+        if detail_layer is not None and (detail_layer.normal_preview_image is not None
+                                         or detail_layer.normal_image is not None):
+            tn = _terrain_detail_normal(g, tn, detail_layer, i, detail_fade)
         if macro_normal_data is not None:
-            layer_normal = _layer_normal_world(g, tn, normal_param, scales[i])
             tn = _macro_normal_apply(
-                g, layer_normal, i, macro_normal_data, macro_normal_frame, macro_normal_xy)
+                g, tn, i, macro_normal_data, macro_normal_frame, macro_normal_xy)
         normal = acc(normal, wvec(i, tn))
     g.link(albedo, b.inputs["Base Color"])
     g.link(alpha, b.inputs["Alpha"])
@@ -634,7 +1008,7 @@ def _terrain(g):
     if layer_ao is not None:
         g.link(g.vmath("MULTIPLY", albedo, g.combine((layer_ao, layer_ao, layer_ao))),
                b.inputs["Base Color"])
-    if macro_normal_data is not None:
+    if normal_world_required:
         g.link(g.vmath("NORMALIZE", normal), b.inputs["Normal"])
     else:
         enc = g.vmath("MULTIPLY_ADD", g.vmath("NORMALIZE", normal),

@@ -264,6 +264,39 @@ class _Base:
             if name == K.TERRAIN_SURFACE_EXT and not path.startswith("materials["):
                 self.r.error("TERRAIN_SURFACE_SCOPE", path,
                              f"'{K.TERRAIN_SURFACE_EXT}' is valid only on materials")
+            if name == K.TERRAIN_LAYER_POROSITY_EXT and not path.startswith("materials["):
+                self.r.error("TERRAIN_LAYER_POROSITY_SCOPE", path,
+                             f"'{K.TERRAIN_LAYER_POROSITY_EXT}' is valid only on materials")
+            if name == K.PARALLAX_SELF_SHADOW_EXT and not path.startswith("materials["):
+                self.r.error("PARALLAX_SELF_SHADOW_SCOPE", path,
+                             f"'{K.PARALLAX_SELF_SHADOW_EXT}' is valid only on materials")
+            if name == K.MATERIAL_DISPLACEMENT_EXT and not path.startswith("materials["):
+                self.r.error("MATERIAL_DISPLACEMENT_SCOPE", path,
+                             f"'{K.MATERIAL_DISPLACEMENT_EXT}' is valid only on materials")
+            if name == K.MATERIAL_DISTANCE_LOD_EXT and not path.startswith("materials["):
+                self.r.error("MATERIAL_DISTANCE_LOD_SCOPE", path,
+                             f"'{K.MATERIAL_DISTANCE_LOD_EXT}' is valid only on materials")
+            if name == K.TEXTURE_ROLE_FALLBACK_EXT and not path.startswith("textures["):
+                self.r.error("TEXTURE_ROLE_FALLBACK_SCOPE", path,
+                             f"'{K.TEXTURE_ROLE_FALLBACK_EXT}' is valid only on textures")
+            if name == K.TERRAIN_ANTI_TILING_EXT and not path.startswith("materials["):
+                self.r.error("TERRAIN_ANTI_TILING_SCOPE", path,
+                             f"'{K.TERRAIN_ANTI_TILING_EXT}' is valid only on materials")
+            if name == K.TERRAIN_STOCHASTIC_SAMPLING_EXT and not path.startswith("materials["):
+                self.r.error("TERRAIN_STOCHASTIC_SAMPLING_SCOPE", path,
+                             f"'{K.TERRAIN_STOCHASTIC_SAMPLING_EXT}' is valid only on materials")
+            if name == K.TERRAIN_TRIPLANAR_EXT and not path.startswith("materials["):
+                self.r.error("TERRAIN_TRIPLANAR_SCOPE", path,
+                             f"'{K.TERRAIN_TRIPLANAR_EXT}' is valid only on materials")
+            if name == K.TERRAIN_DETAIL_MAPS_EXT and not path.startswith("materials["):
+                self.r.error("TERRAIN_DETAIL_MAPS_SCOPE", path,
+                             f"'{K.TERRAIN_DETAIL_MAPS_EXT}' is valid only on materials")
+            if name == K.TERRAIN_LAYER_NORMAL_STRENGTH_EXT and not path.startswith("materials["):
+                self.r.error("TERRAIN_LAYER_NORMAL_STRENGTH_SCOPE", path,
+                             f"'{K.TERRAIN_LAYER_NORMAL_STRENGTH_EXT}' is valid only on materials")
+            if name == K.TERRAIN_LAYER_BLEND_SOFTNESS_EXT and not path.startswith("materials["):
+                self.r.error("TERRAIN_LAYER_BLEND_SOFTNESS_SCOPE", path,
+                             f"'{K.TERRAIN_LAYER_BLEND_SOFTNESS_EXT}' is valid only on materials")
 
     def array(self, name, required=False):
         if name not in self.doc:
@@ -471,6 +504,7 @@ class AdmValidator(_Base):
         self.check_textures()
         self.check_shader_definitions()
         self.check_materials()
+        self.check_texture_role_fallback_usage()
         self.check_meshes()
         self.check_nodes_and_scenes()
         self.check_skins()
@@ -600,11 +634,98 @@ class AdmValidator(_Base):
                 self.r.error("IMAGE_FALLBACK_FORBIDDEN", p, "only KTX2/DDS sources may declare fallbackSource")
             if "sampler" in t:
                 self.index(t["sampler"], len(samplers), p + ".sampler", "samplers")
+            extensions = t.get("extensions")
+            role_fallback = extensions.get(K.TEXTURE_ROLE_FALLBACK_EXT) if isinstance(extensions, dict) else None
+            if role_fallback is not None:
+                self.check_texture_role_fallback(
+                    role_fallback, p + ".extensions." + K.TEXTURE_ROLE_FALLBACK_EXT,
+                    t["source"], images, gpu_info, portable_dims, image_components)
         self._check_gpu_colorspace(textures, gpu_info)
         self.image_dimensions = dict(portable_dims)
         self.image_dimensions.update({i: (info["width"], info["height"]) for i, info in gpu_info.items()})
         self.image_components = image_components
+        self.gpu_info = gpu_info
         self.r.image_components = image_components
+
+    def check_texture_role_fallback(self, data, path, source_index, images,
+                                    gpu_info, portable_dims, image_components):
+        if not self.keys(data, path, ("version", "fallbacks")):
+            return
+        if data["version"] != "1.0.0":
+            self.r.error("TEXTURE_ROLE_FALLBACK_VERSION", path + ".version", "must be '1.0.0'")
+        if K.TEXTURE_ROLE_FALLBACK_EXT not in self.doc.get("extensionsUsed", []):
+            self.r.error("EXTENSION_NOT_DECLARED", path,
+                         f"'{K.TEXTURE_ROLE_FALLBACK_EXT}' must be listed in extensionsUsed")
+        if K.TEXTURE_ROLE_FALLBACK_EXT not in self.doc.get("extensionsRequired", []):
+            self.r.error("TEXTURE_ROLE_FALLBACK_REQUIRED", path,
+                         f"'{K.TEXTURE_ROLE_FALLBACK_EXT}' must be listed in extensionsRequired")
+        primary = gpu_info.get(source_index) if _is_int(source_index) else None
+        external_primary = (
+            _is_int(source_index) and source_index < len(images)
+            and isinstance(images[source_index], dict)
+            and images[source_index].get("mimeType") in K.GPU_IMAGE_MIMES
+            and "uri" in images[source_index]
+        )
+        if ((primary is None and not external_primary)
+                or (primary is not None and (primary["kind"] != "BC5" or primary["srgb"]))):
+            self.r.error("TEXTURE_ROLE_FALLBACK_PRIMARY", path,
+                         "CORE_PBR_NORMAL requires a BC5 UNORM GPU source")
+        fallbacks = data["fallbacks"]
+        if not isinstance(fallbacks, list) or not fallbacks:
+            self.r.error("TEXTURE_ROLE_FALLBACK_ENTRIES", path + ".fallbacks",
+                         "must be a non-empty array")
+            return
+        seen_roles = set()
+        for i, entry in enumerate(fallbacks):
+            entry_path = f"{path}.fallbacks[{i}]"
+            if not self.keys(entry, entry_path, ("role", "source")):
+                continue
+            role = entry["role"]
+            if role != "CORE_PBR_NORMAL":
+                self.r.error("TEXTURE_ROLE_FALLBACK_ROLE", entry_path + ".role",
+                             "must be 'CORE_PBR_NORMAL'")
+            if role in seen_roles:
+                self.r.error("TEXTURE_ROLE_FALLBACK_DUPLICATE", entry_path + ".role",
+                             f"duplicate fallback role {role!r}")
+            seen_roles.add(role)
+            image_index = entry["source"]
+            if not self.index(image_index, len(images), entry_path + ".source", "images"):
+                continue
+            image = images[image_index]
+            if not isinstance(image, dict) or image.get("mimeType") != "image/png":
+                self.r.error("TEXTURE_ROLE_FALLBACK_IMAGE_TYPE", entry_path + ".source",
+                             "CORE_PBR_NORMAL requires a lossless PNG fallback image")
+                continue
+            components = image_components.get(image_index)
+            if components is not None and components < 3:
+                self.r.error("TEXTURE_ROLE_FALLBACK_CHANNELS", entry_path + ".source",
+                             "CORE_PBR_NORMAL fallback must contain at least three channels")
+            dimensions = portable_dims.get(image_index)
+            if primary and dimensions and tuple(dimensions) != (primary["width"], primary["height"]):
+                self.r.error("TEXTURE_ROLE_FALLBACK_SIZE", entry_path + ".source",
+                             f"fallback is {dimensions[0]}x{dimensions[1]}, primary is "
+                             f"{primary['width']}x{primary['height']}")
+        if "CORE_PBR_NORMAL" not in seen_roles:
+            self.r.error("TEXTURE_ROLE_FALLBACK_ROLE", path + ".fallbacks",
+                         "must include the CORE_PBR_NORMAL role")
+
+    def check_texture_role_fallback_usage(self):
+        used_as_normal = {
+            ref.get("index")
+            for material in self.array("materials")
+            if isinstance(material, dict)
+            for ref in (material.get("normalTexture"),)
+            if isinstance(ref, dict) and _is_int(ref.get("index"))
+        }
+        for i, texture in enumerate(self.array("textures")):
+            extensions = texture.get("extensions") if isinstance(texture, dict) else None
+            if (isinstance(extensions, dict)
+                    and K.TEXTURE_ROLE_FALLBACK_EXT in extensions
+                    and i not in used_as_normal):
+                self.r.error(
+                    "TEXTURE_ROLE_FALLBACK_UNUSED", f"textures[{i}].extensions.{K.TEXTURE_ROLE_FALLBACK_EXT}",
+                    "CORE_PBR_NORMAL fallback is valid only when the texture is used by normalTexture",
+                )
 
     def _check_gpu_colorspace(self, textures, gpu_info):
         """GPU texture sRGB/UNORM variant must match how the material decodes the texture (§8.6)."""
@@ -1012,10 +1133,20 @@ class AdmValidator(_Base):
             self._mi = i
             self.check_material_shader(m, p, ntex)
             self.check_material_height(m, p, ntex)
+            self.check_parallax_self_shadow(m, p)
+            self.check_material_displacement(m, p, ntex)
+            self.check_material_distance_lod(m, p)
             self.check_terrain_surface(m, p)
             self.check_terrain_control_map(m, p, ntex)
             self.check_terrain_macro_color(m, p, ntex)
             self.check_terrain_macro_normal(m, p, ntex)
+            self.check_terrain_anti_tiling(m, p)
+            self.check_terrain_stochastic_sampling(m, p)
+            self.check_terrain_triplanar(m, p)
+            self.check_terrain_detail_maps(m, p, ntex)
+            self.check_terrain_layer_normal_strength(m, p)
+            self.check_terrain_layer_blend_softness(m, p)
+            self.check_terrain_layer_porosity(m, p)
 
     def check_terrain_surface(self, material, path):
         extensions = material.get("extensions", {})
@@ -1176,6 +1307,461 @@ class AdmValidator(_Base):
                     value < 0.0 or value > 1.0 for value in data["overrideMask"]):
                 self.r.error("TERRAIN_CONTROL_MAP_OVERRIDE_MASK", p + ".overrideMask",
                              "must contain four values in [0,1]")
+
+    def check_terrain_anti_tiling(self, material, path):
+        extensions = material.get("extensions", {})
+        if not isinstance(extensions, dict) or K.TERRAIN_ANTI_TILING_EXT not in extensions:
+            return
+        key = K.TERRAIN_ANTI_TILING_EXT
+        p = f"{path}.extensions.{key}"
+        data = extensions[key]
+        if not self.keys(data, p, ("version", "seed", "cellSize")):
+            return
+        if data["version"] != "1.0.0":
+            self.r.error("TERRAIN_ANTI_TILING_VERSION", p + ".version", "must be '1.0.0'")
+        if not _is_int(data["seed"], 0, 0xFFFFFFFF):
+            self.r.error("TERRAIN_ANTI_TILING_SEED", p + ".seed",
+                         "must be an unsigned 32-bit integer")
+        if not _is_num(data["cellSize"]) or not 0.0 < data["cellSize"] <= 1e6:
+            self.r.error("TERRAIN_ANTI_TILING_CELL_SIZE", p + ".cellSize",
+                         "must be finite and in (0,1e6]")
+        used = self.doc.get("extensionsUsed", [])
+        required = self.doc.get("extensionsRequired", [])
+        if not isinstance(used, list) or key not in used:
+            self.r.error("TERRAIN_ANTI_TILING_USED", p, f"'{key}' must be listed in extensionsUsed")
+        if not isinstance(required, list) or key not in required:
+            self.r.error("TERRAIN_ANTI_TILING_REQUIRED", p,
+                         f"'{key}' must be listed in extensionsRequired")
+        if material_shader(self.materials[self._mi]) not in K.TERRAIN_CONTROL_MAP_PROFILES:
+            self.r.error("TERRAIN_ANTI_TILING_PROFILE", p,
+                         "requires a registered four-layer terrain shader profile")
+        terrain = extensions.get(K.TERRAIN_SURFACE_EXT)
+        surface_ids = terrain.get("surfaceIds") if isinstance(terrain, dict) else None
+        if not isinstance(surface_ids, list) or len(surface_ids) != 4:
+            self.r.error("TERRAIN_ANTI_TILING_SURFACES", p,
+                         f"requires four stable IDs in {K.TERRAIN_SURFACE_EXT}.surfaceIds")
+
+    def check_terrain_stochastic_sampling(self, material, path):
+        extensions = material.get("extensions", {})
+        if not isinstance(extensions, dict) or K.TERRAIN_STOCHASTIC_SAMPLING_EXT not in extensions:
+            return
+        key = K.TERRAIN_STOCHASTIC_SAMPLING_EXT
+        p = f"{path}.extensions.{key}"
+        data = extensions[key]
+        required = ("version", "mode", "seed", "cellSize", "offsetStrength",
+                    "blendSharpness", "variationStrength")
+        if not self.keys(data, p, required):
+            return
+        if data["version"] != "1.0.0":
+            self.r.error("TERRAIN_STOCHASTIC_SAMPLING_VERSION", p + ".version",
+                         "must be '1.0.0'")
+        if data["mode"] != "STOCHASTIC_BLEND":
+            self.r.error("TERRAIN_STOCHASTIC_SAMPLING_MODE", p + ".mode",
+                         "must be 'STOCHASTIC_BLEND'")
+        if not _is_int(data["seed"], 0, 0xFFFFFFFF):
+            self.r.error("TERRAIN_STOCHASTIC_SAMPLING_SEED", p + ".seed",
+                         "must be an unsigned 32-bit integer")
+        if not _is_num(data["cellSize"]) or not 0.0 < data["cellSize"] <= 1e6:
+            self.r.error("TERRAIN_STOCHASTIC_SAMPLING_CELL_SIZE", p + ".cellSize",
+                         "must be finite and in (0,1e6]")
+        if not _is_num(data["offsetStrength"]) or not 0.0 <= data["offsetStrength"] <= 1.0:
+            self.r.error("TERRAIN_STOCHASTIC_SAMPLING_OFFSET", p + ".offsetStrength",
+                         "must be in [0,1]")
+        if not _is_num(data["blendSharpness"]) or not 1.0 <= data["blendSharpness"] <= 8.0:
+            self.r.error("TERRAIN_STOCHASTIC_SAMPLING_SHARPNESS", p + ".blendSharpness",
+                         "must be in [1,8]")
+        if not _is_num(data["variationStrength"]) or not 0.0 <= data["variationStrength"] <= 1.0:
+            self.r.error("TERRAIN_STOCHASTIC_SAMPLING_VARIATION", p + ".variationStrength",
+                         "must be in [0,1]")
+        used = self.doc.get("extensionsUsed", [])
+        required_extensions = self.doc.get("extensionsRequired", [])
+        if not isinstance(used, list) or key not in used:
+            self.r.error("TERRAIN_STOCHASTIC_SAMPLING_USED", p,
+                         f"'{key}' must be listed in extensionsUsed")
+        if not isinstance(required_extensions, list) or key not in required_extensions:
+            self.r.error("TERRAIN_STOCHASTIC_SAMPLING_REQUIRED", p,
+                         f"'{key}' must be listed in extensionsRequired")
+        if material_shader(self.materials[self._mi]) not in K.TERRAIN_CONTROL_MAP_PROFILES:
+            self.r.error("TERRAIN_STOCHASTIC_SAMPLING_PROFILE", p,
+                         "requires a registered four-layer terrain shader profile")
+        terrain = extensions.get(K.TERRAIN_SURFACE_EXT)
+        surface_ids = terrain.get("surfaceIds") if isinstance(terrain, dict) else None
+        if not isinstance(surface_ids, list) or len(surface_ids) != 4:
+            self.r.error("TERRAIN_STOCHASTIC_SAMPLING_SURFACES", p,
+                         f"requires four stable IDs in {K.TERRAIN_SURFACE_EXT}.surfaceIds")
+
+    def check_terrain_triplanar(self, material, path):
+        extensions = material.get("extensions", {})
+        if not isinstance(extensions, dict) or K.TERRAIN_TRIPLANAR_EXT not in extensions:
+            return
+        key = K.TERRAIN_TRIPLANAR_EXT
+        p = f"{path}.extensions.{key}"
+        data = extensions[key]
+        if not self.keys(data, p, ("version",), ("scale", "blendPower", "layerScale", "offset")):
+            return
+        if data["version"] != "1.0.0":
+            self.r.error("TERRAIN_TRIPLANAR_VERSION", p + ".version", "must be '1.0.0'")
+        scale = data.get("scale", 1.0)
+        if not _is_num(scale) or not 0.0 < scale <= 1e6:
+            self.r.error("TERRAIN_TRIPLANAR_SCALE", p + ".scale", "must be finite and in (0,1e6]")
+        power = data.get("blendPower", 4)
+        if not _is_int(power, 1, 16):
+            self.r.error("TERRAIN_TRIPLANAR_BLEND_POWER", p + ".blendPower", "must be an integer in [1,16]")
+        layer_scale = data.get("layerScale", [1.0, 1.0, 1.0, 1.0])
+        if (not _is_vec(layer_scale, 4)
+                or any(not 0.0 < value <= 1e6 for value in layer_scale)):
+            self.r.error("TERRAIN_TRIPLANAR_LAYER_SCALE", p + ".layerScale",
+                         "must contain four finite values in (0,1e6]")
+        offset = data.get("offset", [0.0, 0.0])
+        if not _is_vec(offset, 2) or any(abs(value) > 1e9 for value in offset):
+            self.r.error("TERRAIN_TRIPLANAR_OFFSET", p + ".offset",
+                         "must be a finite two-component vector bounded by 1e9")
+        used = self.doc.get("extensionsUsed", [])
+        required = self.doc.get("extensionsRequired", [])
+        if not isinstance(used, list) or key not in used:
+            self.r.error("TERRAIN_TRIPLANAR_USED", p, f"'{key}' must be listed in extensionsUsed")
+        if not isinstance(required, list) or key not in required:
+            self.r.error("TERRAIN_TRIPLANAR_REQUIRED", p,
+                         f"'{key}' must be listed in extensionsRequired")
+        if material_shader(self.materials[self._mi]) not in K.TERRAIN_CONTROL_MAP_PROFILES:
+            self.r.error("TERRAIN_TRIPLANAR_PROFILE", p,
+                         "requires a registered four-layer terrain shader profile")
+        terrain = extensions.get(K.TERRAIN_SURFACE_EXT)
+        surface_ids = terrain.get("surfaceIds") if isinstance(terrain, dict) else None
+        if not isinstance(surface_ids, list) or len(surface_ids) != 4:
+            self.r.error("TERRAIN_TRIPLANAR_SURFACES", p,
+                         f"requires four stable IDs in {K.TERRAIN_SURFACE_EXT}.surfaceIds")
+
+    def check_terrain_detail_maps(self, material, path, texture_count):
+        extensions = material.get("extensions", {})
+        if not isinstance(extensions, dict) or K.TERRAIN_DETAIL_MAPS_EXT not in extensions:
+            return
+        key = K.TERRAIN_DETAIL_MAPS_EXT
+        p = f"{path}.extensions.{key}"
+        data = extensions[key]
+        if not self.keys(data, p, ("version", "surfaceIds", "layerMaps")):
+            return
+        if data["version"] != "1.0.0":
+            self.r.error("TERRAIN_DETAIL_MAPS_VERSION", p + ".version", "must be '1.0.0'")
+        used = self.doc.get("extensionsUsed", [])
+        required = self.doc.get("extensionsRequired", [])
+        if not isinstance(used, list) or key not in used:
+            self.r.error("TERRAIN_DETAIL_MAPS_USED", p, f"'{key}' must be listed in extensionsUsed")
+        if not isinstance(required, list) or key not in required:
+            self.r.error("TERRAIN_DETAIL_MAPS_REQUIRED", p,
+                         f"'{key}' must be listed in extensionsRequired")
+        if material_shader(self.materials[self._mi]) not in K.TERRAIN_CONTROL_MAP_PROFILES:
+            self.r.error("TERRAIN_DETAIL_MAPS_PROFILE", p,
+                         "requires a registered four-layer terrain shader profile")
+
+        surface_ids = data["surfaceIds"]
+        terrain = extensions.get(K.TERRAIN_SURFACE_EXT)
+        expected_ids = terrain.get("surfaceIds") if isinstance(terrain, dict) else None
+        valid_ids = (
+            isinstance(surface_ids, list) and len(surface_ids) == 4 and
+            all(_is_str(value) and value.strip() for value in surface_ids) and
+            len(set(surface_ids)) == 4
+        )
+        if not valid_ids or surface_ids != expected_ids:
+            self.r.error("TERRAIN_DETAIL_MAPS_SURFACES", p + ".surfaceIds",
+                         f"must match the four ordered stable IDs in "
+                         f"{K.TERRAIN_SURFACE_EXT}.surfaceIds")
+
+        layer_maps = data["layerMaps"]
+        if not isinstance(layer_maps, list) or len(layer_maps) != 4:
+            self.r.error("TERRAIN_DETAIL_MAPS_LAYERS", p + ".layerMaps",
+                         "must contain exactly four entries in surfaceIds order")
+            return
+
+        has_map = False
+        for layer_index, layer in enumerate(layer_maps):
+            layer_path = f"{p}.layerMaps[{layer_index}]"
+            if not self.keys(layer, layer_path, ("surfaceId",),
+                             ("albedo", "normal", "roughness", "fade")):
+                continue
+            if (not isinstance(surface_ids, list) or layer_index >= len(surface_ids) or
+                    layer["surfaceId"] != surface_ids[layer_index]):
+                self.r.error("TERRAIN_DETAIL_MAPS_LAYER_ID", layer_path + ".surfaceId",
+                             "must match surfaceIds at the same index")
+            for role in ("albedo", "normal", "roughness"):
+                if role not in layer:
+                    continue
+                has_map = True
+                map_path = layer_path + "." + role
+                map_data = layer[role]
+                if not self.keys(map_data, map_path, ("texture",),
+                                 ("scale", "offset", "strength", "blendMode")):
+                    continue
+                texture = map_data["texture"]
+                if not self.keys(texture, map_path + ".texture", ("index",), ("texCoord",)):
+                    texture = None
+                elif not self.index(texture["index"], texture_count,
+                                    map_path + ".texture.index", "textures"):
+                    texture = None
+                if texture is not None:
+                    tex_coord = texture.get("texCoord", 0)
+                    if type(tex_coord) is not int or tex_coord not in (0, 1):
+                        self.r.error("TERRAIN_DETAIL_MAPS_TEXCOORD",
+                                     map_path + ".texture.texCoord", "must be 0 or 1")
+                    else:
+                        self.material_uv_needs.setdefault(self._mi, set()).add(
+                            f"TEXCOORD_{tex_coord}"
+                        )
+                    texture_record = self.array("textures")[texture["index"]]
+                    if isinstance(texture_record, dict):
+                        sampler_index = texture_record.get("sampler")
+                        samplers = self.array("samplers")
+                        if _is_int(sampler_index) and sampler_index < len(samplers):
+                            sampler = samplers[sampler_index]
+                            if isinstance(sampler, dict) and (
+                                    sampler.get("magFilter", "LINEAR") != "LINEAR" or
+                                    sampler.get("minFilter", "LINEAR") != "LINEAR"):
+                                self.r.error("TERRAIN_DETAIL_MAPS_FILTER", map_path + ".texture",
+                                             "detail maps require LINEAR minification and magnification")
+                        source_index = texture_record.get("source")
+                        source = self.array("images")
+                        image_indices = [("source", source_index)]
+                        fallback_index = texture_record.get("fallbackSource")
+                        if fallback_index is not None:
+                            image_indices.append(("fallbackSource", fallback_index))
+                        min_channels = {"albedo": 3, "normal": 2, "roughness": 1}[role]
+                        for image_field, image_index in image_indices:
+                            if not _is_int(image_index) or image_index >= len(source):
+                                continue
+                            image = source[image_index]
+                            if not isinstance(image, dict):
+                                continue
+                            mime = image.get("mimeType")
+                            if image_field == "fallbackSource" and mime != "image/png":
+                                self.r.error("TERRAIN_DETAIL_MAPS_IMAGE_FORMAT", map_path + ".texture",
+                                             "portable fallbacks must use PNG")
+                            elif image_field == "source" and mime not in ("image/png",) + K.GPU_IMAGE_MIMES:
+                                self.r.error("TERRAIN_DETAIL_MAPS_IMAGE_FORMAT", map_path + ".texture",
+                                             "source must be PNG, KTX2, or DDS")
+                            if role in ("normal", "roughness") and mime == "image/jpeg":
+                                self.r.error("TERRAIN_DETAIL_MAPS_IMAGE_FORMAT", map_path + ".texture",
+                                             f"{role} images must be lossless")
+                            component_count = self.image_components.get(image_index)
+                            required_channels = (
+                                3 if role == "normal" and (
+                                    image_field == "fallbackSource" or mime == "image/png"
+                                ) else min_channels
+                            )
+                            if component_count is not None and component_count < required_channels:
+                                self.r.error(
+                                    "TERRAIN_DETAIL_MAPS_CHANNELS", map_path + ".texture",
+                                    f"{image_field} requires at least {required_channels} decoded "
+                                    f"channels; image {image_index} provides {component_count!r}"
+                                )
+                        gpu_source = self.gpu_info.get(source_index)
+                        if gpu_source:
+                            allowed_kinds = {
+                                "albedo": ("RGBA8", "BC7"),
+                                "normal": ("BC5",),
+                                "roughness": ("R8", "R16", "BC4"),
+                            }[role]
+                            if gpu_source["kind"] not in allowed_kinds:
+                                self.r.error(
+                                    "TERRAIN_DETAIL_MAPS_FORMAT", map_path + ".texture",
+                                    f"{role} GPU source must use one of {', '.join(allowed_kinds)}"
+                                )
+                            expected_srgb = role == "albedo"
+                            if gpu_source["srgb"] != expected_srgb:
+                                color_space = "sRGB" if expected_srgb else "UNORM (linear)"
+                                self.r.error(
+                                    "TERRAIN_DETAIL_MAPS_COLORSPACE", map_path + ".texture",
+                                    f"{role} GPU source must use the {color_space} variant"
+                                )
+
+                for field, default, limit in (
+                        ("scale", [1.0, 1.0], 1e6), ("offset", [0.0, 0.0], 1e9)):
+                    if field in map_data and (
+                            not _is_vec(map_data[field], 2) or
+                            any(abs(value) > limit for value in map_data[field])):
+                        self.r.error("TERRAIN_DETAIL_MAPS_RANGE", map_path + "." + field,
+                                     f"must be a finite two-component vector bounded by {limit:g}")
+                scale = map_data.get("scale", [1.0, 1.0])
+                if _is_vec(scale, 2) and scale[0] == 0.0 and scale[1] == 0.0:
+                    self.r.error("TERRAIN_DETAIL_MAPS_SCALE", map_path + ".scale",
+                                 "must not be [0,0]")
+                if "strength" in map_data and not (
+                        _is_num(map_data["strength"]) and 0.0 <= map_data["strength"] <= 1.0):
+                    self.r.error("TERRAIN_DETAIL_MAPS_STRENGTH", map_path + ".strength",
+                                 "must be in [0,1]")
+                blend_mode = map_data.get("blendMode", "RNM" if role == "normal" else "MULTIPLY")
+                allowed_modes = ("RNM",) if role == "normal" else ("MULTIPLY", "LERP")
+                if blend_mode not in allowed_modes:
+                    self.r.error("TERRAIN_DETAIL_MAPS_BLEND_MODE", map_path + ".blendMode",
+                                 f"must be one of {', '.join(allowed_modes)}")
+
+            if "fade" in layer:
+                fade_path = layer_path + ".fade"
+                fade = layer["fade"]
+                if not self.keys(fade, fade_path, ("startDistance", "endDistance")):
+                    continue
+                start = fade["startDistance"]
+                end = fade["endDistance"]
+                if (not _is_num(start) or not _is_num(end) or
+                        start < 0.0 or end <= start or end > 1e9):
+                    self.r.error("TERRAIN_DETAIL_MAPS_FADE", fade_path,
+                                 "distances must satisfy 0 <= startDistance < endDistance <= 1e9")
+
+        if not has_map:
+            self.r.error("TERRAIN_DETAIL_MAPS_EMPTY", p + ".layerMaps",
+                         "at least one detail map is required")
+
+    def check_terrain_layer_normal_strength(self, material, path):
+        extensions = material.get("extensions", {})
+        if (not isinstance(extensions, dict) or
+                K.TERRAIN_LAYER_NORMAL_STRENGTH_EXT not in extensions):
+            return
+        key = K.TERRAIN_LAYER_NORMAL_STRENGTH_EXT
+        p = f"{path}.extensions.{key}"
+        data = extensions[key]
+        if not self.keys(data, p, ("version", "surfaceIds", "normalStrengths")):
+            return
+        if data["version"] != "1.0.0":
+            self.r.error("TERRAIN_LAYER_NORMAL_STRENGTH_VERSION", p + ".version",
+                         "must be '1.0.0'")
+        used = self.doc.get("extensionsUsed", [])
+        required = self.doc.get("extensionsRequired", [])
+        if not isinstance(used, list) or key not in used:
+            self.r.error("TERRAIN_LAYER_NORMAL_STRENGTH_USED", p,
+                         f"'{key}' must be listed in extensionsUsed")
+        if not isinstance(required, list) or key not in required:
+            self.r.error("TERRAIN_LAYER_NORMAL_STRENGTH_REQUIRED", p,
+                         f"'{key}' must be listed in extensionsRequired")
+        if material_shader(self.materials[self._mi]) not in K.TERRAIN_CONTROL_MAP_PROFILES:
+            self.r.error("TERRAIN_LAYER_NORMAL_STRENGTH_PROFILE", p,
+                         "requires a registered four-layer terrain shader profile")
+        surface_ids = data["surfaceIds"]
+        terrain = extensions.get(K.TERRAIN_SURFACE_EXT)
+        expected_ids = terrain.get("surfaceIds") if isinstance(terrain, dict) else None
+        valid_ids = (
+            isinstance(surface_ids, list) and len(surface_ids) == 4 and
+            all(_is_str(value) and value.strip() for value in surface_ids) and
+            len(set(surface_ids)) == 4
+        )
+        if not valid_ids or surface_ids != expected_ids:
+            self.r.error(
+                "TERRAIN_LAYER_NORMAL_STRENGTH_SURFACES", p + ".surfaceIds",
+                f"must match the four ordered stable IDs in "
+                f"{K.TERRAIN_SURFACE_EXT}.surfaceIds"
+            )
+        strengths = data["normalStrengths"]
+        if not isinstance(strengths, list) or len(strengths) != 4:
+            self.r.error("TERRAIN_LAYER_NORMAL_STRENGTH_COUNT", p + ".normalStrengths",
+                         "must contain exactly four values in surfaceIds order")
+            return
+        for index, strength in enumerate(strengths):
+            if not _is_num(strength) or not 0.0 <= strength <= 1.0:
+                self.r.error(
+                    "TERRAIN_LAYER_NORMAL_STRENGTH_RANGE",
+                    f"{p}.normalStrengths[{index}]",
+                    "must be finite and in [0,1]"
+                )
+
+    def check_terrain_layer_blend_softness(self, material, path):
+        extensions = material.get("extensions", {})
+        if (not isinstance(extensions, dict) or
+                K.TERRAIN_LAYER_BLEND_SOFTNESS_EXT not in extensions):
+            return
+        key = K.TERRAIN_LAYER_BLEND_SOFTNESS_EXT
+        p = f"{path}.extensions.{key}"
+        data = extensions[key]
+        if not self.keys(data, p, ("version", "surfaceIds", "softnesses")):
+            return
+        if data["version"] != "1.0.0":
+            self.r.error("TERRAIN_LAYER_BLEND_SOFTNESS_VERSION", p + ".version",
+                         "must be '1.0.0'")
+        used = self.doc.get("extensionsUsed", [])
+        required = self.doc.get("extensionsRequired", [])
+        if not isinstance(used, list) or key not in used:
+            self.r.error("TERRAIN_LAYER_BLEND_SOFTNESS_USED", p,
+                         f"'{key}' must be listed in extensionsUsed")
+        if not isinstance(required, list) or key not in required:
+            self.r.error("TERRAIN_LAYER_BLEND_SOFTNESS_REQUIRED", p,
+                         f"'{key}' must be listed in extensionsRequired")
+        if material_shader(material) not in K.TERRAIN_BLEND_SOFTNESS_PROFILES:
+            self.r.error(
+                "TERRAIN_LAYER_BLEND_SOFTNESS_PROFILE", p,
+                "requires the registered adm.terrain.four_layer@2.2.0 shader profile")
+        surface_ids = data["surfaceIds"]
+        terrain = extensions.get(K.TERRAIN_SURFACE_EXT)
+        expected_ids = terrain.get("surfaceIds") if isinstance(terrain, dict) else None
+        valid_ids = (
+            isinstance(surface_ids, list) and len(surface_ids) == 4 and
+            all(_is_str(value) and value.strip() for value in surface_ids) and
+            len(set(surface_ids)) == 4
+        )
+        if not valid_ids or surface_ids != expected_ids:
+            self.r.error(
+                "TERRAIN_LAYER_BLEND_SOFTNESS_SURFACES", p + ".surfaceIds",
+                f"must match the four ordered stable IDs in "
+                f"{K.TERRAIN_SURFACE_EXT}.surfaceIds"
+            )
+        softnesses = data["softnesses"]
+        if not isinstance(softnesses, list) or len(softnesses) != 4:
+            self.r.error("TERRAIN_LAYER_BLEND_SOFTNESS_COUNT", p + ".softnesses",
+                         "must contain exactly four values in surfaceIds order")
+            return
+        for index, softness in enumerate(softnesses):
+            if not _is_num(softness) or not 0.0 <= softness <= 1.0:
+                self.r.error(
+                    "TERRAIN_LAYER_BLEND_SOFTNESS_RANGE",
+                    f"{p}.softnesses[{index}]",
+                    "must be finite and in [0,1]"
+                )
+
+    def check_terrain_layer_porosity(self, material, path):
+        extensions = material.get("extensions", {})
+        if (not isinstance(extensions, dict) or
+                K.TERRAIN_LAYER_POROSITY_EXT not in extensions):
+            return
+        key = K.TERRAIN_LAYER_POROSITY_EXT
+        p = f"{path}.extensions.{key}"
+        data = extensions[key]
+        if not self.keys(data, p, ("version", "surfaceIds", "porosities")):
+            return
+        if data["version"] != "1.0.0":
+            self.r.error("TERRAIN_LAYER_POROSITY_VERSION", p + ".version",
+                         "must be '1.0.0'")
+        used = self.doc.get("extensionsUsed", [])
+        required = self.doc.get("extensionsRequired", [])
+        if not isinstance(used, list) or key not in used:
+            self.r.error("TERRAIN_LAYER_POROSITY_USED", p,
+                         f"'{key}' must be listed in extensionsUsed")
+        if isinstance(required, list) and key in required:
+            self.r.error("TERRAIN_LAYER_POROSITY_REQUIRED", p,
+                         f"'{key}' must not be listed in extensionsRequired because it is descriptive only")
+        if material_shader(self.materials[self._mi]) not in K.TERRAIN_CONTROL_MAP_PROFILES:
+            self.r.error("TERRAIN_LAYER_POROSITY_PROFILE", p,
+                         "requires a registered four-layer terrain shader profile")
+        surface_ids = data["surfaceIds"]
+        terrain = extensions.get(K.TERRAIN_SURFACE_EXT)
+        expected_ids = terrain.get("surfaceIds") if isinstance(terrain, dict) else None
+        valid_ids = (
+            isinstance(surface_ids, list) and 1 <= len(surface_ids) <= 4 and
+            all(_is_str(value) and value.strip() for value in surface_ids) and
+            len(set(surface_ids)) == len(surface_ids)
+        )
+        if not valid_ids or surface_ids != expected_ids:
+            self.r.error(
+                "TERRAIN_LAYER_POROSITY_SURFACES", p + ".surfaceIds",
+                f"must match the ordered stable IDs in {K.TERRAIN_SURFACE_EXT}.surfaceIds"
+            )
+        porosities = data["porosities"]
+        if (not isinstance(porosities, list) or not isinstance(surface_ids, list)
+                or len(porosities) != len(surface_ids)):
+            self.r.error("TERRAIN_LAYER_POROSITY_COUNT", p + ".porosities",
+                         "must contain one value per surface ID in the same order")
+            return
+        for index, porosity in enumerate(porosities):
+            if not _is_num(porosity) or not 0.0 <= porosity <= 1.0:
+                self.r.error(
+                    "TERRAIN_LAYER_POROSITY_RANGE", f"{p}.porosities[{index}]",
+                    "must be a finite dimensionless fraction in [0,1]"
+                )
 
     def check_terrain_macro_color(self, material, path, texture_count):
         extensions = material.get("extensions", {})
@@ -1426,6 +2012,237 @@ class AdmValidator(_Base):
                          "pomMinSteps and pomMaxSteps must satisfy 1 <= min <= max <= 256")
         if mode != "NONE":
             self.material_uv_needs.setdefault(self._mi, set()).add("@normalmap")
+
+    def check_parallax_self_shadow(self, material, path):
+        extensions = material.get("extensions", {})
+        if not isinstance(extensions, dict) or K.PARALLAX_SELF_SHADOW_EXT not in extensions:
+            return
+        key = K.PARALLAX_SELF_SHADOW_EXT
+        p = f"{path}.extensions.{key}"
+        data = extensions[key]
+        fields = ("version", "strength", "bias", "minimumLightZ", "minSteps", "maxSteps")
+        if not self.keys(data, p, fields):
+            return
+        if data["version"] != "1.0.0":
+            self.r.error("PARALLAX_SELF_SHADOW_VERSION", p + ".version",
+                         "must be '1.0.0'")
+        used = self.doc.get("extensionsUsed", [])
+        required = self.doc.get("extensionsRequired", [])
+        if not isinstance(used, list) or key not in used:
+            self.r.error("PARALLAX_SELF_SHADOW_USED", p,
+                         f"'{key}' must be listed in extensionsUsed")
+        if not isinstance(required, list) or key not in required:
+            self.r.error("PARALLAX_SELF_SHADOW_REQUIRED", p,
+                         f"'{key}' must be listed in extensionsRequired because it changes direct lighting")
+        height = extensions.get(K.MATERIAL_HEIGHT_EXT)
+        if not isinstance(height, dict) or height.get("parallaxMode") != "PARALLAX_OCCLUSION":
+            self.r.error(
+                "PARALLAX_SELF_SHADOW_HEIGHT", p,
+                f"requires {K.MATERIAL_HEIGHT_EXT} with parallaxMode PARALLAX_OCCLUSION")
+        if not _is_num(data["strength"]) or not 0.0 <= data["strength"] <= 1.0:
+            self.r.error("PARALLAX_SELF_SHADOW_STRENGTH", p + ".strength",
+                         "must be in [0,1]")
+        if not _is_num(data["bias"]) or not 0.0 <= data["bias"] <= 0.1:
+            self.r.error("PARALLAX_SELF_SHADOW_BIAS", p + ".bias",
+                         "must be in [0,0.1]")
+        if not _is_num(data["minimumLightZ"]) or not 0.0 < data["minimumLightZ"] <= 1.0:
+            self.r.error("PARALLAX_SELF_SHADOW_MIN_LIGHT_Z", p + ".minimumLightZ",
+                         "must be in (0,1]")
+        minimum, maximum = data["minSteps"], data["maxSteps"]
+        if not (_is_int(minimum) and _is_int(maximum)
+                and 1 <= minimum <= maximum <= 256):
+            self.r.error("PARALLAX_SELF_SHADOW_STEPS", p,
+                         "minSteps and maxSteps must satisfy 1 <= min <= max <= 256")
+
+    def check_material_displacement(self, material, path, texture_count):
+        extensions = material.get("extensions", {})
+        if not isinstance(extensions, dict) or K.MATERIAL_DISPLACEMENT_EXT not in extensions:
+            return
+        key = K.MATERIAL_DISPLACEMENT_EXT
+        p = f"{path}.extensions.{key}"
+        fields = (
+            "version", "enabled", "displacementTexture", "channel", "invert",
+            "scaleMeters", "referenceHeight", "maxDisplacementMeters",
+            "direction", "geometryState", "subdivisionLevel", "lodPolicy",
+        )
+        data = extensions[key]
+        if not self.keys(data, p, fields):
+            return
+        if data["version"] != "1.0.0":
+            self.r.error("MATERIAL_DISPLACEMENT_VERSION", p + ".version",
+                         "must be '1.0.0'")
+        if type(data["enabled"]) is not bool:
+            self.r.error("MATERIAL_DISPLACEMENT_ENABLED", p + ".enabled",
+                         "must be a boolean")
+        if type(data["invert"]) is not bool:
+            self.r.error("MATERIAL_DISPLACEMENT_INVERT", p + ".invert",
+                         "must be a boolean")
+        ref = data["displacementTexture"]
+        if self.keys(ref, p + ".displacementTexture", ("index",), ("texCoord",)):
+            self.index(ref["index"], texture_count, p + ".displacementTexture.index", "textures")
+            tex_coord = ref.get("texCoord", 0)
+            if type(tex_coord) is not int or tex_coord not in (0, 1):
+                self.r.error("MATERIAL_DISPLACEMENT_TEXCOORD",
+                             p + ".displacementTexture.texCoord", "must be 0 or 1")
+            else:
+                self.material_uv_needs.setdefault(self._mi, set()).add(
+                    f"TEXCOORD_{tex_coord}")
+        if data["channel"] not in K.SHADER_MASK_CHANNELS:
+            self.r.error("MATERIAL_DISPLACEMENT_CHANNEL", p + ".channel",
+                         "must be R, G, B or A")
+        scale = data["scaleMeters"]
+        if not _is_num(scale) or not 0.0 <= scale <= 1000.0:
+            self.r.error("MATERIAL_DISPLACEMENT_SCALE", p + ".scaleMeters",
+                         "must be a finite number in [0,1000] meters")
+        reference = data["referenceHeight"]
+        if not _is_num(reference) or not 0.0 <= reference <= 1.0:
+            self.r.error("MATERIAL_DISPLACEMENT_REFERENCE", p + ".referenceHeight",
+                         "must be in [0,1]")
+        maximum = data["maxDisplacementMeters"]
+        if not _is_num(maximum) or not 0.0 <= maximum <= 1000.0:
+            self.r.error("MATERIAL_DISPLACEMENT_MAXIMUM", p + ".maxDisplacementMeters",
+                         "must be a finite number in [0,1000] meters")
+        elif _is_num(scale) and maximum > scale:
+            self.r.error("MATERIAL_DISPLACEMENT_MAXIMUM", p + ".maxDisplacementMeters",
+                         "must not exceed scaleMeters")
+        if data["direction"] != "GEOMETRIC_NORMAL":
+            self.r.error("MATERIAL_DISPLACEMENT_DIRECTION", p + ".direction",
+                         "must be GEOMETRIC_NORMAL")
+        geometry_state = data["geometryState"]
+        if geometry_state not in ("BASE", "DISPLACEMENT_BAKED"):
+            self.r.error("MATERIAL_DISPLACEMENT_GEOMETRY_STATE", p + ".geometryState",
+                         "must be BASE or DISPLACEMENT_BAKED")
+        elif geometry_state == "DISPLACEMENT_BAKED" and data["enabled"] is True:
+            self.r.error("MATERIAL_DISPLACEMENT_DOUBLE_APPLICATION", p + ".enabled",
+                         "must be false when displacement is already baked into geometry")
+        level = data["subdivisionLevel"]
+        if not _is_int(level) or not 0 <= level <= 8:
+            self.r.error("MATERIAL_DISPLACEMENT_SUBDIVISION", p + ".subdivisionLevel",
+                         "must be an integer in [0,8]")
+        if data["lodPolicy"] != "RECOMPUTE_EACH_LOD":
+            self.r.error("MATERIAL_DISPLACEMENT_LOD_POLICY", p + ".lodPolicy",
+                         "must be RECOMPUTE_EACH_LOD")
+        used = self.doc.get("extensionsUsed", [])
+        required = self.doc.get("extensionsRequired", [])
+        if not isinstance(used, list) or key not in used:
+            self.r.error("MATERIAL_DISPLACEMENT_USED", p,
+                         f"'{key}' must be listed in extensionsUsed")
+        if data["enabled"] is True:
+            if not isinstance(required, list) or key not in required:
+                self.r.error("MATERIAL_DISPLACEMENT_REQUIRED", p,
+                             f"'{key}' must be listed in extensionsRequired when enabled")
+        elif isinstance(required, list) and key in required:
+            self.r.error("MATERIAL_DISPLACEMENT_REQUIRED", p,
+                         f"disabled '{key}' must not be listed in extensionsRequired")
+
+    def check_material_distance_lod(self, material, path):
+        extensions = material.get("extensions", {})
+        if not isinstance(extensions, dict) or K.MATERIAL_DISTANCE_LOD_EXT not in extensions:
+            return
+        key = K.MATERIAL_DISTANCE_LOD_EXT
+        p = f"{path}.extensions.{key}"
+        data = extensions[key]
+        if not self.keys(data, p, ("version", "bands")):
+            return
+        if data["version"] != "1.0.0":
+            self.r.error("MATERIAL_DISTANCE_LOD_VERSION", p + ".version",
+                         "must be '1.0.0'")
+        used = self.doc.get("extensionsUsed", [])
+        required = self.doc.get("extensionsRequired", [])
+        if not isinstance(used, list) or key not in used:
+            self.r.error("MATERIAL_DISTANCE_LOD_USED", p,
+                         f"'{key}' must be listed in extensionsUsed")
+        if isinstance(required, list) and key in required:
+            self.r.error("MATERIAL_DISTANCE_LOD_REQUIRED", p,
+                         f"'{key}' is advisory and must not be listed in extensionsRequired")
+        bands = data["bands"]
+        if not isinstance(bands, list) or not 2 <= len(bands) <= 8:
+            self.r.error("MATERIAL_DISTANCE_LOD_BANDS", p + ".bands",
+                         "must contain 2..8 ordered bands")
+            return
+        previous_end = None
+        validated = []
+        feature_extensions = {
+            "PARALLAX": K.MATERIAL_HEIGHT_EXT,
+            "POM": K.MATERIAL_HEIGHT_EXT,
+            "SELF_SHADOW": K.PARALLAX_SELF_SHADOW_EXT,
+            "DETAIL_MAPS": K.TERRAIN_DETAIL_MAPS_EXT,
+            "MACRO_COLOR": K.TERRAIN_MACRO_COLOR_EXT,
+            "MACRO_NORMAL": K.TERRAIN_MACRO_NORMAL_EXT,
+            "ANTI_TILING": K.TERRAIN_ANTI_TILING_EXT,
+            "TRIPLANAR": K.TERRAIN_TRIPLANAR_EXT,
+        }
+        for index, band in enumerate(bands):
+            bp = f"{p}.bands[{index}]"
+            if not self.keys(
+                band, bp,
+                ("startMeters", "endMeters", "transitionMeters", "preferredFeatures"),
+            ):
+                validated.append(None)
+                continue
+            start, end, transition = (
+                band["startMeters"], band["endMeters"], band["transitionMeters"])
+            valid_range = (
+                _is_num(start) and _is_num(end) and _is_num(transition)
+                and 0.0 <= start < end <= 1e9
+                and 0.0 <= transition <= end - start
+            )
+            if not valid_range:
+                self.r.error("MATERIAL_DISTANCE_LOD_RANGE", bp,
+                             "distances must be finite and ordered in [0,1e9], with a transition within the band")
+            if index == 0 and _is_num(start) and start != 0.0:
+                self.r.error("MATERIAL_DISTANCE_LOD_RANGE", bp + ".startMeters",
+                             "the first band must start at zero meters")
+            if previous_end is not None and _is_num(start) and start != previous_end:
+                self.r.error("MATERIAL_DISTANCE_LOD_CONTIGUOUS", bp + ".startMeters",
+                             "bands must be contiguous")
+            if _is_num(end):
+                previous_end = end
+            features = band["preferredFeatures"]
+            if not isinstance(features, list):
+                self.r.error("MATERIAL_DISTANCE_LOD_FEATURES", bp + ".preferredFeatures",
+                             "must be an ordered array of feature IDs")
+                features = []
+            if (any(not isinstance(feature, str)
+                    or feature not in K.MATERIAL_DISTANCE_LOD_FEATURES
+                    for feature in features)
+                    or len(features) != len(set(features))):
+                self.r.error("MATERIAL_DISTANCE_LOD_FEATURES", bp + ".preferredFeatures",
+                             "must contain unique registered feature IDs")
+            for feature, extension in feature_extensions.items():
+                if feature in features and extension not in extensions:
+                    self.r.error(
+                        "MATERIAL_DISTANCE_LOD_FEATURE_UNAVAILABLE",
+                        bp + ".preferredFeatures",
+                        f"{feature} requires material extension '{extension}'",
+                    )
+            height = extensions.get(K.MATERIAL_HEIGHT_EXT)
+            if "PARALLAX" in features and (
+                not isinstance(height, dict)
+                or height.get("parallaxMode") not in ("PARALLAX", "PARALLAX_OCCLUSION")
+            ):
+                self.r.error("MATERIAL_DISTANCE_LOD_FEATURE_UNAVAILABLE",
+                             bp + ".preferredFeatures",
+                             "PARALLAX requires material height parallax")
+            if "POM" in features and (
+                not isinstance(height, dict)
+                or height.get("parallaxMode") != "PARALLAX_OCCLUSION"
+            ):
+                self.r.error("MATERIAL_DISTANCE_LOD_FEATURE_UNAVAILABLE",
+                             bp + ".preferredFeatures",
+                             "POM requires PARALLAX_OCCLUSION")
+            if index == len(bands) - 1 and _is_num(transition) and transition != 0.0:
+                self.r.error("MATERIAL_DISTANCE_LOD_TRANSITION", bp + ".transitionMeters",
+                             "the last band must have a zero transition")
+            validated.append((end, transition, features))
+        for index, (left, right) in enumerate(zip(validated, validated[1:])):
+            if left is not None and right is not None:
+                if left[2] != right[2] and left[1] == 0.0:
+                    self.r.error(
+                        "MATERIAL_DISTANCE_LOD_TRANSITION",
+                        f"{p}.bands[{index}].transitionMeters",
+                        "must be positive when adjacent preferred feature sets differ",
+                    )
 
     # meshes --------------------------------------------------------------------------------------
     def check_meshes(self):
@@ -3582,13 +4399,44 @@ def validate_adm_resolved(data, asset_path, limits=DEFAULT_LIMITS):
                          f"external image does not match {mime}: {exc}")
 
     for i, texture in enumerate(doc.get("textures", []) or []):
-        if not isinstance(texture, dict) or "fallbackSource" not in texture:
+        if not isinstance(texture, dict):
             continue
         primary = image_dims.get(texture.get("source"))
-        fallback = image_dims.get(texture.get("fallbackSource"))
-        if primary and fallback and primary != fallback:
+        fallback_source = texture.get("fallbackSource")
+        fallback = image_dims.get(fallback_source)
+        if "fallbackSource" in texture and primary and fallback and primary != fallback:
             report.error("IMAGE_FALLBACK_SIZE", f"textures[{i}].fallbackSource",
                          f"fallback is {fallback[0]}x{fallback[1]}, primary is {primary[0]}x{primary[1]}")
+        role_extension = (texture.get("extensions") or {}).get(K.TEXTURE_ROLE_FALLBACK_EXT) \
+            if isinstance(texture.get("extensions"), dict) else None
+        role_entries = role_extension.get("fallbacks", []) if isinstance(role_extension, dict) else []
+        for fallback_index, entry in enumerate(role_entries):
+            if not isinstance(entry, dict) or entry.get("role") != "CORE_PBR_NORMAL":
+                continue
+            role_image_index = entry.get("source")
+            role_path = (f"textures[{i}].extensions.{K.TEXTURE_ROLE_FALLBACK_EXT}."
+                         f"fallbacks[{fallback_index}].source")
+            primary_info = gpu_info.get(texture.get("source"))
+            if primary_info is None or primary_info["kind"] != "BC5" or primary_info["srgb"]:
+                report.error("TEXTURE_ROLE_FALLBACK_PRIMARY", role_path,
+                             "CORE_PBR_NORMAL requires a BC5 UNORM GPU source")
+            if not _is_int(role_image_index) or role_image_index >= len(doc.get("images", []) or []):
+                continue
+            role_image = doc["images"][role_image_index]
+            if not isinstance(role_image, dict) or role_image.get("mimeType") != "image/png":
+                report.error("TEXTURE_ROLE_FALLBACK_IMAGE_TYPE", role_path,
+                             "CORE_PBR_NORMAL requires a lossless PNG fallback image")
+                continue
+            components = image_components.get(role_image_index)
+            if components is not None and components < 3:
+                report.error("TEXTURE_ROLE_FALLBACK_CHANNELS", role_path,
+                             "CORE_PBR_NORMAL fallback must contain at least three channels")
+            role_dims = image_dims.get(role_image_index)
+            primary_dims = image_dims.get(texture.get("source"))
+            if role_dims and primary_dims and role_dims != primary_dims:
+                report.error("TEXTURE_ROLE_FALLBACK_SIZE", role_path,
+                             f"fallback is {role_dims[0]}x{role_dims[1]}, primary is "
+                             f"{primary_dims[0]}x{primary_dims[1]}")
     textures = doc.get("textures", []) or []
     for mi, material in enumerate(doc.get("materials", []) or []):
         vertex = (material.get("extensions") or {}).get(K.VERTEX_CONTROL_EXT) \

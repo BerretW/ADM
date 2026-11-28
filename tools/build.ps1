@@ -424,6 +424,11 @@ try {
         @{ Name = "Terrain Control Map conformance"; Args = @(".\adm-standard\tools\test_terrain_control_maps.py") },
         @{ Name = "Terrain Macro Color conformance"; Args = @(".\adm-standard\tools\test_terrain_macro_color.py") },
         @{ Name = "Terrain Macro Normal conformance"; Args = @(".\adm-standard\tools\test_terrain_macro_normal.py") },
+        @{ Name = "Terrain layer Normal Strength conformance"; Args = @(".\adm-standard\tools\test_terrain_layer_normal_strength.py") },
+        @{ Name = "Terrain anti-tiling reference math"; Args = @(".\adm-standard\tools\test_terrain_anti_tiling.py") },
+        @{ Name = "Terrain stochastic-sampling reference math"; Args = @(".\adm-standard\tools\test_terrain_stochastic_sampling.py") },
+        @{ Name = "Terrain triplanar reference math"; Args = @(".\adm-standard\tools\test_terrain_triplanar.py") },
+        @{ Name = "Terrain detail-map reference math"; Args = @(".\adm-standard\tools\test_terrain_detail_maps.py") },
         @{ Name = "Independent conformance"; Args = @(".\adm-standard\tools\test_independent_conformance.py") },
         @{ Name = "Shader registry and development changes"; Args = @(
             ".\adm-standard\tools\build_shader_registry.py", "--check") },

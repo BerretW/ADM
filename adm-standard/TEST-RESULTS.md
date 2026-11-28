@@ -29,6 +29,31 @@ versions. Blender dependency-cycle and KTX2 native-decoder diagnostics remain;
 see [the support matrix](IMPLEMENTATION_SUPPORT_MATRIX.md) and
 [verification record](../.ai/TESTS.md) for limitations and details.
 
+## Current advanced-terrain contract checks
+
+- `test_material_displacement.py`: **2 vector tests passed** for signed meter
+  offsets, inversion, zero/maximum displacement, baked geometry, conservative
+  bounds, and subdivision counts.
+- `test_parallax_self_shadow.py`: **1 vector test passed** after separating
+  the material-height POM step bounds from the self-shadow light-ray bounds.
+- `test_material_distance_lod.py`: **1 vector test passed** for ordered band
+  selection, smoothstep transitions, and the final-range fallback.
+- ADM material math and draft-4 validation suites: **76 tests passed, 1
+  existing skip**. Required material displacement remains explicitly
+  unsupported by Blender; renderer geometry, baking, silhouette, tile/LOD
+  continuity, and collider-independence tests are still open. Distance LOD
+  remains advisory, with World Tile rendering and Blender Cycles crossfades
+  still unverified.
+- Standard container conformance: **25 checks passed**; the reference catalog
+  validates all eight categories. Changed Python modules compile, and
+  `git diff --check` passes.
+- Terrain stochastic sampling: **4 independent vector tests passed** for
+  signed-cell hash offsets, weighted taps, boundary continuity, derivatives,
+  variation blending, normalized normals, and invalid inputs. Blender material
+  math and draft-4 validation suites pass **76 tests with 1 existing skip**;
+  the reference catalog includes the new fixture and runner. World Tile and
+  Blender rendering remain unsupported and are not represented as conformant.
+
 ## Blender Tools 1.18.0 / `COLOR_1` v2 — local verification
 
 - CI-equivalent Python suite: **105 passed, 1 skipped**. The Windows symlink-permission test remains

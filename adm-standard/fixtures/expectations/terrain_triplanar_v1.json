@@ -1,0 +1,69 @@
+{
+  "reference": "terrain-triplanar-reference-v1",
+  "weights": [
+    {
+      "name": "oblique-normal",
+      "normal": [1.0, 2.0, 2.0],
+      "power": 4,
+      "expected": [0.030303030303030304, 0.48484848484848486, 0.48484848484848486]
+    },
+    {
+      "name": "zero-normal-fallback",
+      "normal": [0.0, 0.0, 0.0],
+      "power": 4,
+      "expected": [0.0, 1.0, 0.0]
+    }
+  ],
+  "coordinates": [
+    {
+      "name": "positive-axes",
+      "position": [3.0, 4.0, 5.0],
+      "normal": [1.0, 1.0, 1.0],
+      "scale": 2.0,
+      "offset": [0.25, -0.5],
+      "expected": [[-9.75, 7.5], [6.25, -10.5], [6.25, 7.5]]
+    },
+    {
+      "name": "negative-axes",
+      "position": [3.0, 4.0, 5.0],
+      "normal": [-1.0, -1.0, -1.0],
+      "scale": 1.0,
+      "offset": [0.0, 0.0],
+      "expected": [[5.0, 4.0], [3.0, 5.0], [-3.0, 4.0]]
+    }
+  ],
+  "derivatives": {
+    "positionDx": [1.0, 2.0, 3.0],
+    "positionDy": [-1.0, 0.5, 2.0],
+    "normal": [1.0, 1.0, 1.0],
+    "scale": 2.0,
+    "expected": [[[-6.0, 4.0], [-4.0, 1.0]],
+                 [[2.0, -6.0], [-2.0, -4.0]],
+                 [[2.0, 4.0], [-2.0, 1.0]]]
+  },
+  "colors": [
+    {
+      "name": "normalized-axis-blend",
+      "samples": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+      "normal": [1.0, 2.0, 2.0],
+      "power": 4,
+      "expected": [0.030303030303030304, 0.48484848484848486, 0.48484848484848486]
+    }
+  ],
+  "normals": [
+    {
+      "name": "positive-x-negative-y",
+      "samples": [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+      "normal": [1.0, -1.0, 0.0],
+      "power": 4,
+      "expected": [0.7071067811865475, -0.7071067811865475, 0.0]
+    },
+    {
+      "name": "horizontal-surface",
+      "samples": [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+      "normal": [0.0, 1.0, 0.0],
+      "power": 4,
+      "expected": [0.0, 1.0, 0.0]
+    }
+  ]
+}

@@ -263,6 +263,15 @@ class ModelImporter:
             if "_adm_macro_color_preview_fallback" in mat:
                 self.warn(f"MACRO_COLOR_PREVIEW_FALLBACK: material '{mat.name}': "
                           f"{mat['_adm_macro_color_preview_fallback']}; preview uses the S-axis wrap mode")
+            detail_maps_data = (m.get("extensions") or {}).get(K.TERRAIN_DETAIL_MAPS_EXT)
+            if detail_maps_data is not None and any(
+                    getattr(layer, f"{role}_image") is None
+                    for layer, raw_layer in zip(mat.adm.terrain_detail_layers,
+                                                detail_maps_data["layerMaps"])
+                    for role in ("albedo", "normal", "roughness")
+                    if role in raw_layer):
+                self.warn(f"TERRAIN_DETAIL_MAP_IMAGE_MISSING: material '{mat.name}' retains the required "
+                          "Detail Maps data but previews only the available maps")
             if "adm_incomplete_textures" in mat:
                 for image_index in mat["adm_incomplete_textures"]:
                     try:

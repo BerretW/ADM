@@ -48,6 +48,7 @@ assert {"color1_g_color", "color1_b_color"} <= edge_wear_params
 layered_height_profiles = {
     ("adm.terrain.four_layer", "1.1.0"): 4,
     ("adm.terrain.four_layer", "2.1.0"): 4,
+    ("adm.terrain.four_layer", "2.2.0"): 4,
     ("adm.surface.two_layer", "1.1.0"): 2,
     ("adm.pbr.layered", "2.1.0"): 4,
 }
@@ -70,9 +71,18 @@ for key, layer_count in layered_height_profiles.items():
             "height_texture", "height_channel", "height_invert", "height_scale",
             "height_bias", "parallax_scale",
         )} <= set(parameters)
-    old_key = (key[0], "1.0.0" if key[1] == "1.1.0" else "2.0.0")
+    old_version = {
+        "1.1.0": "1.0.0",
+        "2.1.0": "2.0.0",
+        "2.2.0": "2.1.0",
+    }[key[1]]
+    old_key = (key[0], old_version)
     old_parameters = {parameter["name"] for parameter in K.OFFICIAL_SHADERS[old_key]}
-    assert "height_blend_enabled" not in old_parameters
+    if key[1] == K.SHADER_PROFILE_LAYERED_HEIGHT_V3:
+        assert "height_blend_enabled" in old_parameters
+        assert key in K.TERRAIN_BLEND_SOFTNESS_PROFILES
+    else:
+        assert "height_blend_enabled" not in old_parameters
 
 for entry in entries:
     relative_path = entry["contract"].split("#", 1)[0]

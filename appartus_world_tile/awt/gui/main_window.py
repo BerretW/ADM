@@ -21,7 +21,7 @@ from ..adm_export import Cancelled as ExportCancelled
 from ..adm_export import ExportSettings, changed_tiles, export_tiles, rules_outdated
 from ..heightmap import Heightmap, load_heightmap, preview
 from ..material import (IMAGE_FILTER, PAINT_AUTO, Band, MacroColorSettings, MacroNormalSettings,
-                        TerrainMaterial)
+                        TerrainAntiTilingSettings, TerrainMaterial, TerrainTriplanarSettings)
 from ..pipeline import (BuildParams, Cancelled, build, estimate_memory, fit_material, height_transform, hillshade,
                         load_manifest, tile_grid)
 from ..project import PROJECT_EXTENSION, PROJECT_FILTER, Project, load_project
@@ -459,7 +459,9 @@ class MainWindow(QMainWindow):
         self.control_map_resolution.setSingleStep(128)
         self.control_map_resolution.setSpecialValueText("Off")
         self.control_map_resolution.setToolTip(
-            "Use a density-independent source-rule map or an assigned external RGBA mask. "
+            "Pixels per tile. Export creates one shared world-space Control Map per stable "
+            "four-surface palette. Tiles using that palette share the same image. Each image is "
+            "limited to 4096 pixels per side. "
             "This is opt-in and requires a four-layer terrain shader profile.")
         self.external_control_map_path = QLineEdit()
         self.external_control_map_path.setPlaceholderText("Optional RGBA image spanning the full heightmap")
@@ -468,6 +470,22 @@ class MainWindow(QMainWindow):
         self.external_control_map_channels = [QComboBox() for _ in range(4)]
         for channel, combo in zip("RGBA", self.external_control_map_channels):
             combo.setToolTip(f"Stable terrain surface ID assigned to the {channel} mask channel")
+        self.anti_tiling_enabled = QCheckBox("Enable in preview")
+        self.anti_tiling_enabled.setToolTip(
+            "Preview-only: ADM export does not emit ADM_terrain_anti_tiling_v1 yet.")
+        self.anti_tiling_seed = _spin(0, 4_294_967_295, 0, 1, 0)
+        self.anti_tiling_cell_size = _spin(0.000001, 1_000_000, 1.0, 0.1, 6)
+        self.triplanar_enabled = QCheckBox("Enable in preview")
+        self.triplanar_enabled.setToolTip(
+            "Preview-only: ADM export and Blender do not support ADM_terrain_triplanar_v1 yet. "
+            "Triplanar cannot be combined with preview anti-tiling.")
+        self.triplanar_scale = _spin(0.000001, 1_000_000, 1.0, 0.01, 6)
+        self.triplanar_blend_power = QSpinBox()
+        self.triplanar_blend_power.setRange(1, 16)
+        self.triplanar_blend_power.setValue(4)
+        self.triplanar_offset = [
+            _spin(-1_000_000_000, 1_000_000_000, 0.0, 0.1, 4) for _ in range(2)
+        ]
         self.macro_color_path = QLineEdit()
         self.macro_color_path.setPlaceholderText("Optional RGB/RGBA Macro Color image")
         self.browse_macro_color = QPushButton("…")
@@ -624,6 +642,26 @@ class MainWindow(QMainWindow):
         form.addRow("Folder", row)
         form.addRow("LOD 1 from", self.lod_distance)
         form.addRow("Control Map", self.control_map_resolution)
+        form.addRow("Anti-tiling", self.anti_tiling_enabled)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Seed"))
+        row.addWidget(self.anti_tiling_seed)
+        row.addWidget(QLabel("Cell size"))
+        row.addWidget(self.anti_tiling_cell_size)
+        form.addRow("Anti-tiling settings", row)
+        form.addRow("Triplanar", self.triplanar_enabled)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Scale"))
+        row.addWidget(self.triplanar_scale)
+        row.addWidget(QLabel("Blend power"))
+        row.addWidget(self.triplanar_blend_power)
+        form.addRow("Triplanar settings", row)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Offset X"))
+        row.addWidget(self.triplanar_offset[0])
+        row.addWidget(QLabel("Offset Y"))
+        row.addWidget(self.triplanar_offset[1])
+        form.addRow("Triplanar offset", row)
         row = QHBoxLayout()
         row.addWidget(self.external_control_map_path)
         row.addWidget(self.browse_external_control_map)
@@ -923,12 +961,30 @@ class MainWindow(QMainWindow):
             signal.connect(self._material_changed)
             signal.connect(self._schedule_check)
         self.macro_normal_projection.currentIndexChanged.connect(self._update_macro_normal_origin_enabled)
+        self.anti_tiling_enabled.toggled.connect(self._mark_dirty)
+        self.anti_tiling_enabled.toggled.connect(self._material_changed)
+        self.anti_tiling_seed.valueChanged.connect(self._mark_dirty)
+        self.anti_tiling_seed.valueChanged.connect(self._material_changed)
+        self.anti_tiling_cell_size.valueChanged.connect(self._mark_dirty)
+        self.anti_tiling_cell_size.valueChanged.connect(self._material_changed)
+        self.anti_tiling_enabled.toggled.connect(self._update_anti_tiling_enabled)
+        self._update_anti_tiling_enabled()
+        triplanar_signals = [self.triplanar_enabled.toggled, self.triplanar_scale.valueChanged,
+                             self.triplanar_blend_power.valueChanged]
+        triplanar_signals.extend(box.valueChanged for box in self.triplanar_offset)
+        for signal in triplanar_signals:
+            signal.connect(self._mark_dirty)
+            signal.connect(self._material_changed)
+        self.triplanar_enabled.toggled.connect(self._update_triplanar_enabled)
+        self._update_triplanar_enabled()
 
         # Anything stored in the project marks it modified; the tile selection does not.
         for box in (self.spacing, self.height_min, self.height_max, self.threads, self.texture_error,
                     self.texture_detail, self.collision_error, self.collision_boundary_edge,
                     self.collision_triangles, self.lod_distance, self.control_map_resolution):
             box.valueChanged.connect(self._mark_dirty)
+        for box in (self.collision_error, self.collision_boundary_edge, self.collision_triangles):
+            box.valueChanged.connect(self._update_rebuild_note)
         for box in (self.remap, self.embed, self.validate, self.convert_gpu_sources):
             box.toggled.connect(self._mark_dirty)
         self._update_macro_origin_enabled()
@@ -989,7 +1045,58 @@ class MainWindow(QMainWindow):
             offset=[box.value() for box in self.macro_normal_offset],
             origin=[box.value() for box in self.macro_normal_origin],
         )
+        material.anti_tiling = TerrainAntiTilingSettings(
+            enabled=self.anti_tiling_enabled.isChecked(),
+            seed=int(self.anti_tiling_seed.value()),
+            cell_size=self.anti_tiling_cell_size.value(),
+        )
+        material.triplanar = TerrainTriplanarSettings(
+            enabled=self.triplanar_enabled.isChecked(),
+            scale=self.triplanar_scale.value(),
+            blend_power=self.triplanar_blend_power.value(),
+            offset=[box.value() for box in self.triplanar_offset],
+        )
         return material
+
+    def _refresh_anti_tiling_widgets(self, material: TerrainMaterial) -> None:
+        settings = material.anti_tiling
+        self.anti_tiling_enabled.blockSignals(True)
+        self.anti_tiling_seed.blockSignals(True)
+        self.anti_tiling_cell_size.blockSignals(True)
+        self.anti_tiling_enabled.setChecked(settings.enabled)
+        self.anti_tiling_seed.setValue(settings.seed)
+        self.anti_tiling_cell_size.setValue(settings.cell_size)
+        self.anti_tiling_enabled.blockSignals(False)
+        self.anti_tiling_seed.blockSignals(False)
+        self.anti_tiling_cell_size.blockSignals(False)
+        self._update_anti_tiling_enabled()
+
+    def _update_anti_tiling_enabled(self, *_args) -> None:
+        enabled = self.anti_tiling_enabled.isChecked()
+        self.anti_tiling_seed.setEnabled(enabled)
+        self.anti_tiling_cell_size.setEnabled(enabled)
+
+    def _refresh_triplanar_widgets(self, material: TerrainMaterial) -> None:
+        settings = material.triplanar
+        controls = [self.triplanar_enabled, self.triplanar_scale,
+                    self.triplanar_blend_power, *self.triplanar_offset]
+        for control in controls:
+            control.blockSignals(True)
+        self.triplanar_enabled.setChecked(settings.enabled)
+        self.triplanar_scale.setValue(settings.scale)
+        self.triplanar_blend_power.setValue(settings.blend_power)
+        for box, value in zip(self.triplanar_offset, settings.offset):
+            box.setValue(value)
+        for control in controls:
+            control.blockSignals(False)
+        self._update_triplanar_enabled()
+
+    def _update_triplanar_enabled(self, *_args) -> None:
+        enabled = self.triplanar_enabled.isChecked()
+        self.triplanar_scale.setEnabled(enabled)
+        self.triplanar_blend_power.setEnabled(enabled)
+        for box in self.triplanar_offset:
+            box.setEnabled(enabled)
 
     def _refresh_macro_color_widgets(self, material: TerrainMaterial) -> None:
         macro = material.macro_color
@@ -1490,10 +1597,28 @@ class MainWindow(QMainWindow):
             lines.insert(0, self._field_error)
         self.material_panel.set_warnings(lines)
 
-    def _update_rebuild_note(self) -> None:
+    def _update_rebuild_note(self, *_args) -> None:
+        notes = []
         if self.manifest is not None and rules_outdated(self.manifest, self._material()):
-            self.rebuild_note.setText("Biomes, paint, roads or the surface list changed since these tiles were built. "
-                                      "Rebuild to update the vertex layers before exporting.")
+            notes.append("Biomes, paint, roads or the surface list changed since these tiles were built. "
+                         "Rebuild to update the vertex layers before exporting.")
+        if self.manifest is not None:
+            built = self.manifest.get("params", {})
+            defaults = {
+                "collision_max_error_m": 0.0,
+                "collision_boundary_max_edge_m": 4.0,
+                "collision_max_triangles_per_tile": 262144,
+            }
+            current = {
+                "collision_max_error_m": self.collision_error.value(),
+                "collision_boundary_max_edge_m": self.collision_boundary_edge.value(),
+                "collision_max_triangles_per_tile": self.collision_triangles.value(),
+            }
+            if isinstance(built, dict) and any(
+                    built.get(key, defaults[key]) != value for key, value in current.items()):
+                notes.append("Collision settings changed since these tiles were built. Rebuild before exporting.")
+        if notes:
+            self.rebuild_note.setText("\n".join(notes))
             self.rebuild_note.show()
         else:
             self.rebuild_note.hide()
@@ -1520,11 +1645,20 @@ class MainWindow(QMainWindow):
             return
         scale, offset = self._transform()
         heights = preview(self.hm.data, 512) * scale + offset
-        wizard = TerrainSetupWizard(self._material(), heights, self)
+        wizard = TerrainSetupWizard(
+            self._material(), heights, self,
+            collision_max_error_m=self.collision_error.value(),
+            collision_boundary_max_edge_m=self.collision_boundary_edge.value(),
+            collision_max_triangles_per_tile=self.collision_triangles.value())
         if wizard.exec() != wizard.DialogCode.Accepted:
             return
+        (collision_error, boundary_edge, max_triangles) = wizard.collision_settings()
+        self.collision_error.setValue(collision_error)
+        self.collision_boundary_edge.setValue(boundary_edge)
+        self.collision_triangles.setValue(max_triangles)
         self.material_panel.set_material(wizard.material())
         self.material_panel.changed.emit()
+        self._update_rebuild_note()
 
     def _save_terrain_preset(self) -> None:
         name, accepted = QInputDialog.getText(self, "Save terrain preset", "Preset name:")
@@ -2262,6 +2396,8 @@ class MainWindow(QMainWindow):
         self._refresh_external_control_map_channels(project.material)
         self._refresh_macro_color_widgets(project.material)
         self._refresh_macro_normal_widgets(project.material)
+        self._refresh_anti_tiling_widgets(project.material)
+        self._refresh_triplanar_widgets(project.material)
         self._material_changed()
         self.export_dir.setText(export.out_dir)
         self.lod_distance.setValue(export.lod_distance_m)

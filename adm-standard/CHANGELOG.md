@@ -2,12 +2,22 @@
 
 ## Unreleased
 
+### Added
+
+- Defined `ADM_terrain_stochastic_sampling_v1` with deterministic translation-only cell
+  offsets, smooth four-tap blending, per-tap derivatives, normalized tangent normals,
+  reference vectors, and Blender required-extension validation. Renderer support remains open.
+
 ### Changed
 
+- Defined default GPU source-byte and mip preservation, lossless scalar packing rules,
+  renderer-local texture-array constraints, and explicit resource-budget diagnostics in §8.8.
 - World Tile's material and detailed-terrain previews render per-layer parallax and POM with the
   VTK shader pipeline. The implementation support matrix describes texture-unit and palette limits.
 - World Tile packs equal-size scalar preview maps into float channels without resampling and
   exposes the exported `COLOR_1` palette channels in the 3D view.
+- World Tile's decoded-texture budget counts every allocation in a preview, including callers
+  that do not share a texture cache.
 - World Tile can opt in to upgrading a legacy terrain shader when advanced settings are used;
   it announces the upgrade and leaves unsupported shader data unchanged.
 - World Tile preserves multichannel 16-bit data PNGs and converts supported 16-bit
@@ -29,8 +39,8 @@
   on import and export.
 - Blender generates tangents for active layered parallax without a core normal map. When tangent
   effects use different UV sets, it warns that readers must derive additional tangent frames.
-- Blender exports a reconstructed RGB PBR normal when a shader parameter also retains the
-  same BC5 source. Standalone core-PBR BC5 normals retain their two-channel fallback.
+- Blender preserves BC5 primary bytes and exports a separate reconstructed RGB core-PBR normal
+  fallback through `ADM_texture_role_fallback_v1`; layered shader references keep using BC5.
 - Blender's automatic GPU export retains 16-bit PNG data when R16 cannot represent all
   source channels, rather than automatically quantizing the primary texture to eight bits.
 - Blender exports core normal-map tangents using the map's selected UV set, including UV 1.
@@ -49,6 +59,35 @@
 
 ### Added
 
+- Added `ADM_texture_role_fallback_v1@1.0.0` so a BC5 texture can retain its
+  original GPU bytes and two-channel generic fallback while supplying a
+  reconstructed RGB image for core PBR normal use. Blender preserves the
+  sampler, UV set, normal strength, and layered shader references.
+- Added advisory `ADM_material_distance_lod_v1@1.0.0` with ordered distance
+  bands, registered feature preferences, smooth transitions, and independent
+  renderer quality policy. Reference math, structural validation, and
+  independent vectors are present; renderer transitions remain unverified.
+- Added normative `ADM_material_displacement_v1@1.0.0` with signed
+  meter-scaled offsets, maximum displacement, baked-geometry protection,
+  conservative bounds, subdivision limits, LOD recomputation, and tile-seam
+  requirements. Reference math, structural validation, and independent
+  vectors are present; geometry renderer support remains unimplemented.
+- Added normative `ADM_parallax_self_shadow_v1@1.0.0` for bounded height-field
+  visibility from POM intersections toward individual direct lights. Reference
+  math, structural validation, and independent vectors are present; renderer
+  support remains unimplemented and required data is rejected by Blender.
+- Added optional `ADM_terrain_layer_porosity_v1@1.0.0` metadata for ordered,
+  dimensionless per-layer porosity values. World Tile and Blender author,
+  persist, import, and export the descriptor; it has no rendering,
+  moisture-response, or physical-collision effect.
+- Added normative `ADM_terrain_layer_blend_softness_v1@1.0.0` for
+  per-layer transitions after height blending, with a registered
+  `adm.terrain.four_layer@2.2.0` profile, stable reference math, independent
+  vectors, and validation. World Tile and Blender author, persist, export, and
+  render the setting; direct cross-reader pixel parity remains open.
+- Added normative `ADM_terrain_layer_normal_strength_v1@1.0.0` data for
+  per-layer tangent-normal strength, with independent reference vectors and
+  validation. Renderer authoring and rendering remain unsupported.
 - Added normative `ADM_terrain_macro_color_v1@1.0.0` shared/local projection,
   sRGB sampling, per-layer influence, blend equations, and independent
   reference vectors. World Tile and Blender renderer support remains
@@ -60,6 +99,19 @@
 - Added normative `ADM_terrain_control_map_v1@1.0.0` weight modes, linear
   sampling, stable layer identity, world-planar coordinates, and deterministic
   reference vectors. Renderer and authoring support remains partial.
+- Added normative `ADM_terrain_anti_tiling_v1@1.0.0` cell hashing, four-tap
+  blending, per-tap derivatives, tangent-normal transforms, validation, and
+  independent vectors. World Tile and Blender do not render this extension.
+- Added independent terrain triplanar weight, coordinate, derivative, color,
+  and normal reference math plus normative `ADM_terrain_triplanar_v1@1.0.0`
+  projection and normal-transform rules. World Tile and Blender renderer
+  support remains unimplemented.
+- Added normative `ADM_terrain_detail_maps_v1@1.0.0` per-layer albedo,
+  tangent-normal and roughness maps with linear-space blend equations,
+  smooth camera-distance fade, mip-generation rules, independent vectors,
+  and structural/texture-role validation. World Tile and Blender now author,
+  import/export, and render the tested map roles. Exact mip/filter response,
+  full-footprint tiled gutters, and filtered cross-reader parity remain open.
 - Added `ADM_physical_surface_types_v1` with a machine-readable type, subtype and tag registry.
   Blender preserves custom IDs and unknown types while keeping the existing friction,
   restitution and per-face assignment contracts unchanged. Documented reference lookup precedence

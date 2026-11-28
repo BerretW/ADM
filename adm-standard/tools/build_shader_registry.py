@@ -13,6 +13,9 @@ contracts = {
     (K.SHADER_CORE[0], K.SHADER_PROFILE_EDGE_WEAR): "ADM_shader_vertex_masks_v2_1.md",
 }
 contracts.update({key: "ADM_layered_height_profiles_v1.md" for key in K.SHADER_LAYERED_HEIGHT_COUNTS})
+contracts[(K.SHADER_TERRAIN_4[0], K.SHADER_PROFILE_LAYERED_HEIGHT_V3)] = (
+    "../extensions/ADM_terrain_layer_blend_softness_v1.md"
+)
 for key in K.OFFICIAL_SHADERS:
     if key not in contracts:
         contracts[key] = "ADM_shader_vertex_masks_v2.md" if key[1] == K.SHADER_PROFILE_V2 \

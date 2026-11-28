@@ -39,7 +39,7 @@ from .texturing import (compile_rules, load_external_control_map, rasterize_cont
 
 INDEX_NAME = "world.json"
 INDEX_FORMAT = "apparatus-world-tile-export"
-INDEX_VERSION = 9
+INDEX_VERSION = 10
 TEXTURE_DIR = "textures"
 GENERATOR = f"Apparatus World Tile {__version__} (ADM 1.0)"
 MODES = ("changed", "selected", "all")
@@ -48,6 +48,8 @@ GPU_EXPORT_ENCODINGS = ("AUTO", "BC7", "RGBA8")
 PALETTE_CONFLICT_POLICIES = ("STRICT", "APPROXIMATE")
 PRESENT = 2  # a surface counts for a triangle when one corner weighs more than 2/255
 MAX_PALETTE_CONFLICT_DETAILS = 20
+_SIDECAR_LOCK = threading.Lock()
+_CONTROL_MAP_CACHE_LOCK = threading.Lock()
 
 Progress = Callable[[float, str], None]
 
@@ -181,6 +183,33 @@ def _tile_source_bounds(manifest: dict, tile: dict, shape: tuple[int, int]) -> t
     return x0, y0, min(width - 1, x0 + tile_cells), min(height - 1, y0 + tile_cells)
 
 
+def _control_map_image_size(manifest: dict, resolution_per_tile: int) -> tuple[int, int]:
+    tiles_x, tiles_y = manifest.get("tiles_x"), manifest.get("tiles_y")
+    if (type(tiles_x) is not int or type(tiles_y) is not int
+            or tiles_x < 1 or tiles_y < 1):
+        raise ValueError("Control Map export requires positive integer terrain tile counts")
+    width, height = resolution_per_tile * tiles_x, resolution_per_tile * tiles_y
+    if width > 4096 or height > 4096 or width * height > 16_777_216:
+        raise ValueError(
+            f"Shared Control Map would be {width}x{height}; the maximum is 4096 pixels per side "
+            "and 16,777,216 pixels. Reduce the per-tile resolution.")
+    return width, height
+
+
+def _control_map_world_mapping(manifest: dict) -> tuple[list[float], list[float]]:
+    bounds = manifest.get("bounds_m")
+    if (not isinstance(bounds, list) or len(bounds) != 4
+            or not np.isfinite(bounds).all()
+            or bounds[2] <= bounds[0] or bounds[3] <= bounds[1]):
+        raise ValueError("Control Map export requires finite, positive terrain world bounds")
+    origin = [float(bounds[0]), -float(bounds[3])]
+    scale = [1.0 / (float(bounds[2]) - float(bounds[0])),
+             1.0 / (float(bounds[3]) - float(bounds[1]))]
+    if max(map(abs, origin)) > 1e9 or max(scale) > 1e6:
+        raise ValueError("Terrain world bounds exceed the Control Map coordinate limits")
+    return origin, scale
+
+
 def _control_map_source_fingerprint(source: dict) -> str:
     height_digest = sample_digest(source["heightmap"])
     if "external_mask" not in source:
@@ -273,20 +302,22 @@ def prepare_adm_texture(path: str, role: str, gpu_container: str = "DDS",
     from PIL import Image
     from adm_blender.core import gputex
 
-    color_role = role in ("albedo", "macro_color")
+    color_role = role in ("albedo", "macro_color", "detail_albedo")
     compression = {
         "albedo": "AUTO", "macro_color": "AUTO", "macro_normal": "BC5",
-        "normal": "RGBA8", "data": "BC3",
+        "normal": "RGBA8", "data": "BC3", "detail_albedo": "AUTO",
+        "detail_normal": "BC5", "detail_roughness": "R8",
     }.get(role)
     if compression is None:
         raise ValueError(f"Unknown texture role {role!r}")
     if gpu_container not in GPU_CONTAINERS or gpu_encoding not in GPU_ENCODINGS:
         raise ValueError("Unsupported GPU container or encoding")
-    if gpu_encoding == "BC5" and role not in ("normal", "macro_normal"):
+    if gpu_encoding == "BC5" and role not in ("normal", "macro_normal", "detail_normal"):
         raise ValueError("BC5 encoding is available only for normal maps")
     if gpu_encoding in SCALAR_GPU_ENCODINGS and (
-            role != "data" or type(selected_channel) is not int or selected_channel not in (0, 1, 2, 3)):
-        raise ValueError("Scalar GPU encoding requires a data map and a selected channel")
+            role not in ("data", "detail_roughness") or type(selected_channel) is not int
+            or selected_channel not in (0, 1, 2, 3)):
+        raise ValueError("Scalar GPU encoding requires a data or detail-roughness map and a channel")
     if not isinstance(convert_gpu_sources, bool):
         raise ValueError("GPU source conversion setting must be true or false")
     gpu_mime = gputex.MIME_DDS if gpu_container == "DDS" else gputex.MIME_KTX2
@@ -316,7 +347,8 @@ def prepare_adm_texture(path: str, role: str, gpu_container: str = "DDS",
     if source_info and source_info["width"] * source_info["height"] > MAX_TEXTURE_PIXELS:
         raise ValueError(f"Texture dimensions exceed the {MAX_TEXTURE_PIXELS:,}-pixel limit")
 
-    if source_info and source_info["kind"] in ("R8", "R16", "BC4") and role == "data" and not convert_gpu_sources:
+    if (source_info and source_info["kind"] in ("R8", "R16", "BC4")
+            and role in ("data", "detail_roughness") and not convert_gpu_sources):
         values, _ = gputex.decode_scalar(source_bytes, source_mime, strict=True)
         fallback = _png_scalar_image(values, name)
         primary = PreparedImage(source_bytes, source_mime, hashlib.sha256(source_bytes).hexdigest(),
@@ -330,10 +362,12 @@ def prepare_adm_texture(path: str, role: str, gpu_container: str = "DDS",
         rgba = gputex.decode(source_bytes, source_mime, strict=True)[0]
         fallback = _png_image(rgba, name)
         pbr_normal = None
-        if source_info["kind"] == "BC5" and role in ("normal", "macro_normal"):
+        if source_info["kind"] == "BC5" and role in ("normal", "macro_normal", "detail_normal"):
             normal = gputex.reconstruct_bc5_normal(rgba.astype(np.float32) / 255.0)
             pbr_normal = _png_image(np.rint(normal * 255.0).astype(np.uint8), name + "_pbr_normal")
         if role == "macro_normal" and pbr_normal is not None:
+            fallback = pbr_normal
+        if role == "detail_normal" and pbr_normal is not None:
             fallback = pbr_normal
         primary = PreparedImage(source_bytes, source_mime, hashlib.sha256(source_bytes).hexdigest(),
                                 source_info["width"], source_info["height"], name)
@@ -344,7 +378,7 @@ def prepare_adm_texture(path: str, role: str, gpu_container: str = "DDS",
         if gpu_encoding in SCALAR_GPU_ENCODINGS and source_info["kind"] != "R16":
             rgba = gputex.decode(source_bytes, source_mime, strict=True)[0]
             return _selected_scalar_texture(rgba, selected_channel, gpu_encoding, gpu_mime, name, True)
-        if source_info["kind"] in ("R8", "R16", "BC4") and role == "data":
+        if source_info["kind"] in ("R8", "R16", "BC4") and role in ("data", "detail_roughness"):
             scalar, _ = gputex.decode_scalar(source_bytes, source_mime, strict=True)
             fallback = _png_scalar_image(scalar, name)
             if scalar.dtype == np.uint16:
@@ -357,7 +391,7 @@ def prepare_adm_texture(path: str, role: str, gpu_container: str = "DDS",
         else:
             rgba = gputex.decode(source_bytes, source_mime, strict=True)[0]
             fallback = _png_image(rgba, name)
-            if source_info["kind"] == "BC5" and role in ("normal", "macro_normal"):
+            if source_info["kind"] == "BC5" and role in ("normal", "macro_normal", "detail_normal"):
                 normal = gputex.reconstruct_bc5_normal(rgba.astype(np.float32) / 255.0)
                 pbr_normal = _png_image(np.rint(normal * 255.0).astype(np.uint8), name + "_pbr_normal")
             blob, _kind = gputex.encode(rgba, gpu_mime, compression, srgb=color_role, mipmaps=True)
@@ -366,6 +400,8 @@ def prepare_adm_texture(path: str, role: str, gpu_container: str = "DDS",
         if compression == "BC5":
             fallback, pbr_normal = _bc5_fallbacks(blob, gpu_mime, name)
         if role == "macro_normal" and pbr_normal is not None:
+            fallback = pbr_normal
+        if role == "detail_normal" and pbr_normal is not None:
             fallback = pbr_normal
         return PreparedTexture(primary, fallback, pbr_normal=pbr_normal, reencoded_source=True)
 
@@ -382,9 +418,9 @@ def prepare_adm_texture(path: str, role: str, gpu_container: str = "DDS",
     with Image.open(io.BytesIO(decoded.data)) as image:
         image.load()
         scalar16 = np.asarray(image)
-        if role == "data" and scalar16.ndim == 2 and scalar16.dtype == np.uint16:
+        if role in ("data", "detail_roughness") and scalar16.ndim == 2 and scalar16.dtype == np.uint16:
             blob, _kind = gputex.encode_scalar(scalar16, gpu_mime, "R16", mipmaps=True)
-            fallback = _png_scalar_image(scalar16, decoded.name)
+            fallback = decoded if role == "detail_roughness" else _png_scalar_image(scalar16, decoded.name)
             primary = PreparedImage(blob, gpu_mime, hashlib.sha256(blob).hexdigest(),
                                     scalar16.shape[1], scalar16.shape[0], decoded.name)
             return PreparedTexture(primary, fallback, grayscale_source=True)
@@ -399,6 +435,8 @@ def prepare_adm_texture(path: str, role: str, gpu_container: str = "DDS",
             rgba[..., 3] = 255
         else:
             rgba = np.asarray(image.convert("RGBA"), dtype=np.uint8)
+    if role == "detail_roughness":
+        return _selected_scalar_texture(rgba, 0, compression, gpu_mime, name)
     if gpu_encoding in SCALAR_GPU_ENCODINGS:
         return _selected_scalar_texture(rgba, selected_channel, gpu_encoding, gpu_mime, name)
     fallback = decoded if decoded.mime == "image/png" else _png_image(rgba, decoded.name)
@@ -408,6 +446,8 @@ def prepare_adm_texture(path: str, role: str, gpu_container: str = "DDS",
     if compression == "BC5":
         fallback, pbr_normal = _bc5_fallbacks(blob, gpu_mime, name)
         if role == "macro_normal":
+            fallback = pbr_normal
+        if role == "detail_normal":
             fallback = pbr_normal
         return PreparedTexture(primary, fallback, pbr_normal=pbr_normal)
     return PreparedTexture(primary, fallback)
@@ -1137,16 +1177,29 @@ def _texture_uri(prepared) -> str:
 def _write_sidecar(out_dir: str, uri: str, data: bytes) -> None:
     target = os.path.join(out_dir, *uri.split("/"))
     os.makedirs(os.path.dirname(target), exist_ok=True)
-    try:
-        with open(target, "xb") as handle:
-            handle.write(data)
-    except FileExistsError:
-        with open(target, "rb") as handle:
-            if handle.read() != data:
-                raise ValueError(f"{uri} already exists with different content") from None
+    with _SIDECAR_LOCK:
+        try:
+            with open(target, "xb") as handle:
+                handle.write(data)
+        except FileExistsError:
+            with open(target, "rb") as handle:
+                if handle.read() != data:
+                    raise ValueError(f"{uri} already exists with different content") from None
 
 
 def _texture_key(surface: Surface, name: str, default_encoding: str) -> tuple[str, str, str, int | None]:
+    if name.startswith("detail_"):
+        detail_name = name.removeprefix("detail_")
+        role = name
+        path = getattr(surface.detail_maps, detail_name)
+        default = {
+            "detail_albedo": default_encoding,
+            "detail_normal": "BC5",
+            "detail_roughness": "R8",
+        }[name]
+        return path, role, surface.gpu_encodings.get(name, default), (
+            0 if name == "detail_roughness" else None
+        )
     encoding = surface.gpu_encodings.get(name, default_encoding)
     if name in ("metallic", "roughness", "ao", "height"):
         slot = getattr(surface, f"{name}_map")
@@ -1159,7 +1212,8 @@ def _texture_key(surface: Surface, name: str, default_encoding: str) -> tuple[st
 
 
 def _surface_texture_slots(surface: Surface, default_encoding: str):
-    for name in ("albedo", "metallic", "roughness", "normal", "ao", "height", "emission"):
+    for name in ("albedo", "metallic", "roughness", "normal", "ao", "height", "emission",
+                 "detail_albedo", "detail_normal", "detail_roughness"):
         key = _texture_key(surface, name, default_encoding)
         if key[0]:
             yield key
@@ -1222,7 +1276,8 @@ def build_tile_document(manifest: dict, tile: dict, material: TerrainMaterial, s
                         texture_assets: dict[tuple[str, str, str, int | None], PreparedTexture],
                         texture_uris: dict[tuple[str, str, str, int | None], tuple[str, str | None]],
                         control_map_source: dict | None = None,
-                        shared_boundary_masks: dict[tuple[int, int], np.uint64] | None = None
+                        shared_boundary_masks: dict[tuple[int, int], np.uint64] | None = None,
+                        control_map_dimensions: tuple[int, int] | None = None
                         ) -> tuple[dict, object, dict]:
     """Return ``(doc, chunks, stats)``; ``doc`` and ``chunks`` are ready for ``write_container``.
 
@@ -1234,6 +1289,12 @@ def build_tile_document(manifest: dict, tile: dict, material: TerrainMaterial, s
         raise ValueError("Advanced terrain settings require the explicit terrain shader version 2.1.0.")
     if settings.control_map_resolution and control_map_source is None:
         raise ValueError("Control Map export requires a prepared source heightmap and surface rules")
+    if control_map_source is not None:
+        control_map_dimensions = control_map_dimensions or _control_map_image_size(
+            manifest, settings.control_map_resolution)
+        control_map_origin, control_map_scale = _control_map_world_mapping(manifest)
+    else:
+        control_map_origin, control_map_scale = None, None
     build_dir = manifest["_dir"]
     b = buffers.BinBuilder()
     tile_size = float(manifest["tile_size_m"])
@@ -1264,10 +1325,11 @@ def build_tile_document(manifest: dict, tile: dict, material: TerrainMaterial, s
         sets = [external_mask]
         assign = {int(mask): 0 for mask in assign}
     if control_map_source is not None:
-        palette_pixels = len(sets) * settings.control_map_resolution ** 2
+        palette_pixels = len(sets) * control_map_dimensions[0] * control_map_dimensions[1]
         if palette_pixels > 16_777_216:
-            raise ValueError(f"{tile['id']}: Control Maps for {len(sets)} palettes at "
-                             f"{settings.control_map_resolution}px exceed the per-tile pixel limit")
+            raise ValueError(f"{tile['id']}: Shared Control Maps for {len(sets)} palettes at "
+                             f"{control_map_dimensions[0]}x{control_map_dimensions[1]} exceed the "
+                             "16,777,216-pixel per-tile limit")
     face_palettes_by_lod = [
         np.fromiter((sets[assign[int(mask)]] for mask in masks), dtype=np.uint64, count=len(masks))
         for _vertices, _faces, masks, _conflicts, _weights in lods
@@ -1301,7 +1363,7 @@ def build_tile_document(manifest: dict, tile: dict, material: TerrainMaterial, s
                          "surfaces. Choose the explicit Approximate palette policy to export with "
                          "measurable weight reduction.")
     used = sorted({i for s in sets for i in _slots(s)})
-    advanced = material.terrain_shader_version == "2.1.0"
+    advanced = material.terrain_shader_version in ("2.1.0", "2.2.0")
     tangents = any(
         surfaces[i].normal
         or (advanced and material.parallax_mode != "NONE" and surfaces[i].height_map.path
@@ -1367,22 +1429,30 @@ def build_tile_document(manifest: dict, tile: dict, material: TerrainMaterial, s
     def control_map_texture_index(palette_index: int, slots: list[int]) -> int:
         if control_map_source is None:
             raise ValueError("Control Map source was not prepared")
-        bounds = _tile_source_bounds(manifest, tile, control_map_source["heightmap"].shape)
-        output_size = (settings.control_map_resolution, settings.control_map_resolution)
-        if "external_mask" in control_map_source:
-            target_ids = tuple(surfaces[slot].id for slot in slots)
-            pixels = rasterize_external_control_map(
-                control_map_source["external_mask"], control_map_source["heightmap"].shape,
-                bounds, output_size, tuple(control_map_source["surface_ids"]), target_ids,
-            )
-        else:
-            map_slots = tuple(slots + [-1] * (4 - len(slots)))
-            pixels = rasterize_control_map(
-                control_map_source["rules"], control_map_source["heightmap"],
-                control_map_source["scale"], control_map_source["offset"],
-                control_map_source["spacing"], bounds, output_size, map_slots,
-            )
-        image = _png_image(pixels, f"{tile['id']}_control_{palette_index}")
+        source_height, source_width = control_map_source["heightmap"].shape
+        bounds = (0, 0, source_width - 1, source_height - 1)
+        target_ids = tuple(surfaces[slot].id for slot in slots)
+        key = target_ids
+        cache = control_map_source.setdefault("_global_map_cache", {})
+        with _CONTROL_MAP_CACHE_LOCK:
+            image = cache.get(key)
+            if image is None:
+                if "external_mask" in control_map_source:
+                    pixels = rasterize_external_control_map(
+                        control_map_source["external_mask"], control_map_source["heightmap"].shape,
+                        bounds, control_map_dimensions, tuple(control_map_source["surface_ids"]), target_ids,
+                    )
+                else:
+                    map_slots = tuple(slots + [-1] * (4 - len(slots)))
+                    pixels = rasterize_control_map(
+                        control_map_source["rules"], control_map_source["heightmap"],
+                        control_map_source["scale"], control_map_source["offset"],
+                        control_map_source["spacing"], bounds, control_map_dimensions, map_slots,
+                    )
+                palette_key = hashlib.blake2b(
+                    json.dumps(target_ids, ensure_ascii=False).encode(), digest_size=8).hexdigest()
+                image = _png_image(pixels, f"world_control_{palette_key}")
+                cache[key] = image
         if settings.embed_textures:
             view = b.add_view(image.data, chunk_type="IMAG")
             images.append({"bufferView": view, "mimeType": image.mime, "name": image.name})
@@ -1404,9 +1474,22 @@ def build_tile_document(manifest: dict, tile: dict, material: TerrainMaterial, s
         macro_normal_key = (material.macro_normal.path, "macro_normal", "BC5", None)
         macro_normal_texture_index = prepared_texture_index(
             macro_normal_key, texture_assets[macro_normal_key])
+    detail_maps_enabled = any(
+        surface.detail_maps.albedo or surface.detail_maps.normal or surface.detail_maps.roughness
+        for surface in surfaces
+    )
+    normal_strength_enabled = any(surface.normal_strength != 1.0 for surface in surfaces)
+    if normal_strength_enabled and len(surfaces) < 4:
+        raise ValueError("Per-layer Normal Strength requires four terrain surfaces")
+    blend_softness_enabled = any(surface.blend_softness != 0.0 for surface in surfaces)
+    if blend_softness_enabled and material.terrain_shader_version != "2.2.0":
+        raise ValueError("Per-layer Blend Softness requires terrain shader profile 2.2.0")
+    if blend_softness_enabled and len(surfaces) < 4:
+        raise ValueError("Per-layer Blend Softness requires four terrain surfaces")
 
     for i in used:  # stable texture order: surface by surface
-        for name in ("albedo", "metallic", "roughness", "normal", "ao", "height", "emission"):
+        for name in ("albedo", "metallic", "roughness", "normal", "ao", "height", "emission",
+                     "detail_albedo", "detail_normal", "detail_roughness"):
             if _texture_key(surfaces[i], name, settings.gpu_encoding)[0]:
                 texture_index(surfaces[i], name)
 
@@ -1419,6 +1502,12 @@ def build_tile_document(manifest: dict, tile: dict, material: TerrainMaterial, s
         if macro_color_enabled:
             slots = slots + [i for i in range(len(surfaces)) if i not in slots][:4 - len(slots)]
         if macro_normal_enabled:
+            slots = slots + [i for i in range(len(surfaces)) if i not in slots][:4 - len(slots)]
+        if detail_maps_enabled:
+            slots = slots + [i for i in range(len(surfaces)) if i not in slots][:4 - len(slots)]
+        if normal_strength_enabled:
+            slots = slots + [i for i in range(len(surfaces)) if i not in slots][:4 - len(slots)]
+        if blend_softness_enabled:
             slots = slots + [i for i in range(len(surfaces)) if i not in slots][:4 - len(slots)]
         palette_slots.append(slots)
         chosen = [surfaces[i] for i in slots]
@@ -1447,8 +1536,10 @@ def build_tile_document(manifest: dict, tile: dict, material: TerrainMaterial, s
             exported_material["extensions"][constants.TERRAIN_CONTROL_MAP_EXT] = {
                 "version": "1.0.0",
                 "mode": "TEXTURE_RGBA",
-                "texture": {"index": control_map_texture_index(k, _slots(set_mask)), "texCoord": 0},
-                "mapping": "UV",
+                "texture": {"index": control_map_texture_index(k, _slots(set_mask))},
+                "mapping": "WORLD_PLANAR_XZ",
+                "origin": control_map_origin,
+                "scale": control_map_scale,
             }
         if macro_color_enabled:
             macro = material.macro_color
@@ -1485,6 +1576,69 @@ def build_tile_document(manifest: dict, tile: dict, material: TerrainMaterial, s
             if macro.projection == "SHARED_WORLD_XZ":
                 macro_extension["origin"] = [float(value) for value in macro.origin]
             exported_material["extensions"][constants.TERRAIN_MACRO_NORMAL_EXT] = macro_extension
+        if any(surface.detail_maps.albedo or surface.detail_maps.normal
+               or surface.detail_maps.roughness for surface in chosen):
+            layer_maps = []
+            for surface in chosen:
+                detail = surface.detail_maps
+                layer = {"surfaceId": surface.id}
+                if detail.albedo:
+                    layer["albedo"] = {
+                        "texture": {"index": texture_index(surface, "detail_albedo"), "texCoord": 0},
+                        "scale": [float(value) for value in detail.scale],
+                        "offset": [float(value) for value in detail.offset],
+                        "strength": float(detail.albedo_strength),
+                        "blendMode": detail.albedo_blend_mode,
+                    }
+                if detail.normal:
+                    layer["normal"] = {
+                        "texture": {"index": texture_index(surface, "detail_normal"), "texCoord": 0},
+                        "scale": [float(value) for value in detail.scale],
+                        "offset": [float(value) for value in detail.offset],
+                        "strength": float(detail.normal_strength),
+                        "blendMode": "RNM",
+                    }
+                if detail.roughness:
+                    layer["roughness"] = {
+                        "texture": {"index": texture_index(surface, "detail_roughness"), "texCoord": 0},
+                        "scale": [float(value) for value in detail.scale],
+                        "offset": [float(value) for value in detail.offset],
+                        "strength": float(detail.roughness_strength),
+                        "blendMode": detail.roughness_blend_mode,
+                    }
+                if detail.fade_start_distance is not None:
+                    layer["fade"] = {
+                        "startDistance": float(detail.fade_start_distance),
+                        "endDistance": float(detail.fade_end_distance),
+                    }
+                layer_maps.append(layer)
+            exported_material["extensions"][constants.TERRAIN_DETAIL_MAPS_EXT] = {
+                "version": "1.0.0",
+                "surfaceIds": [surface.id for surface in chosen],
+                "layerMaps": layer_maps,
+            }
+        if normal_strength_enabled:
+            if len(chosen) != 4:
+                raise ValueError("Per-layer Normal Strength requires four stable IDs per palette")
+            exported_material["extensions"][constants.TERRAIN_LAYER_NORMAL_STRENGTH_EXT] = {
+                "version": "1.0.0",
+                "surfaceIds": [surface.id for surface in chosen],
+                "normalStrengths": [float(surface.normal_strength) for surface in chosen],
+            }
+        if blend_softness_enabled:
+            if len(chosen) != 4:
+                raise ValueError("Per-layer Blend Softness requires four stable IDs per palette")
+            exported_material["extensions"][constants.TERRAIN_LAYER_BLEND_SOFTNESS_EXT] = {
+                "version": "1.0.0",
+                "surfaceIds": [surface.id for surface in chosen],
+                "softnesses": [float(surface.blend_softness) for surface in chosen],
+            }
+        if material.terrain_porosity_enabled:
+            exported_material["extensions"][constants.TERRAIN_LAYER_POROSITY_EXT] = {
+                "version": "1.0.0",
+                "surfaceIds": [surface.id for surface in chosen],
+                "porosities": [float(surface.porosity) for surface in chosen],
+            }
         if base.albedo:
             exported_material["baseColorTexture"] = {"index": texture_index(base, "albedo")}
         if base.normal:
@@ -1633,6 +1787,17 @@ def build_tile_document(manifest: dict, tile: dict, material: TerrainMaterial, s
     if macro_normal_enabled:
         extensions.append(constants.TERRAIN_MACRO_NORMAL_EXT)
         required_extensions.append(constants.TERRAIN_MACRO_NORMAL_EXT)
+    if detail_maps_enabled:
+        extensions.append(constants.TERRAIN_DETAIL_MAPS_EXT)
+        required_extensions.append(constants.TERRAIN_DETAIL_MAPS_EXT)
+    if normal_strength_enabled:
+        extensions.append(constants.TERRAIN_LAYER_NORMAL_STRENGTH_EXT)
+        required_extensions.append(constants.TERRAIN_LAYER_NORMAL_STRENGTH_EXT)
+    if blend_softness_enabled:
+        extensions.append(constants.TERRAIN_LAYER_BLEND_SOFTNESS_EXT)
+        required_extensions.append(constants.TERRAIN_LAYER_BLEND_SOFTNESS_EXT)
+    if material.terrain_porosity_enabled:
+        extensions.append(constants.TERRAIN_LAYER_POROSITY_EXT)
     if physical_material_records:
         extensions.append(constants.PHYSICAL_SURFACES_EXT)
         required_extensions.append(constants.PHYSICAL_SURFACES_EXT)
@@ -1677,6 +1842,10 @@ def export_tiles(
     settings.validate_values()
     material.validate()
     _validate_collision_records(manifest)
+    control_map_dimensions = (_control_map_image_size(manifest, settings.control_map_resolution)
+                              if settings.control_map_resolution else None)
+    if settings.control_map_resolution:
+        _control_map_world_mapping(manifest)
     if material.has_physical_paint() and not manifest.get("collision"):
         raise ValueError("Physical surface paint requires built collision meshes; enable collision generation and rebuild")
     _buffers, _constants, container, validate = _core()
@@ -1710,7 +1879,7 @@ def export_tiles(
     warnings = []
     if rules_outdated(manifest, material):
         warnings.append("Biomes, paint or surfaces changed since the build; rebuild to update the vertex layers")
-    if material.terrain_shader_version == "2.1.0":
+    if material.terrain_shader_version in ("2.1.0", "2.2.0"):
         warnings.append("Portable PBR fallbacks use only the first layer's textures and factors; they do not "
                         "represent vertex-weighted layers, metallic/roughness maps, AO maps, "
                         "height blending or parallax.")
@@ -1842,7 +2011,7 @@ def export_tiles(
         tile = tiles[tile_id]
         doc, chunks, stats = build_tile_document(
             manifest, tile, material, settings, texture_assets, texture_uris, control_map_data,
-            shared_boundary_masks)
+            shared_boundary_masks, control_map_dimensions)
         data = container.write_container(_constants.ADM_MAGIC, doc, chunks)
         path = os.path.join(out_dir, f"{tile_id}.adm")
         if settings.validate:

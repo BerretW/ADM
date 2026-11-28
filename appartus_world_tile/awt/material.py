@@ -35,7 +35,8 @@ SHADER_VERSION = "2.0.0"
 CHANNELS = "RGBA"
 SCALAR_GPU_ENCODINGS = ("R8", "R16", "BC4")
 GPU_ENCODINGS = ("AUTO", "BC7", "RGBA8", "BC5", *SCALAR_GPU_ENCODINGS)
-TEXTURE_MAPS = ("albedo", "metallic", "roughness", "normal", "ao", "height", "emission")
+TEXTURE_MAPS = ("albedo", "metallic", "roughness", "normal", "ao", "height", "emission",
+                "detail_albedo", "detail_normal", "detail_roughness")
 MAX_SURFACES = 32
 MAX_BIOMES = 16
 SURFACES_PER_BIOME = 4
@@ -60,6 +61,85 @@ class MapSlot:
     path: str = ""
     channel: int = 0  # 0..3 = R, G, B, A
     invert: bool = False
+
+
+@dataclass
+class TerrainAntiTilingSettings:
+    """Preview-only deterministic anti-tiling controls for layer texture maps."""
+
+    enabled: bool = False
+    seed: int = 0
+    cell_size: float = 1.0
+
+    def validate(self) -> None:
+        if type(self.enabled) is not bool:
+            raise ValueError("Anti-tiling enabled must be a boolean")
+        if type(self.seed) is not int or not 0 <= self.seed <= 0xFFFFFFFF:
+            raise ValueError("Anti-tiling seed must be an unsigned 32-bit integer")
+        if (isinstance(self.cell_size, bool) or not isinstance(self.cell_size, (int, float))
+                or not math.isfinite(self.cell_size) or not 0 < self.cell_size <= 1e6):
+            raise ValueError("Anti-tiling cell size must be finite and in (0,1e6]")
+
+    def to_dict(self) -> dict:
+        return {"enabled": self.enabled, "seed": self.seed, "cell_size": self.cell_size}
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "TerrainAntiTilingSettings":
+        if not isinstance(data, dict):
+            raise ValueError("Anti-tiling settings must be an object")
+        result = cls(
+            enabled=data.get("enabled", False),
+            seed=data.get("seed", 0),
+            cell_size=data.get("cell_size", 1.0),
+        )
+        result.validate()
+        return result
+
+
+@dataclass
+class TerrainTriplanarSettings:
+    """Object-space projection controls for terrain layer textures."""
+
+    enabled: bool = False
+    scale: float = 1.0
+    blend_power: int = 4
+    offset: list[float] = field(default_factory=lambda: [0.0, 0.0])
+
+    def validate(self) -> None:
+        if type(self.enabled) is not bool:
+            raise ValueError("Triplanar enabled must be a boolean")
+        if (isinstance(self.scale, bool) or not isinstance(self.scale, (int, float))
+                or not math.isfinite(self.scale) or not 0 < self.scale <= 1e6):
+            raise ValueError("Triplanar scale must be finite and in (0,1e6]")
+        if (isinstance(self.blend_power, bool) or not isinstance(self.blend_power, int)
+                or not 1 <= self.blend_power <= 16):
+            raise ValueError("Triplanar blend power must be an integer in 1..16")
+        if (not isinstance(self.offset, (list, tuple)) or len(self.offset) != 2
+                or any(isinstance(value, bool) or not isinstance(value, (int, float))
+                       or not math.isfinite(value) or abs(value) > 1e9
+                       for value in self.offset)):
+            raise ValueError("Triplanar offset must contain two finite values with absolute values at most 1e9")
+
+    def to_dict(self) -> dict:
+        return {
+            "enabled": self.enabled,
+            "scale": self.scale,
+            "blend_power": self.blend_power,
+            "offset": list(self.offset),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "TerrainTriplanarSettings":
+        if not isinstance(data, dict):
+            raise ValueError("Triplanar settings must be an object")
+        result = cls(
+            enabled=data.get("enabled", False),
+            scale=data.get("scale", 1.0),
+            blend_power=data.get("blend_power", 4),
+            offset=data.get("offset", [0.0, 0.0]),
+        )
+        result.validate()
+        return result
 
 
 @dataclass
@@ -278,6 +358,94 @@ class MacroNormalSettings:
 
 
 @dataclass
+class TerrainDetailMaps:
+    """Per-surface detail overlays with shared UV transform and distance fade."""
+
+    albedo: str = ""
+    normal: str = ""
+    roughness: str = ""
+    scale: list[float] = field(default_factory=lambda: [1.0, 1.0])
+    offset: list[float] = field(default_factory=lambda: [0.0, 0.0])
+    albedo_strength: float = 1.0
+    albedo_blend_mode: str = "MULTIPLY"
+    normal_strength: float = 1.0
+    roughness_strength: float = 1.0
+    roughness_blend_mode: str = "MULTIPLY"
+    fade_start_distance: float | None = None
+    fade_end_distance: float | None = None
+
+    def to_dict(self, base_dir: str | None) -> dict:
+        result = asdict(self)
+        if base_dir is not None:
+            for name in ("albedo", "normal", "roughness"):
+                path = result[name]
+                if path:
+                    try:
+                        result[name] = os.path.relpath(path, base_dir).replace("\\", "/")
+                    except ValueError:
+                        pass
+        return result
+
+    @classmethod
+    def from_dict(cls, data: dict, base_dir: str | None) -> "TerrainDetailMaps":
+        if not isinstance(data, dict):
+            raise ValueError("Terrain Detail Maps settings must be an object")
+        paths = {}
+        for name in ("albedo", "normal", "roughness"):
+            path = data.get(name, "")
+            if not isinstance(path, str):
+                raise ValueError(f"Terrain Detail Maps {name} path must be a string")
+            paths[name] = (os.path.normpath(path if os.path.isabs(path) or base_dir is None
+                                            else os.path.join(base_dir, path)) if path else "")
+        result = cls(
+            **paths,
+            scale=data.get("scale", [1.0, 1.0]),
+            offset=data.get("offset", [0.0, 0.0]),
+            albedo_strength=data.get("albedo_strength", 1.0),
+            albedo_blend_mode=data.get("albedo_blend_mode", "MULTIPLY"),
+            normal_strength=data.get("normal_strength", 1.0),
+            roughness_strength=data.get("roughness_strength", 1.0),
+            roughness_blend_mode=data.get("roughness_blend_mode", "MULTIPLY"),
+            fade_start_distance=data.get("fade_start_distance"),
+            fade_end_distance=data.get("fade_end_distance"),
+        )
+        result.validate_settings()
+        return result
+
+    def validate_settings(self) -> None:
+        for name in ("albedo", "normal", "roughness"):
+            if not isinstance(getattr(self, name), str):
+                raise ValueError(f"Terrain Detail Maps {name} path must be a string")
+        for name, value in (("scale", self.scale), ("offset", self.offset)):
+            limit = 1e6 if name == "scale" else 1e9
+            if (not isinstance(value, (list, tuple)) or len(value) != 2 or
+                    any(isinstance(component, bool) or not isinstance(component, (int, float))
+                        or not math.isfinite(component) or abs(component) > limit
+                        for component in value)):
+                raise ValueError(f"Terrain Detail Maps {name} must contain two finite values bounded by {limit:g}")
+        if self.scale[0] == 0.0 and self.scale[1] == 0.0:
+            raise ValueError("Terrain Detail Maps scale must not be [0, 0]")
+        for name in ("albedo_strength", "normal_strength", "roughness_strength"):
+            value = getattr(self, name)
+            if (isinstance(value, bool) or not isinstance(value, (int, float))
+                    or not math.isfinite(value) or not 0.0 <= value <= 1.0):
+                raise ValueError(f"Terrain Detail Maps {name.replace('_', ' ')} must be finite and in 0..1")
+        for name in ("albedo_blend_mode", "roughness_blend_mode"):
+            if getattr(self, name) not in ("MULTIPLY", "LERP"):
+                raise ValueError(f"Terrain Detail Maps {name.replace('_', ' ')} must be MULTIPLY or LERP")
+        start, end = self.fade_start_distance, self.fade_end_distance
+        if start is None and end is None:
+            return
+        if start is None or end is None:
+            raise ValueError("Terrain Detail Maps fade requires both start and end distances")
+        if (isinstance(start, bool) or isinstance(end, bool)
+                or not isinstance(start, (int, float)) or not isinstance(end, (int, float))
+                or not math.isfinite(start) or not math.isfinite(end)
+                or start < 0.0 or end <= start or end > 1e9):
+            raise ValueError("Terrain Detail Maps fade must satisfy 0 <= start < end <= 1e9")
+
+
+@dataclass
 class Surface:
     name: str
     color: list[int] = field(default_factory=lambda: [255, 255, 255])  # sRGB tint, multiplies albedo
@@ -288,6 +456,9 @@ class Surface:
     roughness: float = 0.8
     roughness_map: MapSlot = field(default_factory=MapSlot)
     normal: str = ""
+    normal_strength: float = 1.0
+    blend_softness: float = 0.0
+    porosity: float = 0.0
     ao_map: MapSlot = field(default_factory=MapSlot)
     ao_strength: float = 1.0
     height_map: MapSlot = field(default_factory=MapSlot)
@@ -298,6 +469,8 @@ class Surface:
     gpu_encodings: dict[str, str] = field(default_factory=dict)
     id: str = ""
     physical_material_id: str = ""
+    triplanar_scale: float = 1.0
+    detail_maps: TerrainDetailMaps = field(default_factory=TerrainDetailMaps)
 
     def __post_init__(self):
         if not self.id:
@@ -307,7 +480,8 @@ class Surface:
 
     def textures(self) -> list[str]:
         return [p for p in (self.albedo, self.metallic_map.path, self.roughness_map.path, self.normal,
-                            self.ao_map.path, self.height_map.path, self.emission) if p]
+                            self.ao_map.path, self.height_map.path, self.emission, self.detail_maps.albedo,
+                            self.detail_maps.normal, self.detail_maps.roughness) if p]
 
 
 @dataclass
@@ -473,11 +647,14 @@ class TerrainMaterial:
     parallax_min_steps: int = 8
     parallax_max_steps: int = 32
     terrain_shader_version: str = SHADER_VERSION
+    terrain_porosity_enabled: bool = False
     unknown_terrain_shader_settings: dict = field(default_factory=dict, repr=False)
     external_control_map_path: str = ""
     external_control_map_surface_ids: list[str] = field(default_factory=list)
     macro_color: MacroColorSettings = field(default_factory=MacroColorSettings)
     macro_normal: MacroNormalSettings = field(default_factory=MacroNormalSettings)
+    anti_tiling: TerrainAntiTilingSettings = field(default_factory=TerrainAntiTilingSettings)
+    triplanar: TerrainTriplanarSettings = field(default_factory=TerrainTriplanarSettings)
 
     # ------------------------------------------------------------ lookups
     def surface_names(self) -> list[str]:
@@ -693,15 +870,41 @@ class TerrainMaterial:
         self.validate_rules()
         self.macro_color.validate()
         self.macro_normal.validate()
+        self.anti_tiling.validate()
+        self.triplanar.validate()
+        if type(self.terrain_porosity_enabled) is not bool:
+            raise ValueError("Terrain porosity enabled must be a boolean")
         for surface in self.surfaces:
+            surface.detail_maps.validate_settings()
+            if (isinstance(surface.porosity, bool)
+                    or not isinstance(surface.porosity, (int, float))
+                    or not math.isfinite(surface.porosity)
+                    or not 0.0 <= surface.porosity <= 1.0):
+                raise ValueError(f"Surface '{surface.name}': porosity must be finite and in 0..1")
+            if (isinstance(surface.normal_strength, bool)
+                    or not isinstance(surface.normal_strength, (int, float))
+                    or not math.isfinite(surface.normal_strength)
+                    or not 0.0 <= surface.normal_strength <= 1.0):
+                raise ValueError(f"Surface '{surface.name}': normal strength must be finite and in 0..1")
+            if (isinstance(surface.blend_softness, bool)
+                    or not isinstance(surface.blend_softness, (int, float))
+                    or not math.isfinite(surface.blend_softness)
+                    or not 0.0 <= surface.blend_softness <= 1.0):
+                raise ValueError(f"Surface '{surface.name}': blend softness must be finite and in 0..1")
             if (not isinstance(surface.gpu_encodings, dict) or
                     any(name not in TEXTURE_MAPS or value not in GPU_ENCODINGS
-                        or (value == "BC5" and name != "normal")
-                        or (value in SCALAR_GPU_ENCODINGS and name not in ("metallic", "roughness", "ao", "height"))
+                        or (value == "BC5" and name not in ("normal", "detail_normal"))
+                        or (value in SCALAR_GPU_ENCODINGS and name not in (
+                            "metallic", "roughness", "ao", "height", "detail_roughness"))
                         for name, value in surface.gpu_encodings.items())):
                 raise ValueError(f"Surface '{surface.name}': unsupported per-map GPU encoding")
             if not surface.repeat_m > 0:
                 raise ValueError(f"Surface '{surface.name}': texture repeat must be positive")
+            if (isinstance(surface.triplanar_scale, bool)
+                    or not isinstance(surface.triplanar_scale, (int, float))
+                    or not math.isfinite(surface.triplanar_scale)
+                    or not 0 < surface.triplanar_scale <= 1e6):
+                raise ValueError(f"Surface '{surface.name}': triplanar scale must be finite and in (0,1e6]")
             for value in (surface.metallic, surface.roughness):
                 if not 0.0 <= value <= 1.0:
                     raise ValueError(f"Surface '{surface.name}': metallic and roughness must be 0..1")
@@ -735,7 +938,7 @@ class TerrainMaterial:
         if not (isinstance(self.parallax_min_steps, int) and isinstance(self.parallax_max_steps, int)
                 and 1 <= self.parallax_min_steps <= self.parallax_max_steps <= 256):
             raise ValueError("POM steps must satisfy 1 <= minimum <= maximum <= 256")
-        if self.terrain_shader_version not in ("2.0.0", "2.1.0"):
+        if self.terrain_shader_version not in ("2.0.0", "2.1.0", "2.2.0"):
             raise ValueError("Unsupported terrain shader version")
         if self.unknown_terrain_shader_settings:
             raise ValueError("Unsupported terrain shader settings are retained in the project but cannot be used "
@@ -787,8 +990,10 @@ class TerrainMaterial:
         surface_data = [_surface_dict(s, None) for s in selected]
         for item in surface_data:
             item.pop("physical_material_id", None)
+            item.pop("triplanar_scale", None)
         data = {"surfaces": surface_data,
                 "uv_scale": self.uv_scale(tile_size_m, selected), "double_sided": self.double_sided,
+                "terrain_porosity_enabled": self.terrain_porosity_enabled,
                 "files": {path: hashes[path] for path in paths}}
         if self.macro_color.path:
             data["macro_color"] = self.macro_color.to_dict(None)
@@ -815,6 +1020,7 @@ class TerrainMaterial:
             "slope_radius_m": self.slope_radius_m,
             "paint_softness_m": self.paint_softness_m,
             "double_sided": self.double_sided,
+            "terrain_porosity_enabled": self.terrain_porosity_enabled,
         }
         if self.has_advanced_shader_features():
             data["terrain_shader"] = {
@@ -866,6 +1072,10 @@ class TerrainMaterial:
             data["macro_color"] = self.macro_color.to_dict(base_dir)
         if self.macro_normal != MacroNormalSettings():
             data["macro_normal"] = self.macro_normal.to_dict(base_dir)
+        if self.anti_tiling != TerrainAntiTilingSettings():
+            data["anti_tiling"] = self.anti_tiling.to_dict()
+        if self.triplanar != TerrainTriplanarSettings():
+            data["triplanar"] = self.triplanar.to_dict()
         return data
 
     @classmethod
@@ -882,12 +1092,22 @@ class TerrainMaterial:
                            invert=bool(value.get("invert", False)))
 
         material = cls()
+        porosity_enabled = data.get("terrain_porosity_enabled", False)
+        if type(porosity_enabled) is not bool:
+            raise ValueError("Terrain porosity enabled must be a boolean")
+        material.terrain_porosity_enabled = porosity_enabled
         raw_macro_color = data.get("macro_color")
         if raw_macro_color is not None:
             material.macro_color = MacroColorSettings.from_dict(raw_macro_color, base_dir)
         raw_macro_normal = data.get("macro_normal")
         if raw_macro_normal is not None:
             material.macro_normal = MacroNormalSettings.from_dict(raw_macro_normal, base_dir)
+        raw_anti_tiling = data.get("anti_tiling")
+        if raw_anti_tiling is not None:
+            material.anti_tiling = TerrainAntiTilingSettings.from_dict(raw_anti_tiling)
+        raw_triplanar = data.get("triplanar")
+        if raw_triplanar is not None:
+            material.triplanar = TerrainTriplanarSettings.from_dict(raw_triplanar)
         raw_control_map = data.get("external_control_map")
         if raw_control_map is not None:
             if not isinstance(raw_control_map, dict):
@@ -913,6 +1133,9 @@ class TerrainMaterial:
                 surface.roughness = float(raw.get("roughness", surface.roughness))
                 surface.roughness_map = slot(raw.get("roughness_map"))
                 surface.normal = absolute(raw.get("normal"))
+                surface.normal_strength = raw.get("normal_strength", 1.0)
+                surface.blend_softness = raw.get("blend_softness", 0.0)
+                surface.porosity = raw.get("porosity", 0.0)
                 surface.ao_map = slot(raw.get("ao_map"))
                 surface.ao_strength = float(raw.get("ao_strength", 1.0))
                 surface.height_map = slot(raw.get("height_map"))
@@ -928,6 +1151,8 @@ class TerrainMaterial:
                 if not isinstance(physical_material_id, str):
                     raise ValueError(f"Surface '{surface.name}': physical material ID must be a string")
                 surface.physical_material_id = physical_material_id
+                surface.triplanar_scale = raw.get("triplanar_scale", 1.0)
+                surface.detail_maps = TerrainDetailMaps.from_dict(raw.get("detail_maps", {}), base_dir)
                 material.surfaces.append(surface)
         raw_biomes = [b for b in data.get("biomes", []) if isinstance(b, dict) and b.get("name")]
         if raw_biomes:
@@ -1009,6 +1234,13 @@ class TerrainMaterial:
                 material.roads.append(item)
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError(f"Invalid road data: {exc}") from exc
+        material.triplanar.validate()
+        for surface in material.surfaces:
+            scale = surface.triplanar_scale
+            if (isinstance(scale, bool) or not isinstance(scale, (int, float))
+                    or not math.isfinite(scale) or not 0 < scale <= 1e6):
+                raise ValueError(
+                    f"Surface '{surface.name}': triplanar scale must be finite and in (0,1e6]")
         return material
 
     def validate_physical_materials(self) -> None:
@@ -1063,6 +1295,8 @@ class TerrainMaterial:
                 or any(surface.ao_map.path or surface.ao_strength != 1.0 or surface.height_map.path
                        or surface.height_scale != 1.0 or surface.height_bias != 0.0
                        or surface.parallax_scale != 0.0 or surface.emission
+                       or surface.normal_strength != 1.0
+                       or surface.blend_softness != 0.0
                        for surface in self.surfaces))
 
 
@@ -1083,6 +1317,8 @@ def _surface_dict(surface: Surface, base_dir: str | None) -> dict:
     data["ao_map"]["path"] = rel(data["ao_map"]["path"])
     data["height_map"]["path"] = rel(data["height_map"]["path"])
     data["emission"] = rel(data["emission"])
+    for name in ("albedo", "normal", "roughness"):
+        data["detail_maps"][name] = rel(data["detail_maps"][name])
     defaults = {
         "ao_map": {"path": "", "channel": 0, "invert": False},
         "ao_strength": 1.0,
@@ -1093,6 +1329,9 @@ def _surface_dict(surface: Surface, base_dir: str | None) -> dict:
         "emission": "",
         "gpu_encodings": {},
         "physical_material_id": "",
+        "triplanar_scale": 1.0,
+        "normal_strength": 1.0,
+        "detail_maps": asdict(TerrainDetailMaps()),
     }
     for key, default in defaults.items():
         if data[key] == default:

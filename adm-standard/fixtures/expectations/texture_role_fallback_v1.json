@@ -1,0 +1,25 @@
+{
+  "extension": "ADM_texture_role_fallback_v1@1.0.0",
+  "vectors": [
+    {
+      "id": "neutral-near-center",
+      "inputXY": [128, 128],
+      "expectedRGBA": [128, 128, 255, 255]
+    },
+    {
+      "id": "positive-x",
+      "inputXY": [255, 128],
+      "expectedRGBA": [255, 128, 128, 255]
+    },
+    {
+      "id": "outside-unit-disk",
+      "inputXY": [255, 255],
+      "expectedRGBA": [218, 218, 128, 255]
+    },
+    {
+      "id": "opposite-x-y",
+      "inputXY": [0, 255],
+      "expectedRGBA": [37, 218, 128, 255]
+    }
+  ]
+}

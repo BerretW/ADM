@@ -9,7 +9,8 @@ projection, parallax, and height blending.
 
 The extension applies only to a registered four-layer terrain shader profile.
 Version 1.0.0 supports `adm.terrain.four_layer` versions `1.0.0`, `2.0.0`,
-`1.1.0`, and `2.1.0`, plus the four-layer `adm.pbr.layered@2.1.0` profile.
+`1.1.0`, `2.1.0`, and `2.2.0`, plus the four-layer `adm.pbr.layered@2.1.0`
+profile.
 Custom profiles and profiles with fewer or more layers are not valid for this
 extension version. The material maps exactly four local layers to stable IDs
 through `ADM_terrain_surface_v1`. Add this object to the material:

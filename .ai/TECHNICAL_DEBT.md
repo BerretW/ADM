@@ -6,6 +6,149 @@ severity, cause, workaround, proposed fix, and source/test evidence.
 
 ## Open issues
 
+### Terrain per-layer Normal Strength consumer support
+- **Severity:** Medium for assets that require matching cross-reader output.
+- **Cause:** `ADM_terrain_layer_normal_strength_v1@1.0.0` has a normative
+  contract, independent strength and weighted-blend vectors, and structural
+  validation. Blender now authors/imports/exports the extension and Cycles
+  renders its strength effect. World Tile authors and persists the setting,
+  exports it as required data, and renders base-normal strength. Focused export
+  tests confirm unchanged Control Map pixels, visual weights, collider
+  geometry, and physical face assignments. Cross-reader output is still
+  unverified for triplanar projection, anti-tiling, and Detail/Macro normal
+  composition.
+- **Workaround:** Use the tested base-normal paths in either consumer. Do not
+  assume matching output for the unverified projection and composition paths.
+- **Next step:** Compare both readers against the reference evaluator for
+  triplanar, anti-tiling, Detail/Macro composition, and filtering. Resolve any
+  ordering differences without changing the physical-classification path.
+- **Evidence:** `adm-standard/extensions/ADM_terrain_layer_normal_strength_v1.md`,
+  `adm-standard/tools/test_terrain_layer_normal_strength.py`,
+  `adm_blender/core/material_math.py`, `adm_blender/core/validate.py`,
+  `adm_blender/tests/test_draft4.py`, `adm_blender/tests/test_shader_preview.py`,
+  `appartus_world_tile/awt/gui/preview_shader.py`,
+  `appartus_world_tile/awt/adm_export.py`,
+  `appartus_world_tile/tests/test_export.py`,
+  `appartus_world_tile/tests/test_terrain_setup.py`, and
+  `appartus_world_tile/tests/test_terrain_wizard.py`.
+
+### Terrain Blend Softness consumer parity
+- **Severity:** Medium for assets that require identical rendered transition
+  weights in both consumers.
+- **Cause:** `ADM_terrain_layer_blend_softness_v1@1.0.0` has a normative
+  contract, stable reference math, independent vectors, profile validation,
+  World Tile authoring/persistence/export/VTK preview, and Blender
+  authoring/import/export/save-reload/Cycles preview. Each consumer has a
+  render regression, but the VTK and Cycles pixel arrays have not been compared
+  directly against a matched fixture.
+- **Workaround:** Use the required extension only with the registered
+  `adm.terrain.four_layer@2.2.0` profile and supported consumers. Do not assume
+  exact cross-reader pixel parity yet.
+- **Next step:** Render identical final-weight cases in VTK and Cycles, compare
+  output to shared reference values, and retain the physical-assignment
+  regression.
+- **Evidence:** `adm-standard/extensions/ADM_terrain_layer_blend_softness_v1.md`,
+  `adm-standard/tools/test_terrain_layer_blend_softness.py`,
+  `adm_blender/core/material_math.py`, `adm_blender/blender/shader_preview.py`,
+  `appartus_world_tile/awt/gui/preview_shader.py`,
+  `appartus_world_tile/tests/test_terrain_wizard.py`,
+  `appartus_world_tile/tests/test_export.py`, and
+  `adm_blender/tests/test_shader_preview.py`.
+
+### Terrain Detail Maps consumer support
+- **Severity:** Medium for assets that depend on exact filtered mip behavior
+  or separately tiled full-footprint gutter continuity.
+- **Cause:** `ADM_terrain_detail_maps_v1@1.0.0` now defines ordered layer
+  references, role encodings, blend equations, tangent-space BC5/RNM behavior,
+  mip generation/filtering, smooth distance fade, and physical independence.
+  Renderer-independent math, independent vectors, validation, World Tile
+  authoring/persistence/export/rendering, and Blender authoring/import/export
+  and Cycles rendering are implemented. Render tests cover both color/scalar
+  blend modes, RNM normal composition and zero strength, negative normal-map UV
+  scale, camera-distance fade, save/reload, and unchanged visual weights and
+  physical assignments.
+- **Workaround:** Use the supported required extension for tested sampling and
+  authoring paths. Do not rely on exact mip-level parity or separately tiled
+  full-footprint gutter continuity until those behaviors have conformance
+  evidence.
+- **Next step:** Measure minified output and gutter seams across both
+  consumers; add explicit mip or shared-page representation only if the
+  measured contract requires it. Preserve the current physical/visual
+  separation.
+- **Evidence:** `adm-standard/extensions/ADM_terrain_detail_maps_v1.md`,
+  `adm_blender/core/material_math.py`, `adm_blender/core/validate.py`,
+  `adm_blender/tests/test_draft4.py`,
+  `adm_blender/tests/test_shader_preview.py`,
+  `appartus_world_tile/tests/test_export.py`,
+  `appartus_world_tile/tests/test_terrain_wizard.py`,
+  `adm-standard/tools/test_terrain_detail_maps.py`, and
+  `adm-standard/fixtures/expectations/terrain_detail_maps_v1.json`.
+
+### Terrain anti-tiling consumer support
+- **Severity:** High for assets that require the anti-tiling appearance.
+- **Cause:** `ADM_terrain_anti_tiling_v1@1.0.0` now defines deterministic
+  cell hashing, four-tap blending, per-tap derivatives, normal-frame
+  transforms, parallax order, and physical independence. World Tile now has
+  bounded, persisted preview controls and four-tap sampling for layer color,
+  scalar, and normal maps. The preview applies per-tap derivatives and normal
+  transforms. It now runs an independent Parallax/POM traversal for each tap
+  before sampling height, albedo, scalar, and normal maps. Render tests cover
+  repeatability, seed-dependent output, both parallax modes, and shared
+  source-coordinate continuity across adjacent tile actors. The VTK viewer
+  uses source-space positions rather than per-tile UVs for the hash phase.
+  ADM export does not emit the extension, and Blender does not render it; the
+  Blender validator rejects required instances.
+- **Workaround:** Treat the World Tile feature as preview-only. Do not require
+  this extension in distributable assets.
+- **Next step:** Add export and Blender consumers, then verify camera/LOD
+  coverage, floating-origin compensation, per-tap mip selection, and unchanged
+  collider assignments. Blender 5.2.3's node-based shader graph exposes no
+  XOR or bit-shift operation in `ShaderNodeMath`; approximating the required
+  unsigned 32-bit hash with floating-point nodes would fail the reference
+  vectors. Keep required instances unsupported until an exact renderer path is
+  available.
+- **Evidence:** `adm-standard/extensions/ADM_terrain_anti_tiling_v1.md`,
+  `appartus_world_tile/awt/gui/preview_shader.py`,
+  `appartus_world_tile/tests/test_terrain_wizard.py`,
+  `adm_blender/core/material_math.py`, `adm_blender/core/validate.py`,
+  `adm_blender/tests/test_draft4.py`, and
+  `adm-standard/tools/test_terrain_anti_tiling.py`.
+
+### Terrain triplanar consumer support
+- **Severity:** High for assets that require terrain-wide triplanar sampling.
+- **Cause:** `ADM_terrain_triplanar_v1@1.0.0` now specifies projection axes,
+  signed right-handed frames, map sampling, normal transforms, Control Map
+  ordering, POM order, and physical independence. World Tile now persists
+  preview settings and renders object-space triplanar color, scalar, normal,
+  height, and per-axis POM samples in the Detailed viewer. A rendered regression
+  verifies the UV-to-triplanar change, per-surface scale response, and rejection
+  of the unsupported anti-tiling combination. The preview is not ADM extension
+  import/export support. Blender has a separate opt-in object-space layer-albedo
+  preview with Cycles coverage for layer color, scalar/AO, height, and normal
+  maps, including per-layer scale, offset, blend power, and a tilted normal
+  frame on signed X/Y/Z projections. It does not implement per-projection POM,
+  explicit mip conformance, or Control Map ordering.
+  Blender still rejects required
+  instances because the extension is intentionally not registered as supported.
+- **Workaround:** Treat World Tile triplanar as preview-only. Do not require
+  `ADM_terrain_triplanar_v1` in distributable assets. The separate
+  `adm.nature.rock.v1` preview does not implement this terrain-wide contract.
+- **Next step:** Verify each projection axis, rotated/steep normal frames,
+  tangent normals, floating-origin compensation, mip selection, tile
+  LOD continuity, per-layer POM ordering, and unchanged Control Map weights.
+  Then implement ADM export and full Blender rendering or retain explicit
+  unsupported behavior. Blender's current albedo-only preview is not evidence
+  of extension conformance.
+- **Evidence:** `adm-standard/extensions/ADM_terrain_triplanar_v1.md`,
+  `adm_blender/core/material_math.py`, `adm_blender/core/validate.py`,
+  `adm_blender/tests/test_draft4.py`,
+  `appartus_world_tile/awt/gui/preview_shader.py`,
+  `appartus_world_tile/tests/test_pipeline.py`,
+  `appartus_world_tile/tests/test_terrain_setup.py`,
+  `appartus_world_tile/tests/test_terrain_wizard.py`,
+  `appartus_world_tile/tests/test_export.py`, and
+  `adm-standard/tools/test_terrain_triplanar.py`.
+
 ### Terrain Control Map consumer support
 - **Severity:** High for assets that require texture-driven terrain weights.
 - **Cause:** `ADM_terrain_control_map_v1@1.0.0` has a normative contract,
@@ -13,8 +156,17 @@ severity, cause, workaround, proposed fix, and source/test evidence.
   four-layer profiles and four stable IDs in every mode. World Tile exports
   source-rule maps and bounded external RGBA masks, stores external paths in
   AWTP v14, and previews maps before per-layer parallax. VTK tests cover
-  minified filtering and source-rule/external-mask seams at magnified and
-  minified scales. Blender imports and exports required maps, exposes
+  minified filtering and source-rule/external-mask seams at camera scales 18
+  through 2,048, requiring active rendered pixels and comparing highly
+  minified discontinuities with neighboring local gradients. AWT export now
+  creates a shared world-space image per stable four-surface
+  palette, so tiles using that palette reference identical image bytes and
+  coordinate transforms instead of independent per-tile images. Export
+  preflights aggregate dimensions and increments its index format to invalidate
+  old per-tile outputs. This removes independent mip-source differences for
+  those tiles, but full-footprint rendered conformance, cross-palette seams,
+  and separately tiled third-party images remain unverified. Blender imports
+  and exports required maps, exposes
   authoring controls, and previews supported modes. Cycles tests cover all six
   weight modes, UV selection, coordinate offsets, translated world positions,
   floating-origin compensation, filtered minification, and an adjacent
@@ -24,12 +176,22 @@ severity, cause, workaround, proposed fix, and source/test evidence.
 - **Workaround:** When an imported sampler uses different wrap modes by axis,
   Blender warns and previews normalized vertex weights instead. Treat current
   renderer support as partial.
-- **Next step:** Directly compare raw renderer output arrays and verify
-  separately tiled mip gutters. The Detailed viewer now shows selected final
-  shader weights after Control Map sampling and height blending. World Tile VTK and Blender Cycles now
-  consume the same 256-by-256 checker texture on a matched 32-by-32 plane/UV
-  sample grid. Every pixel matches the shared 0.5/0.5 vector within 0.02;
-  direct backend-array parity is not yet measured.
+- **Next step:** Render the exported shared-world maps through the complete
+  filter footprint, including adjacent tiles with differing local palettes;
+  verify separately tiled images as a distinct input case. The Detailed viewer
+  also shows selected final shader weights after Control Map sampling and
+  height blending. World Tile VTK and Blender Cycles consume the same 256-by-256
+  checker texture on a matched 32-by-32 plane/UV sample grid. Every pixel
+  matches the shared 0.5/0.5 vector within 0.02; a direct-array harness reports
+  maximum VTK/Cycles difference 0.003323 and mean difference 0.003067, within
+  the same 0.02 tolerance.
+  AWT export now avoids per-tile mip sources for tiles that use the same local
+  palette by referencing one global map and world transform. The ADM extension
+  still permits separately tiled images and has no explicit per-level image
+  references or maximum-LOD constraint, so those assets need measured
+  full-footprint renderer coverage. Do not treat identical source images,
+  finite base-level gutters, or a single high-minification test as proof for
+  every reader and palette boundary.
   The Blender preview has no POM implementation, so per-layer parallax ordering
   cannot yet be rendered there; do not claim parity until a supported path
   exists.
@@ -62,12 +224,12 @@ severity, cause, workaround, proposed fix, and source/test evidence.
   representation. Spatial-region candidates have been compared on the
   rebuilt reference and noisy 12-tile stress fixture. An albedo-only VTK
   vertex-RGB proxy render measures pixel error for both strategies on both
-  assets, but does not exercise layered textures, height blending, normals, or
-  parallax. Render both strategies through the layered terrain shader and
-  measure export costs on larger assets before deciding whether any alternative
-  should replace face-mask reduction. Three samples per asset now give median
-  export times of 1.187 s (reference) and 1.203 s (stress), but do not establish
-  scalability.
+  assets. Both strategies now also render through the layered VTK shader with
+  project textures, height blending and POM on both fixtures. Their pairwise
+  image differences are recorded in `.ai/TESTS.md`; they are not ground-truth
+  quality errors. Three samples per asset give median export times of 1.187 s
+  (reference) and 1.203 s (stress). Measure larger assets before claiming
+  scalability or reconsidering face-mask reduction.
 - **Evidence:** `appartus_world_tile/awt/adm_export.py` and
   `appartus_world_tile/tests/test_export.py`,
   `adm-standard/extensions/ADM_terrain_surface_v1.md`, and Blender material
@@ -131,15 +293,17 @@ handling, parallax ordering, and cross-reader conformance remain unverified.
   `adm_blender/blender/import_adm.py`, the focused tests, and the compatibility
   matrix.
 
-### Blender standalone core-PBR BC5 fallback
-- **Severity:** High for portable normal-map use.
-- **Cause:** The primary BC5 data and current RGB fallback contract have
-  incompatible channel requirements in the standalone path.
-- **Workaround:** No general workaround is accepted until verified against the
-  exact current exporter and reader behavior.
-- **Next step:** Design and test a versioned, unambiguous representation that
-  retains original BC5 bytes.
-- **Evidence:** Previous mission `.ai/TECHNICAL_DEBT.md` (archived).
+### BC5 role-fallback interoperability
+- **Severity:** Medium; the normative representation and Blender path are
+  implemented, but third-party reader behavior is not verified.
+- **Cause:** No independent reader has yet demonstrated role-specific fallback
+  selection while preserving the original BC5 and generic fallback paths.
+- **Workaround:** Read `ADM_texture_role_fallback_v1@1.0.0`; reject it when the
+  extension is listed in `extensionsRequired` but unsupported.
+- **Next step:** Verify reconstructed RGB selection, sampler/UV/strength
+  behavior, and layered shader use in an independent reader.
+- **Evidence:** `adm-standard/extensions/ADM_texture_role_fallback_v1.md`,
+  the role-fallback vectors, validator tests, and Blender BC5 round-trip test.
 
 ### Preview and renderer limitations
 - **Severity:** Medium; CPU composition and missing Blender POM rendering are
@@ -199,3 +363,113 @@ handling, parallax ordering, and cross-reader conformance remain unverified.
   `appartus_world_tile/awt/material.py`, and focused tests in
   `appartus_world_tile/tests/test_pipeline.py`, `test_export.py`, and
   `adm_blender/tests/test_world_tile_collision_blender.py`. See `.ai/TESTS.md`.
+
+### Porosity moisture response
+- **Severity:** Low; only affects future consumers that need environmental
+  moisture behavior.
+- **Cause:** `ADM_terrain_layer_porosity_v1@1.0.0` intentionally records a
+  descriptive void fraction only. It does not specify pore connectivity,
+  fluid accessibility, wetness inputs, or any visual/physical response.
+- **Workaround:** Preserve and display the metadata as authored; do not infer
+  wetness, shader output, friction, or gameplay behavior from it.
+- **Next step:** If a concrete moisture-response use case is adopted, define a
+  separate versioned contract with explicit inputs, equations, bounds, and
+  renderer/physics independence before implementing the effect.
+- **Evidence:** `adm-standard/extensions/ADM_terrain_layer_porosity_v1.md`,
+  `adm-standard/MATERIAL_FEATURE_COMPATIBILITY.md`, and Porosity tests
+  recorded in `.ai/TESTS.md`.
+
+### Parallax self-shadow renderer integration
+- **Severity:** High for assets that require height-field self-shadowing.
+- **Cause:** The versioned direct-light contract, bounded POM/light-ray
+  reference evaluator, structural validation, and golden vectors exist.
+  Neither World Tile nor Blender renders the effect. The reference contract
+  reuses `ADM_material_height_v1` step limits for view-ray intersection and
+  keeps separate limits for the light ray. It currently attaches to the single
+  material-height POM source; per-layer
+  sampling/composition and preview light-direction controls remain unverified.
+- **Workaround:** Do not export or require this extension in distributable
+  assets. Use POM without self-shadowing until a reader implements the required
+  direct-light behavior.
+- **Next step:** Implement per-layer visibility before direct-light blending,
+  add a user-adjustable preview light direction in World Tile, then implement
+  or explicitly reject unsupported Blender render paths. Verify that only the
+  target direct term changes and that collider assignments remain identical.
+- **Evidence:** `adm-standard/extensions/ADM_parallax_self_shadow_v1.md`,
+  `adm_blender/core/material_math.py`,
+  `adm_blender/core/validate.py`, and focused reference/validator tests in
+  `.ai/TESTS.md`.
+
+### True material displacement geometry support
+- **Severity:** High for assets that require actual displaced silhouettes.
+- **Cause:** `ADM_material_displacement_v1@1.0.0` defines signed meter-space
+  offsets, a maximum bound, deterministic uniform subdivision, baked-state
+  handling, per-LOD recomputation, and tile-boundary requirements. Reference
+  math, bounds/subdivision budgets, structural validation, and independent
+  vectors pass. Neither World Tile nor Blender generates displaced geometry;
+  Blender rejects the required extension.
+- **Workaround:** Export ordinary geometry without requiring the extension, or
+  bake displacement into the render mesh and mark it `DISPLACEMENT_BAKED` with
+  `enabled: false`. Create collision geometry as a separate explicit step.
+- **Next step:** Implement a bounded offline geometry preview and Blender
+  displacement/bake export. Verify changed silhouettes from multiple views,
+  displaced normals/tangents, tile/LOD seams, budget failures, and unchanged
+  collision meshes and physical assignments.
+- **Evidence:** `adm-standard/extensions/ADM_material_displacement_v1.md`,
+  `adm-standard/tools/test_material_displacement.py`,
+  `adm_blender/core/material_math.py`, `adm_blender/core/validate.py`, and
+  `.ai/TESTS.md`.
+
+### Material Distance LOD consumer support
+- **Severity:** Medium for assets that rely on reduced material sampling at
+  distance or smooth visual changes between feature sets.
+- **Cause:** `ADM_material_distance_lod_v1@1.0.0` defines an advisory ordered
+  band schema, feature preferences, bounded transition widths, and smooth
+  crossfade math. Structural validation, feature dependency checks, and
+  independent vectors pass. World Tile has no distance-band preview or quality
+  policy; Blender has no authoring or Cycles crossfade path.
+- **Workaround:** Ignore the optional advisory extension and render the ordinary
+  material. Do not treat geometric LOD as equivalent.
+- **Next step:** Add World Tile and Blender authoring/persistence, render two
+  adjacent quality variants across a matched distance sweep, verify color,
+  normal, and layer-weight continuity, and prove physical assignments remain
+  unchanged. Allow engine quality policy to prefer a lower-cost feature set.
+- **Evidence:** `adm-standard/extensions/ADM_material_distance_lod_v1.md`,
+  `adm-standard/tools/test_material_distance_lod.py`,
+  `adm_blender/core/material_math.py`, `adm_blender/core/validate.py`, and
+  `.ai/TESTS.md`.
+
+### GPU texture cross-platform interoperability
+- **Severity:** Medium for assets that require a GPU primary or exact mip
+  behavior outside the verified Blender/Windows path.
+- **Cause:** ADM §8.6–§8.8 defines selected KTX2/DDS subsets, source and mip
+  preservation, scalar packing constraints, and renderer-local array use.
+  Focused tests cover codec behavior, byte-preserving export, R16 precision,
+  and World Tile resource limits, but no independent GPU upload or non-Windows
+  implementation has verified the full path.
+- **Workaround:** Use the required portable fallback when a reader does not
+  advertise the matching GPU texture capability. Do not rely on an
+  unverified platform-specific upload path.
+- **Next step:** Run official KTX validation and upload fixtures on supported
+  target GPUs and at least one non-Windows reader; compare decoded mip/channel
+  values and fallback selection without changing physical assignments.
+- **Evidence:** `adm-standard/ADM-1.0-SPEC.md` §8.6–§8.8,
+  `adm-standard/SPEC_GAPS.md`, `adm_blender/tests/test_gputex.py`,
+  `adm_blender/tests/test_texture_formats.py`, and focused World Tile tests.
+
+### Terrain stochastic sampling consumer support
+- **Severity:** High for assets that require stochastic terrain appearance.
+- **Cause:** The contract, deterministic reference math, independent vectors,
+  parameter/profile/stable-ID validation, and unsupported-required-reader
+  rejection are implemented. Neither World Tile nor Blender renders the
+  extension. Blender's available shader-node path has no exact unsigned
+  32-bit XOR/shift implementation for the normative cell hash.
+- **Workaround:** Do not mark the extension required for current consumers.
+  Keep the Blender validation error; do not substitute a floating-point hash.
+- **Next step:** Add World Tile authoring/rendering and physical-independence
+  tests, then provide an exact Blender hash implementation before enabling
+  Blender authoring or required import. Verify mip selection, POM order,
+  tile/floating-origin continuity, and rendered parity.
+- **Evidence:** `adm-standard/extensions/ADM_terrain_stochastic_sampling_v1.md`,
+  its fixtures and runner, `adm_blender/core/material_math.py`,
+  `adm_blender/core/validate.py`, and `adm_blender/tests/test_draft4.py`.

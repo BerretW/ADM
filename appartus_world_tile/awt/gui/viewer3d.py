@@ -684,7 +684,9 @@ class Viewer3D(QWidget):
                     if ((self._material.macro_color.path
                          and self._material.macro_color.projection == "SHARED_WORLD_XZ")
                             or (self._material.macro_normal.path
-                                and self._material.macro_normal.projection == "SHARED_WORLD_XZ")):
+                                and self._material.macro_normal.projection == "SHARED_WORLD_XZ")
+                            or self._material.anti_tiling.enabled
+                            or self._material.triplanar.enabled):
                         asset_position_attribute = "admAssetPositionSource"
                         mesh.point_data[asset_position_attribute] = tile["points"][keep]
                     slots = _slots(mask)
@@ -739,9 +741,15 @@ class Viewer3D(QWidget):
                         height_blend=self._material.height_blend_enabled,
                         transition=self._material.height_blend_transition,
                         strength=self._material.height_blend_strength, texture_units=units,
+                        blend_softness=[surface.blend_softness for surface in layers],
                         vertex_weights="layer_weights", uv_scales=self._material.uv_scale(tile_size, layers),
                         texture_cache=texture_cache, texture_budget_bytes=DETAIL_TEXTURE_BUDGET,
                         control_map_pixels=control_map_pixels,
+                        anti_tiling_seed=(self._material.anti_tiling.seed
+                                          if self._material.anti_tiling.enabled else None),
+                        anti_tiling_cell_size=self._material.anti_tiling.cell_size,
+                        anti_tiling_tile_size_m=tile_size,
+                        triplanar_tile_size_m=tile_size,
                         asset_position_attribute=asset_position_attribute,
                         diagnostic=(("control", self.weight_channel.currentIndex())
                                     if control_map_diagnostic else

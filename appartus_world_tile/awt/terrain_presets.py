@@ -14,7 +14,7 @@ from .material import MAX_TEXTURE_BYTES, TerrainMaterial, prepare_texture
 
 PRESET_FILE = "preset.json"
 PRESET_FORMAT = "appartus-world-tile-terrain-preset"
-PRESET_VERSION = 7
+PRESET_VERSION = 11
 MAX_PRESET_BYTES = 5 * 1024 * 1024
 _KEY_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 
@@ -55,6 +55,9 @@ def _texture_paths(surface) -> list[tuple[object, str]]:
     return [
         (surface, "albedo"),
         (surface, "normal"),
+        (surface.detail_maps, "albedo"),
+        (surface.detail_maps, "normal"),
+        (surface.detail_maps, "roughness"),
         (surface.metallic_map, "path"),
         (surface.roughness_map, "path"),
         (surface.ao_map, "path"),
