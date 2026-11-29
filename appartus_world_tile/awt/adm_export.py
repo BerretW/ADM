@@ -26,10 +26,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 
 import numpy as np
+from numba import njit
 
 from . import __version__
 from .heightmap import Heightmap, load_heightmap, sample_digest
-from .material import (GPU_ENCODINGS, SCALAR_GPU_ENCODINGS, SHADER_ID, SHADER_VERSION, SURFACES_PER_BIOME,
+from .material import (CHANNELS, GPU_ENCODINGS, SCALAR_GPU_ENCODINGS, SHADER_ID, SHADER_VERSION, SURFACES_PER_BIOME,
                        MapSlot, PreparedImage, Surface, TerrainMaterial,
                        MAX_TEXTURE_BYTES, MAX_TEXTURE_PIXELS, prepare_texture, srgb_to_linear)
 from .ply import read_ply, weight_fields
@@ -46,8 +47,10 @@ MODES = ("changed", "selected", "all")
 GPU_CONTAINERS = ("DDS", "KTX2")
 GPU_EXPORT_ENCODINGS = ("AUTO", "BC7", "RGBA8")
 PALETTE_CONFLICT_POLICIES = ("STRICT", "APPROXIMATE")
+CHUNK_CODECS = ("RAW", "ZSTD")
 PRESENT = 2  # a surface counts for a triangle when one corner weighs more than 2/255
 MAX_PALETTE_CONFLICT_DETAILS = 20
+MAX_DISPLACEMENT_PNG_CHUNKS = 65_536
 _SIDECAR_LOCK = threading.Lock()
 _CONTROL_MAP_CACHE_LOCK = threading.Lock()
 
@@ -70,6 +73,7 @@ class ExportSettings:
     palette_conflict_policy: str = "STRICT"
     convert_gpu_sources: bool = False
     control_map_resolution: int = 0  # 0 = disabled
+    chunk_codec: str = "RAW"
 
     def key(self) -> dict:
         """Settings that change the written files."""
@@ -77,7 +81,8 @@ class ExportSettings:
                 "gpu_container": self.gpu_container, "gpu_encoding": self.gpu_encoding,
                 "palette_conflict_policy": self.palette_conflict_policy,
                 "convert_gpu_sources": self.convert_gpu_sources,
-                "control_map_resolution": self.control_map_resolution}
+                "control_map_resolution": self.control_map_resolution,
+                "chunk_codec": self.chunk_codec}
 
     def validate_values(self) -> None:
         if not self.out_dir:
@@ -93,6 +98,8 @@ class ExportSettings:
         if (type(self.control_map_resolution) is not int
                 or self.control_map_resolution != 0 and not 2 <= self.control_map_resolution <= 4096):
             raise ValueError("Control Map resolution must be 0 (disabled) or an integer from 2 to 4096")
+        if self.chunk_codec not in CHUNK_CODECS:
+            raise ValueError("Unsupported chunk codec; choose RAW or ZSTD")
 
 
 @dataclass(frozen=True)
@@ -418,6 +425,9 @@ def prepare_adm_texture(path: str, role: str, gpu_container: str = "DDS",
     with Image.open(io.BytesIO(decoded.data)) as image:
         image.load()
         scalar16 = np.asarray(image)
+        if (role == "data" and decoded.mime == "image/png" and scalar16.ndim == 2
+                and scalar16.dtype == np.uint16 and "transparency" in image.info):
+            return PreparedTexture(decoded, None)
         if role in ("data", "detail_roughness") and scalar16.ndim == 2 and scalar16.dtype == np.uint16:
             blob, _kind = gputex.encode_scalar(scalar16, gpu_mime, "R16", mipmaps=True)
             fallback = decoded if role == "detail_roughness" else _png_scalar_image(scalar16, decoded.name)
@@ -519,7 +529,10 @@ def material_key(manifest: dict, material: TerrainMaterial, texture_hashes: dict
     """Material fingerprint plus the build's surface order (it maps weights to surfaces)."""
     tile_size = float(manifest["tile_size_m"])
     order = (manifest.get("texturing") or {}).get("surfaces") or []
-    return hashlib.blake2b(json.dumps([material.fingerprint(tile_size, texture_hashes=texture_hashes), order]).encode(),
+    fingerprint = material.fingerprint(tile_size, texture_hashes=texture_hashes)
+    if material.displacement.active:
+        fingerprint += ":displacement-shared-uv1-v1"
+    return hashlib.blake2b(json.dumps([fingerprint, order]).encode(),
                            digest_size=16).hexdigest()
 
 
@@ -640,9 +653,14 @@ def _tile_material_keys(manifest: dict, material: TerrainMaterial, fallback: str
         if not used:
             raise ValueError(f"{tile['id']}: empty used_surfaces metadata")
         subset = tuple(sorted(used))
+        if material.triplanar.enabled and len(subset) < 4:
+            padded = [i for i in range(len(surfaces)) if i not in subset][:4 - len(subset)]
+            subset = tuple(list(subset) + padded)
         cache_key = (subset, physical_key)
         if cache_key not in cached:
             fingerprint = material.fingerprint(tile_size, [surfaces[i] for i in subset], texture_hashes)
+            if material.displacement.active:
+                fingerprint += ":displacement-shared-uv1-v1"
             cached[cache_key] = hashlib.blake2b(
                 json.dumps([fingerprint, order, subset, physical_key]).encode(), digest_size=16).hexdigest()
         keys[tile["id"]] = cached[cache_key]
@@ -1271,6 +1289,409 @@ def _material_params(surfaces: list[Surface], uv_scale: list[float],
     return params
 
 
+def _validate_sampling_extensions(
+    material: TerrainMaterial, surfaces: list[Surface], constants
+) -> tuple[bool, bool, bool, str | None]:
+    anti_tiling_enabled = bool(material.anti_tiling.enabled)
+    stochastic_enabled = bool(material.stochastic.enabled)
+    triplanar_enabled = bool(material.triplanar.enabled)
+    if sum((anti_tiling_enabled, stochastic_enabled, triplanar_enabled)) > 1:
+        raise ValueError(
+            "Anti-tiling, stochastic sampling, and triplanar cannot be combined in ADM export")
+    active_extension = None
+    if anti_tiling_enabled:
+        material.anti_tiling.validate()
+        label = "Anti-tiling"
+        active_extension = constants.TERRAIN_ANTI_TILING_EXT
+    elif stochastic_enabled:
+        material.stochastic.validate()
+        label = "Stochastic sampling"
+        active_extension = constants.TERRAIN_STOCHASTIC_SAMPLING_EXT
+    elif triplanar_enabled:
+        material.triplanar.validate()
+        for surface in surfaces:
+            scale = surface.triplanar_scale
+            if (isinstance(scale, bool) or not isinstance(scale, (int, float))
+                    or not np.isfinite(scale) or not 0 < scale <= 1e6):
+                raise ValueError(
+                    f"Surface '{surface.name}': triplanar scale must be finite and in (0,1e6]")
+        label = "Triplanar projection"
+        active_extension = constants.TERRAIN_TRIPLANAR_EXT
+    else:
+        return False, False, False, None
+    if (SHADER_ID, material.terrain_shader_version) not in constants.TERRAIN_CONTROL_MAP_PROFILES:
+        raise ValueError(
+            f"{label} export is unsupported by terrain shader profile "
+            f"{SHADER_ID}@{material.terrain_shader_version}")
+    if len(surfaces) < 4:
+        raise ValueError(f"{label} export requires at least four defined terrain surfaces")
+    return anti_tiling_enabled, stochastic_enabled, triplanar_enabled, active_extension
+
+
+def _displacement_texture_key(material: TerrainMaterial, default_encoding: str) -> tuple[str, str, str, int | None]:
+    channel = material.displacement.channel if default_encoding in SCALAR_GPU_ENCODINGS else None
+    return material.displacement.path, "data", default_encoding, channel
+
+
+def _validate_exported_tile(
+    tile_id: str, validate, constants, data: bytes, path: str,
+    allowed_unsupported_extensions: Iterable[str] = (),
+) -> None:
+    result = validate.validate_adm_resolved(data, path)
+    if result.ok:
+        return
+    allowed = {
+        ext for ext in allowed_unsupported_extensions
+        if ext and ext not in constants.SUPPORTED_EXTENSIONS
+    }
+    if allowed and all(
+        err.code == "EXTENSION_UNSUPPORTED"
+        and err.path == "extensionsRequired"
+        and any(f"'{ext}'" in err.message for ext in allowed)
+        for err in result.errors
+    ):
+        return
+    raise ValueError(f"Tile {tile_id} failed ADM validation:\n{result.format(10)}")
+
+
+def _check_displacement_triangle_budget(masks_by_lod, assignment, level, tile_id):
+    for lod, masks in enumerate(masks_by_lod):
+        counts = {}
+        for mask in masks:
+            group = assignment[int(mask)]
+            counts[group] = counts.get(group, 0) + 1
+        for count in counts.values():
+            generated = count * 4 ** level
+            if generated > 1_000_000:
+                raise ValueError(f"{tile_id} LOD {lod}: material displacement would generate "
+                                 f"{generated:,} triangles in a primitive; the limit is 1,000,000")
+
+
+def _preflight_displacement_budget(manifest, tiles, level, external_control_map, check_topology,
+                                   check_cancelled):
+    from .displacement import verify_terrain_topology
+
+    for tile in tiles:
+        masks_by_lod = []
+        for lod, record in enumerate(tile["lods"]):
+            check_cancelled()
+            vertices, faces = read_ply(os.path.join(manifest["_dir"], record["file"]))
+            if check_topology:
+                geometry = tile_geometry(vertices, faces, tile["size_m"], False)
+                try:
+                    verify_terrain_topology(geometry["POSITION"], faces, tile["size_m"])
+                except ValueError as exc:
+                    raise ValueError(f"{tile['id']} LOD {lod}: {exc}") from exc
+            weights = np.column_stack([vertices[name] for name in weight_fields(vertices)]).astype(np.uint8)
+            masks_by_lod.append(triangle_masks(weights, faces)[0])
+        _sets, assignment = group_masks(np.concatenate(masks_by_lod))
+        if external_control_map:
+            assignment = {mask: 0 for mask in assignment}
+        _check_displacement_triangle_budget(masks_by_lod, assignment, level, tile["id"])
+
+
+def _displacement_boundary(tile, vertices, faces, axis, upper, compare_normals):
+    from .displacement import world_tile_uv
+
+    local = np.column_stack((vertices["x"], vertices["y"], vertices["z"])).astype(np.float64)
+    world = local + np.asarray(tile["origin_m"], dtype=np.float64)
+    uv = world_tile_uv(np.column_stack((vertices["s"], 1.0 - vertices["t"])),
+                       tile["ix"], tile["iy"])
+    edge_coordinate = float(tile["size_m"][axis]) if upper else 0.0
+    boundary = np.isclose(local[:, axis], edge_coordinate, rtol=0.0, atol=1e-5)
+    edges = np.concatenate((faces[:, (0, 1)], faces[:, (1, 2)], faces[:, (2, 0)]))
+    triangles = np.tile(np.arange(len(faces)), 3)
+    selected = boundary[edges[:, 0]] & boundary[edges[:, 1]]
+    edges, triangles = edges[selected], triangles[selected]
+    if not len(edges):
+        raise ValueError(f"{tile['id']}: displacement boundary has no triangle edges")
+    points = world[edges]
+    coords = uv[edges]
+    swap = np.lexsort((points[:, :, 2].T, points[:, :, 1].T, points[:, :, 0].T), axis=0)[0] == 1
+    points[swap] = points[swap, ::-1]
+    coords[swap] = coords[swap, ::-1]
+    records = np.concatenate((points[:, 0], coords[:, 0], points[:, 1], coords[:, 1]), axis=1)
+    if compare_normals:
+        base = world[faces[triangles]]
+        normals = np.cross(base[:, 1] - base[:, 0], base[:, 2] - base[:, 0])
+        lengths = np.linalg.norm(normals, axis=1)
+        if np.any(lengths <= 1e-12):
+            raise ValueError(f"{tile['id']}: cannot displace a degenerate boundary triangle")
+        records = np.column_stack((records, normals / lengths[:, None]))
+    return records[np.lexsort(tuple(records[:, i] for i in reversed(range(records.shape[1]))))]
+
+
+def _preflight_displacement_boundaries(manifest, tiles, changed_ids, stale_ids, compare_normals):
+    by_coord = {(tile["ix"], tile["iy"]): tile for tile in tiles}
+    cache = {}
+
+    def boundary(tile, lod, axis, upper):
+        key = (tile["id"], lod, axis, upper)
+        if key not in cache:
+            record = tile["lods"][lod]
+            vertices, faces = read_ply(os.path.join(manifest["_dir"], record["file"]))
+            cache[key] = _displacement_boundary(tile, vertices, faces, axis, upper, compare_normals)
+        return cache[key]
+
+    for (ix, iy), tile in by_coord.items():
+        for axis, neighbor_coord in ((0, (ix + 1, iy)), (1, (ix, iy + 1))):
+            neighbor = by_coord.get(neighbor_coord)
+            if neighbor is None or (tile["id"] not in changed_ids and neighbor["id"] not in changed_ids):
+                continue
+            stale = {tile["id"], neighbor["id"]} & stale_ids
+            if stale:
+                raise ValueError("Material displacement requires exporting changed adjacent tiles first: "
+                                 + ", ".join(sorted(stale)))
+            for lod in range(len(tile["lods"])):
+                for other_lod in range(len(neighbor["lods"])):
+                    left = boundary(tile, lod, axis, True)
+                    right = boundary(neighbor, other_lod, axis, False)
+                    if left.shape != right.shape or not np.allclose(left, right, rtol=0.0, atol=1e-12):
+                        raise ValueError(
+                            f"Material displacement boundaries differ between {tile['id']} LOD {lod} "
+                            f"and {neighbor['id']} LOD {other_lod}; rebuild matching tile edges and normals")
+
+
+@njit(cache=True)
+def _unfilter_png16_rows(rows: np.ndarray, bytes_per_pixel: int) -> None:
+    for y in range(rows.shape[0]):
+        filter_type = rows[y, 0]
+        for x in range(1, rows.shape[1]):
+            left = np.int32(rows[y, x - bytes_per_pixel]) if x > bytes_per_pixel else 0
+            up = np.int32(rows[y - 1, x]) if y else 0
+            upper_left = np.int32(rows[y - 1, x - bytes_per_pixel]) if y and x > bytes_per_pixel else 0
+            if filter_type == 1:
+                predictor = left
+            elif filter_type == 2:
+                predictor = up
+            elif filter_type == 3:
+                predictor = (left + up) // 2
+            elif filter_type == 4:
+                p = left + up - upper_left
+                pa, pb, pc = abs(p - left), abs(p - up), abs(p - upper_left)
+                predictor = left if pa <= pb and pa <= pc else up if pb <= pc else upper_left
+            else:
+                predictor = 0
+            rows[y, x] = (np.int32(rows[y, x]) + predictor) & 255
+
+
+def _png16_samples(image: PreparedImage, channel: int) -> np.ndarray:
+    import struct
+    import zlib
+
+    data = image.data
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("Invalid 16-bit PNG signature")
+
+    def chunk(offset):
+        if offset + 12 > len(data):
+            raise ValueError("Truncated 16-bit PNG")
+        length = struct.unpack_from(">I", data, offset)[0]
+        end = offset + 12 + length
+        if end > len(data):
+            raise ValueError("Truncated 16-bit PNG chunk")
+        tag = data[offset + 4:offset + 8]
+        if any(not (65 <= b <= 90 or 97 <= b <= 122) for b in tag) or tag[2] & 32:
+            raise ValueError("Invalid 16-bit PNG chunk type")
+        payload = memoryview(data)[offset + 8:offset + 8 + length]
+        checksum = struct.unpack_from(">I", data, offset + 8 + length)[0]
+        if zlib.crc32(payload, zlib.crc32(tag)) & 0xFFFFFFFF != checksum:
+            raise ValueError("Invalid 16-bit PNG chunk checksum")
+        return tag, payload, end
+
+    tag, header, offset = chunk(8)
+    if tag != b"IHDR" or len(header) != 13:
+        raise ValueError("Invalid 16-bit PNG header")
+    width, height, depth, color, compression, filtering, interlace = struct.unpack(">IIBBBBB", header)
+    if ((width, height) != (image.width, image.height) or not width or not height
+            or width * height > MAX_TEXTURE_PIXELS or depth != 16 or color not in (2, 4, 6)
+            or compression != 0 or filtering != 0 or interlace not in (0, 1)):
+        raise ValueError("Unsupported 16-bit PNG dimensions or encoding")
+    channels = {2: 3, 4: 2, 6: 4}[color]
+    layouts = ([(0, 0, 1, 1)] if not interlace else
+               [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4),
+                (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)])
+    passes = []
+    expected = 0
+    for x, y, dx, dy in layouts:
+        pass_width = max(0, (width - x + dx - 1) // dx)
+        pass_height = max(0, (height - y + dy - 1) // dy)
+        if pass_width and pass_height:
+            row_size = pass_width * channels * 2
+            passes.append((x, y, dx, dy, pass_width, pass_height, row_size))
+            expected += (row_size + 1) * pass_height
+    if 3 * len(data) + 2 * (expected + 1) + width * height * 16 > MAX_TEXTURE_BYTES:
+        raise ValueError("16-bit PNG displacement preflight exceeds the decoded texture memory budget")
+
+    compressed = bytearray()
+    seen_idat = False
+    seen_palette = False
+    transparency = None
+    after_idat = False
+    chunk_count = 1
+    while True:
+        chunk_count += 1
+        if chunk_count > MAX_DISPLACEMENT_PNG_CHUNKS:
+            raise ValueError("16-bit PNG displacement preflight exceeds the chunk count limit")
+        tag, payload, offset = chunk(offset)
+        if tag == b"IDAT":
+            if after_idat:
+                raise ValueError("Nonconsecutive 16-bit PNG IDAT chunks")
+            seen_idat = True
+            compressed.extend(payload)
+        elif tag == b"IEND":
+            if len(payload) or not seen_idat or offset != len(data):
+                raise ValueError("Invalid 16-bit PNG ending")
+            break
+        else:
+            after_idat = seen_idat
+            if tag == b"tRNS":
+                if after_idat or transparency is not None or color != 2 or len(payload) != 6:
+                    raise ValueError("Invalid 16-bit PNG transparency")
+                transparency = struct.unpack(">HHH", payload)
+            elif tag == b"PLTE":
+                if (after_idat or seen_palette or transparency is not None or color == 4
+                        or len(payload) == 0 or len(payload) > 768 or len(payload) % 3):
+                    raise ValueError("Invalid 16-bit PNG palette")
+                seen_palette = True
+            elif not tag[0] & 32:
+                raise ValueError(f"Unsupported critical 16-bit PNG chunk {tag!r}")
+
+    decoder = zlib.decompressobj()
+    try:
+        raw = decoder.decompress(compressed, expected + 1)
+    except zlib.error as exc:
+        raise ValueError(f"Invalid 16-bit PNG compression: {exc}") from exc
+    if len(raw) != expected or not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
+        raise ValueError("Invalid or oversized 16-bit PNG data")
+    del compressed
+    unfiltered = np.frombuffer(raw, dtype=np.uint8).copy()
+    del raw
+    samples = np.empty((height, width), dtype=np.float64)
+    offset = 0
+    for x, y, dx, dy, pass_width, pass_height, row_size in passes:
+        end = offset + (row_size + 1) * pass_height
+        rows = unfiltered[offset:end].reshape(pass_height, row_size + 1)
+        offset = end
+        if np.any(rows[:, 0] > 4):
+            raise ValueError("Invalid 16-bit PNG row filter")
+        if np.any(rows[:, 0]):
+            _unfilter_png16_rows(rows, channels * 2)
+        pixels = np.ndarray((pass_height, pass_width, channels), dtype=">u2", buffer=rows, offset=1,
+                            strides=(row_size + 1, channels * 2, 2))
+        target = samples[y:height:dy, x:width:dx]
+        if channel == 3 and channels == 3:
+            if transparency is None:
+                target.fill(1.0)
+            else:
+                target[:] = ~np.all(pixels == transparency, axis=2)
+        else:
+            source_channel = (0 if channel < 3 else 1) if channels == 2 else channel
+            np.divide(pixels[..., source_channel], 65535.0, out=target)
+    return samples
+
+
+def _displacement_image_samples(image: PreparedImage, channel: int, level: int = 0) -> tuple[np.ndarray, float]:
+    from PIL import Image
+    from adm_blender.core import gputex
+
+    if image.mime in (gputex.MIME_DDS, gputex.MIME_KTX2):
+        import struct
+
+        info = gputex.parse(image.data, image.mime, strict=True)
+        if info["kind"] in ("R8", "R16", "BC4"):
+            scalar = gputex.decode_scalar_level(image.data, info, level)
+            if channel == 0:
+                divisor = 65535.0 if scalar.dtype == np.uint16 else 255.0
+                samples = scalar.astype(np.float64) / divisor
+            else:
+                samples = np.full(scalar.shape, 1.0 if channel == 3 else 0.0, dtype=np.float64)
+        else:
+            rgb_only = image.mime == gputex.MIME_KTX2 and struct.unpack_from("<I", image.data, 12)[0] in (131, 132)
+            samples = gputex.decode_level(image.data, info, level, rgb_only)[..., channel].astype(np.float64) / 255.0
+        # Block decoders can round interpolated values differently from hardware.
+        compressed_channel = info["kind"].startswith("BC") and (info["kind"] != "BC4" or channel == 0)
+        return samples, 1.0 / 255.0 if compressed_channel else 0.0
+    if image.mime != "image/png":
+        raise ValueError(f"Unsupported displacement image format {image.mime!r}")
+    if level != 0:
+        raise ValueError("PNG displacement images have no stored mip levels")
+    if len(image.data) < 26:
+        raise ValueError("Displacement PNG has a truncated header")
+    depth, color_type = image.data[24], image.data[25]
+    if depth == 16 and color_type in (2, 4, 6):
+        return _png16_samples(image, channel), 0.0
+    with Image.open(io.BytesIO(image.data)) as decoded:
+        decoded.load()
+        if depth == 16:
+            if color_type != 0:
+                raise ValueError("Displacement preflight cannot decode multi-channel 16-bit PNG without "
+                                 "losing precision; use a scalar R16 texture")
+            values = np.asarray(decoded)
+            if values.dtype != np.uint16:
+                raise ValueError("Displacement preflight could not preserve 16-bit PNG precision")
+            if channel == 3:
+                transparent = decoded.info.get("transparency")
+                samples = (np.ones(values.shape, dtype=np.float64) if transparent is None
+                           else (values != transparent).astype(np.float64))
+            else:
+                samples = values.astype(np.float64) / 65535.0
+        else:
+            samples = np.asarray(decoded.convert("RGBA"), dtype=np.uint8)[..., channel].astype(np.float64) / 255.0
+    return samples, 0.0
+
+
+def _preflight_displaced_internal_edges(manifest, tiles, settings, prepared, check_cancelled):
+    from .displacement import verify_displaced_internal_edges, world_tile_uv
+    from adm_blender.core import gputex
+
+    channel = settings.channel
+    if prepared.channel_remapped or (channel in (1, 2) and prepared.grayscale_source):
+        channel = 0
+    all_samples_zero = True
+    for label, image in (("primary", prepared.primary), ("fallback", prepared.fallback)):
+        if image is None:
+            continue
+        levels = (len(gputex.parse(image.data, image.mime, strict=True)["levels"])
+                  if image.mime in (gputex.MIME_DDS, gputex.MIME_KTX2) else 1)
+        for level in range(levels):
+            check_cancelled()
+            try:
+                samples, uncertainty = _displacement_image_samples(image, channel, level)
+            except ValueError as exc:
+                raise ValueError(f"Material displacement {label} image mip {level} preflight: {exc}") from exc
+            lower = max(0.0, float(np.min(samples)) - uncertainty)
+            upper = min(1.0, float(np.max(samples)) + uncertainty)
+            if settings.invert:
+                lower, upper = 1.0 - upper, 1.0 - lower
+            all_samples_zero &= lower == upper == settings.reference_height
+            for tile in tiles:
+                for lod, record in enumerate(tile["lods"]):
+                    check_cancelled()
+                    vertices, faces = read_ply(os.path.join(manifest["_dir"], record["file"]))
+                    geom = tile_geometry(vertices, faces, tile["size_m"], False)
+                    uv = world_tile_uv(geom["TEXCOORD_0"], tile["ix"], tile["iy"])
+                    try:
+                        verify_displaced_internal_edges(
+                            geom["POSITION"], faces, uv, settings, samples, uncertainty, check_cancelled)
+                    except ValueError as exc:
+                        raise ValueError(f"{tile['id']} LOD {lod}, displacement {label} image mip {level}: {exc}") from exc
+    if not all_samples_zero:
+        for tile in tiles:
+            for lod, record in enumerate(tile["lods"]):
+                check_cancelled()
+                vertices, faces = read_ply(os.path.join(manifest["_dir"], record["file"]))
+                geom = tile_geometry(vertices, faces, tile["size_m"], False)
+                uv = world_tile_uv(geom["TEXCOORD_0"], tile["ix"], tile["iy"])
+                try:
+                    verify_displaced_internal_edges(
+                        geom["POSITION"], faces, uv, settings, np.zeros((1, 1)),
+                        check_cancelled=check_cancelled, unknown_runtime_mips=True)
+                except ValueError as exc:
+                    raise ValueError(f"{tile['id']} LOD {lod}, displacement runtime mip preflight: {exc}") from exc
+    return all_samples_zero
+
+
 # ---------------------------------------------------------------------------------- tile
 def build_tile_document(manifest: dict, tile: dict, material: TerrainMaterial, settings: ExportSettings,
                         texture_assets: dict[tuple[str, str, str, int | None], PreparedTexture],
@@ -1299,6 +1720,8 @@ def build_tile_document(manifest: dict, tile: dict, material: TerrainMaterial, s
     b = buffers.BinBuilder()
     tile_size = float(manifest["tile_size_m"])
     surfaces = build_surfaces(manifest, material)
+    (anti_tiling_enabled, stochastic_enabled, triplanar_enabled,
+     _sampling_ext) = _validate_sampling_extensions(material, surfaces, constants)
     uv_all = material.uv_scale(tile_size, surfaces)
 
     lods = []
@@ -1324,6 +1747,9 @@ def build_tile_document(manifest: dict, tile: dict, material: TerrainMaterial, s
         external_mask = sum(1 << index for index in external_slots)
         sets = [external_mask]
         assign = {int(mask): 0 for mask in assign}
+    if material.displacement.enabled:
+        _check_displacement_triangle_budget(
+            [lod[2] for lod in lods], assign, material.displacement.subdivision_level, tile["id"])
     if control_map_source is not None:
         palette_pixels = len(sets) * control_map_dimensions[0] * control_map_dimensions[1]
         if palette_pixels > 16_777_216:
@@ -1364,11 +1790,40 @@ def build_tile_document(manifest: dict, tile: dict, material: TerrainMaterial, s
                          "measurable weight reduction.")
     used = sorted({i for s in sets for i in _slots(s)})
     advanced = material.terrain_shader_version in ("2.1.0", "2.2.0")
-    tangents = any(
-        surfaces[i].normal
-        or (advanced and material.parallax_mode != "NONE" and surfaces[i].height_map.path
-            and surfaces[i].parallax_scale > 0.0)
-        for i in used
+    parallax_self_shadow_enabled = bool(material.parallax_self_shadow.enabled)
+    if parallax_self_shadow_enabled:
+        material.parallax_self_shadow.validate()
+        if material.parallax_mode != "PARALLAX_OCCLUSION":
+            raise ValueError("Parallax self-shadowing requires parallax_mode PARALLAX_OCCLUSION")
+    displacement_active = material.displacement.active
+    if displacement_active:
+        material.displacement.validate()
+    distance_lod_enabled = bool(material.distance_lod.enabled)
+    if distance_lod_enabled:
+        material.distance_lod.validate()
+    distance_lod_features = {
+        feature
+        for band in (material.distance_lod.bands if distance_lod_enabled else ())
+        for feature in band.preferred_features
+    }
+    if "POM" in distance_lod_features and material.parallax_mode != "PARALLAX_OCCLUSION":
+        raise ValueError("Material distance LOD feature POM requires parallax_mode PARALLAX_OCCLUSION")
+    if "PARALLAX" in distance_lod_features and material.parallax_mode not in ("PARALLAX", "PARALLAX_OCCLUSION"):
+        raise ValueError(
+            "Material distance LOD feature PARALLAX requires parallax_mode PARALLAX or PARALLAX_OCCLUSION")
+    needs_material_height = (
+        parallax_self_shadow_enabled
+        or "PARALLAX" in distance_lod_features
+        or "POM" in distance_lod_features
+    )
+    tangents = (
+        any(
+            surfaces[i].normal
+            or (advanced and material.parallax_mode != "NONE" and surfaces[i].height_map.path
+                and surfaces[i].parallax_scale > 0.0)
+            for i in used
+        )
+        or (needs_material_height and material.parallax_mode != "NONE")
     )
 
     images: list[dict] = []
@@ -1474,6 +1929,14 @@ def build_tile_document(manifest: dict, tile: dict, material: TerrainMaterial, s
         macro_normal_key = (material.macro_normal.path, "macro_normal", "BC5", None)
         macro_normal_texture_index = prepared_texture_index(
             macro_normal_key, texture_assets[macro_normal_key])
+    displacement_texture_index = None
+    displacement_channel = material.displacement.channel
+    if displacement_active:
+        displacement_key = _displacement_texture_key(material, settings.gpu_encoding)
+        prepared_disp = texture_assets[displacement_key]
+        displacement_texture_index = prepared_texture_index(displacement_key, prepared_disp)
+        if prepared_disp.channel_remapped or (displacement_channel in (1, 2) and prepared_disp.grayscale_source):
+            displacement_channel = 0
     detail_maps_enabled = any(
         surface.detail_maps.albedo or surface.detail_maps.normal or surface.detail_maps.roughness
         for surface in surfaces
@@ -1508,6 +1971,8 @@ def build_tile_document(manifest: dict, tile: dict, material: TerrainMaterial, s
         if normal_strength_enabled:
             slots = slots + [i for i in range(len(surfaces)) if i not in slots][:4 - len(slots)]
         if blend_softness_enabled:
+            slots = slots + [i for i in range(len(surfaces)) if i not in slots][:4 - len(slots)]
+        if anti_tiling_enabled or stochastic_enabled or triplanar_enabled:
             slots = slots + [i for i in range(len(surfaces)) if i not in slots][:4 - len(slots)]
         palette_slots.append(slots)
         chosen = [surfaces[i] for i in slots]
@@ -1639,6 +2104,113 @@ def build_tile_document(manifest: dict, tile: dict, material: TerrainMaterial, s
                 "surfaceIds": [surface.id for surface in chosen],
                 "porosities": [float(surface.porosity) for surface in chosen],
             }
+        if anti_tiling_enabled:
+            if len(chosen) != 4:
+                raise ValueError("Anti-tiling requires four stable IDs per palette")
+            exported_material["extensions"][constants.TERRAIN_ANTI_TILING_EXT] = {
+                "version": "1.0.0",
+                "seed": int(material.anti_tiling.seed),
+                "cellSize": float(material.anti_tiling.cell_size),
+            }
+        if stochastic_enabled:
+            if len(chosen) != 4:
+                raise ValueError("Stochastic sampling requires four stable IDs per palette")
+            exported_material["extensions"][constants.TERRAIN_STOCHASTIC_SAMPLING_EXT] = {
+                "version": "1.0.0",
+                "mode": "STOCHASTIC_BLEND",
+                "seed": int(material.stochastic.seed),
+                "cellSize": float(material.stochastic.cell_size),
+                "offsetStrength": float(material.stochastic.offset_strength),
+                "blendSharpness": float(material.stochastic.blend_sharpness),
+                "variationStrength": float(material.stochastic.variation_strength),
+            }
+        if triplanar_enabled:
+            if len(chosen) != 4:
+                raise ValueError("Triplanar projection requires four stable IDs per palette")
+            exported_material["extensions"][constants.TERRAIN_TRIPLANAR_EXT] = {
+                "version": "1.0.0",
+                "scale": float(material.triplanar.scale),
+                "blendPower": int(material.triplanar.blend_power),
+                "layerScale": [float(surface.triplanar_scale) for surface in chosen],
+                "offset": [float(value) for value in material.triplanar.offset],
+            }
+        if needs_material_height:
+            height_surface = next((surface for surface in chosen if surface.height_map.path), None)
+            if height_surface is None:
+                raise ValueError(
+                    "Parallax self-shadowing and distance LOD PARALLAX/POM require a surface height map "
+                    "in each exported palette")
+            h_slot = height_surface.height_map
+            h_prepared = texture_assets[_texture_key(height_surface, "height", settings.gpu_encoding)]
+            h_channel = (0 if (h_prepared.channel_remapped
+                               or (h_slot.channel in (1, 2) and h_prepared.grayscale_source))
+                         else h_slot.channel)
+            exported_material["extensions"][constants.MATERIAL_HEIGHT_EXT] = {
+                "version": "1.0.0",
+                "heightTexture": {"index": texture_index(height_surface, "height"), "texCoord": 0},
+                "channel": CHANNELS[h_channel],
+                "invert": bool(h_slot.invert),
+                "scale": float(height_surface.height_scale),
+                "bias": float(height_surface.height_bias),
+                "parallaxMode": material.parallax_mode,
+                "parallaxScale": float(height_surface.parallax_scale),
+                "pomMinSteps": int(material.parallax_min_steps),
+                "pomMaxSteps": int(material.parallax_max_steps),
+            }
+        if parallax_self_shadow_enabled:
+            pss = material.parallax_self_shadow
+            exported_material["extensions"][constants.PARALLAX_SELF_SHADOW_EXT] = {
+                "version": "1.0.0",
+                "strength": float(pss.strength),
+                "bias": float(pss.bias),
+                "minimumLightZ": float(pss.minimum_light_z),
+                "minSteps": int(pss.min_steps),
+                "maxSteps": int(pss.max_steps),
+            }
+        if displacement_active:
+            disp = material.displacement
+            exported_material["extensions"][constants.MATERIAL_DISPLACEMENT_EXT] = {
+                "version": "1.0.0",
+                "enabled": bool(disp.enabled),
+                "displacementTexture": {"index": displacement_texture_index, "texCoord": 1},
+                "channel": CHANNELS[displacement_channel],
+                "invert": bool(disp.invert),
+                "scaleMeters": float(disp.scale_meters),
+                "referenceHeight": float(disp.reference_height),
+                "maxDisplacementMeters": float(disp.max_displacement_meters),
+                "direction": disp.direction,
+                "geometryState": disp.geometry_state,
+                "subdivisionLevel": int(disp.subdivision_level),
+                "lodPolicy": disp.lod_policy,
+            }
+        if distance_lod_enabled:
+            feature_extensions = {
+                "PARALLAX": constants.MATERIAL_HEIGHT_EXT,
+                "POM": constants.MATERIAL_HEIGHT_EXT,
+                "SELF_SHADOW": constants.PARALLAX_SELF_SHADOW_EXT,
+                "DETAIL_MAPS": constants.TERRAIN_DETAIL_MAPS_EXT,
+                "MACRO_COLOR": constants.TERRAIN_MACRO_COLOR_EXT,
+                "MACRO_NORMAL": constants.TERRAIN_MACRO_NORMAL_EXT,
+                "ANTI_TILING": constants.TERRAIN_ANTI_TILING_EXT,
+                "TRIPLANAR": constants.TERRAIN_TRIPLANAR_EXT,
+            }
+            for feature in sorted(distance_lod_features):
+                req_ext = feature_extensions.get(feature)
+                if req_ext and req_ext not in exported_material["extensions"]:
+                    raise ValueError(
+                        f"Material distance LOD feature {feature} requires extension '{req_ext}' on the material")
+            exported_material["extensions"][constants.MATERIAL_DISTANCE_LOD_EXT] = {
+                "version": "1.0.0",
+                "bands": [
+                    {
+                        "startMeters": float(band.start_meters),
+                        "endMeters": float(band.end_meters),
+                        "transitionMeters": float(band.transition_meters),
+                        "preferredFeatures": list(band.preferred_features),
+                    }
+                    for band in material.distance_lod.bands
+                ],
+            }
         if base.albedo:
             exported_material["baseColorTexture"] = {"index": texture_index(base, "albedo")}
         if base.normal:
@@ -1657,6 +2229,10 @@ def build_tile_document(manifest: dict, tile: dict, material: TerrainMaterial, s
         stats["conflicts"] += conflicts
         stats["conflicts_by_lod"].append(conflicts)
         geom = tile_geometry(vertices, faces, tile["size_m"], tangents)
+        if displacement_active:
+            from .displacement import world_tile_uv
+
+            geom["TEXCOORD_1"] = world_tile_uv(geom["TEXCOORD_0"], tile["ix"], tile["iy"])
         geom["weights"] = effective_weights
         affected = reduction_errors[reduction_errors > 0]
         stats["reduced_vertices"] += int(len(affected))
@@ -1675,7 +2251,8 @@ def build_tile_document(manifest: dict, tile: dict, material: TerrainMaterial, s
             vertex_weight_sums[slots] += encoded_weights[:, :len(slots)].sum(axis=0, dtype=np.uint64)
             vertex_weight_samples += len(keep)
             attributes = {name: b.add_accessor(geom[name][keep], "F32", acc_type) for name, acc_type in
-                          (("POSITION", "VEC3"), ("NORMAL", "VEC3"), ("TANGENT", "VEC4"), ("TEXCOORD_0", "VEC2"))
+                          (("POSITION", "VEC3"), ("NORMAL", "VEC3"), ("TANGENT", "VEC4"),
+                           ("TEXCOORD_0", "VEC2"), ("TEXCOORD_1", "VEC2"))
                           if name in geom}
             attributes["COLOR_1"] = b.add_accessor(encoded_weights, "U8", "VEC4", normalized=True)
             index_type = "U16" if len(keep) <= 65535 else "U32"
@@ -1798,6 +2375,26 @@ def build_tile_document(manifest: dict, tile: dict, material: TerrainMaterial, s
         required_extensions.append(constants.TERRAIN_LAYER_BLEND_SOFTNESS_EXT)
     if material.terrain_porosity_enabled:
         extensions.append(constants.TERRAIN_LAYER_POROSITY_EXT)
+    if anti_tiling_enabled:
+        extensions.append(constants.TERRAIN_ANTI_TILING_EXT)
+        required_extensions.append(constants.TERRAIN_ANTI_TILING_EXT)
+    if stochastic_enabled:
+        extensions.append(constants.TERRAIN_STOCHASTIC_SAMPLING_EXT)
+        required_extensions.append(constants.TERRAIN_STOCHASTIC_SAMPLING_EXT)
+    if triplanar_enabled:
+        extensions.append(constants.TERRAIN_TRIPLANAR_EXT)
+        required_extensions.append(constants.TERRAIN_TRIPLANAR_EXT)
+    if needs_material_height and materials:
+        extensions.append(constants.MATERIAL_HEIGHT_EXT)
+    if parallax_self_shadow_enabled and materials:
+        extensions.append(constants.PARALLAX_SELF_SHADOW_EXT)
+        required_extensions.append(constants.PARALLAX_SELF_SHADOW_EXT)
+    if displacement_active and materials:
+        extensions.append(constants.MATERIAL_DISPLACEMENT_EXT)
+        if material.displacement.enabled:
+            required_extensions.append(constants.MATERIAL_DISPLACEMENT_EXT)
+    if distance_lod_enabled and materials:
+        extensions.append(constants.MATERIAL_DISTANCE_LOD_EXT)
     if physical_material_records:
         extensions.append(constants.PHYSICAL_SURFACES_EXT)
         required_extensions.append(constants.PHYSICAL_SURFACES_EXT)
@@ -1849,8 +2446,14 @@ def export_tiles(
     if material.has_physical_paint() and not manifest.get("collision"):
         raise ValueError("Physical surface paint requires built collision meshes; enable collision generation and rebuild")
     _buffers, _constants, container, validate = _core()
+    chunk_codec_id = container.CODEC_ZSTD if settings.chunk_codec == "ZSTD" else container.CODEC_RAW
+    if chunk_codec_id == container.CODEC_ZSTD and not container.has_zstd():
+        raise ValueError("ZSTD chunk compression requires Python 3.14+ compression.zstd or zstandard")
     report = progress or (lambda fraction, message: None)
     is_cancelled = cancelled or (lambda: False)
+    def check_cancelled():
+        if is_cancelled():
+            raise Cancelled()
     started = time.perf_counter()
     out_dir = os.path.abspath(settings.out_dir)
     os.makedirs(out_dir, exist_ok=True)
@@ -1858,6 +2461,8 @@ def export_tiles(
 
     report(0.0, "Hashing material")
     surfaces = build_surfaces(manifest, material)
+    (_anti_tiling, _stochastic, _triplanar,
+     sampling_extension) = _validate_sampling_extensions(material, surfaces, _constants)
     texture_hashes: dict[str, str] = {}
     material_fp = material_key(manifest, material, texture_hashes)
     control_map_data = None
@@ -1877,6 +2482,11 @@ def export_tiles(
         tile_material_keys = _include_control_map_source(tile_material_keys, control_map_digest)
     texture_flags = _tile_texture_settings(manifest, material)
     warnings = []
+    if (material.displacement.enabled and material.displacement.scale_meters > 0
+            and material.displacement.max_displacement_meters > 0):
+        warnings.append("Material displacement export preflights stored primary mip levels and the fallback image; "
+                        "continuity with runtime-generated mip levels is not verified. "
+                        "Adjacent triangles can select different mip levels even when their edge UVs match.")
     if rules_outdated(manifest, material):
         warnings.append("Biomes, paint or surfaces changed since the build; rebuild to update the vertex layers")
     if material.terrain_shader_version in ("2.1.0", "2.2.0"):
@@ -1909,6 +2519,17 @@ def export_tiles(
     else:
         todo = changed_tiles(manifest, material, settings, material_fp, tile_material_keys,
                              control_map_digest, seam_digests)
+
+    if todo and material.displacement.enabled:
+        _preflight_displacement_budget(
+            manifest, [tiles[tile_id] for tile_id in todo], material.displacement.subdivision_level,
+            control_map_data is not None and "external_mask" in control_map_data,
+            material.displacement.scale_meters > 0 and material.displacement.max_displacement_meters > 0,
+            check_cancelled)
+        present = [tile for tile_id, tile in tiles.items()
+                   if tile_id in todo or os.path.isfile(os.path.join(out_dir, f"{tile_id}.adm"))]
+        stale = set(changed_tiles(manifest, material, settings, material_fp, tile_material_keys,
+                                  control_map_digest, seam_digests)) - set(todo)
 
     if settings.palette_conflict_policy == "STRICT" and todo:
         conflicts_by_tile_lod = {}
@@ -1967,7 +2588,10 @@ def export_tiles(
             texture_keys[(material.macro_color.path, "macro_color", settings.gpu_encoding, None)] = None
         if material.macro_normal.path:
             texture_keys[(material.macro_normal.path, "macro_normal", "BC5", None)] = None
+        if material.displacement.active:
+            texture_keys[_displacement_texture_key(material, settings.gpu_encoding)] = None
         for key in texture_keys:
+            check_cancelled()
             path, role, encoding, channel = key
             prepared = prepare_adm_texture(path, role, settings.gpu_container, encoding,
                                            settings.convert_gpu_sources, channel)
@@ -1994,7 +2618,20 @@ def export_tiles(
                 for slot in (surface.metallic_map, surface.roughness_map, surface.ao_map, surface.height_map)
             ):
                 warnings.append(f"Grayscale texture '{path}' uses red for green/blue channel selections in ADM.")
-            if not settings.embed_textures:
+        all_samples_zero = False
+        if (material.displacement.enabled and material.displacement.scale_meters > 0
+                and material.displacement.max_displacement_meters > 0):
+            all_samples_zero = _preflight_displaced_internal_edges(
+                manifest, [tiles[tile_id] for tile_id in todo], material.displacement,
+                texture_assets[_displacement_texture_key(material, settings.gpu_encoding)],
+                check_cancelled)
+        if material.displacement.enabled:
+            _preflight_displacement_boundaries(
+                manifest, present, set(todo), stale,
+                material.displacement.scale_meters > 0 and material.displacement.max_displacement_meters > 0
+                and not all_samples_zero)
+        if not settings.embed_textures:
+            for key, prepared in texture_assets.items():
                 primary_uri = _texture_uri(prepared.primary)
                 fallback_uri = None
                 _write_sidecar(out_dir, primary_uri, prepared.primary.data)
@@ -2005,6 +2642,12 @@ def export_tiles(
                     _write_sidecar(out_dir, _texture_uri(prepared.pbr_normal), prepared.pbr_normal.data)
                 texture_uris[key] = (primary_uri, fallback_uri)
 
+    allowed_unsupported = [sampling_extension] if sampling_extension else []
+    if material.parallax_self_shadow.enabled:
+        allowed_unsupported.append(_constants.PARALLAX_SELF_SHADOW_EXT)
+    if material.displacement.enabled:
+        allowed_unsupported.append(_constants.MATERIAL_DISPLACEMENT_EXT)
+
     def run(tile_id: str):
         if is_cancelled():
             raise Cancelled()
@@ -2012,12 +2655,10 @@ def export_tiles(
         doc, chunks, stats = build_tile_document(
             manifest, tile, material, settings, texture_assets, texture_uris, control_map_data,
             shared_boundary_masks, control_map_dimensions)
-        data = container.write_container(_constants.ADM_MAGIC, doc, chunks)
+        data = container.write_container(_constants.ADM_MAGIC, doc, chunks, codec=chunk_codec_id)
         path = os.path.join(out_dir, f"{tile_id}.adm")
         if settings.validate:
-            result = validate.validate_adm_resolved(data, path)
-            if not result.ok:
-                raise ValueError(f"Tile {tile_id} failed ADM validation:\n{result.format(10)}")
+            _validate_exported_tile(tile_id, validate, _constants, data, path, allowed_unsupported)
         _atomic_write(path, data)
         return tile_id, len(data), stats
 

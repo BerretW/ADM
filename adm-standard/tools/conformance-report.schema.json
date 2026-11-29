@@ -1,0 +1,201 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://adm-standard.org/schemas/conformance-report/1.0.0/conformance-report.schema.json",
+  "title": "ADM 1.0 Independent Conformance Report",
+  "description": "Strict schema for an independent ADM 1.0 implementation conformance test report.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "implementation",
+    "admVersion",
+    "generatedAt",
+    "capabilities",
+    "fixtures",
+    "expectations",
+    "summary"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": "1.0.0",
+      "description": "Schema version of this conformance report format."
+    },
+    "implementation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version", "language", "runtime"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the ADM implementation under test."
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Version string of the implementation."
+        },
+        "language": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Primary implementation language (e.g. Rust, C++, TypeScript, Python)."
+        },
+        "runtime": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Runtime or toolchain environment used to run the suite."
+        },
+        "commit": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional VCS commit hash or revision identifier."
+        }
+      }
+    },
+    "admVersion": {
+      "const": "1.0",
+      "description": "ADM specification version targeted by the report."
+    },
+    "generatedAt": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:\\d{2})$",
+      "description": "ISO-8601 UTC or offset timestamp when the report was generated."
+    },
+    "capabilities": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "description": "ADM capability IDs claimed by the implementation.",
+      "items": {
+        "type": "string",
+        "pattern": "^ADM-[A-Z0-9]+(?:-[A-Z0-9]+)*-[0-9]+$"
+      }
+    },
+    "fixtures": {
+      "type": "array",
+      "description": "Per-fixture conformance results.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "sha256", "expected", "actual", "passed"],
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "description": "POSIX relative path to the fixture inside adm-standard/fixtures/."
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "Lowercase hex SHA-256 digest of the fixture file tested."
+          },
+          "expected": {
+            "type": "string",
+            "enum": ["valid", "invalid", "semantic_invalid"],
+            "description": "Expected validity classification of the fixture."
+          },
+          "actual": {
+            "type": "string",
+            "enum": ["valid", "invalid", "semantic_invalid", "error"],
+            "description": "Actual classification produced by the implementation."
+          },
+          "passed": {
+            "type": "boolean",
+            "description": "Whether the implementation's result matched the expected outcome."
+          },
+          "errorCode": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional ADM or implementation error code reported for rejected fixtures."
+          },
+          "notes": {
+            "type": "string",
+            "description": "Optional diagnostic notes for this fixture."
+          }
+        }
+      }
+    },
+    "expectations": {
+      "type": "array",
+      "description": "Per-expectation-vector conformance results.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "sha256", "passed", "casesPassed", "casesFailed"],
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "description": "POSIX relative path to the expectation JSON inside adm-standard/fixtures/."
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "Lowercase hex SHA-256 digest of the expectation file."
+          },
+          "passed": {
+            "type": "boolean",
+            "description": "Whether all cases in this expectation file passed."
+          },
+          "casesPassed": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of individual expectation cases that passed."
+          },
+          "casesFailed": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of individual expectation cases that failed."
+          },
+          "notes": {
+            "type": "string",
+            "description": "Optional diagnostic notes for this expectation file."
+          }
+        }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "totalFixtures",
+        "passedFixtures",
+        "failedFixtures",
+        "totalExpectations",
+        "passedExpectations",
+        "failedExpectations",
+        "allPassed"
+      ],
+      "properties": {
+        "totalFixtures": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "passedFixtures": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failedFixtures": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "totalExpectations": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "passedExpectations": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "failedExpectations": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "allPassed": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}

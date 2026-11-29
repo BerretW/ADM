@@ -136,9 +136,9 @@ assignments, or any view-independent physical result.
 - `TSS-006`: verify per-tap POM order, bounded sample count, and unchanged
   physical assignments.
 
-World Tile provides a preview-only VTK implementation, but it does not export
-or import this required extension. Tests verify compensated floating-origin
-shifts and derivative-driven minification; complete mip/LOD and full
-filter-footprint conformance remain open. Blender does not implement the
-stochastic hash path and rejects the required extension. Do not treat preview
-support as required-asset consumer support.
+World Tile exports this required extension and provides a partial VTK preview.
+Tests verify compensated floating-origin shifts and derivative-driven
+minification; complete mip/LOD and full filter-footprint conformance remain
+open. Blender can author, import, and export it, but its Cycles SVM preview
+cannot reproduce the normative hash. Do not treat preview support as full
+consumer conformance.

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import os
+import weakref
 
 import numpy as np
-from PySide6.QtCore import QThread, Qt, Signal
+from PySide6.QtCore import QThread, QTimer, Qt, Signal
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel, QPushButton,
                                QVBoxLayout, QWidget)
 
@@ -248,7 +249,7 @@ class _Loader(QThread):
 
 
 class _Baker(QThread):
-    baked = Signal(int, object)
+    baked = Signal(int, object, object)
     failed = Signal(str)
 
     def __init__(self, generation, manifest, material, tiles, parent=None):
@@ -260,7 +261,7 @@ class _Baker(QThread):
         from ..bake import bake
 
         try:
-            self.baked.emit(self._generation, bake(*self._args))
+            self.baked.emit(self._generation, tuple(self._args[2]), bake(*self._args))
         except Exception as exc:  # reported in the UI
             self.failed.emit(f"Could not bake the material preview: {exc}")
 
@@ -273,6 +274,7 @@ class Viewer3D(QWidget):
         self._data: dict = {}
         self._loader: _Loader | None = None
         self._pending = False
+        self._shutdown = False
         self._actor = None
         self._extra_actors = []
         self._framed: tuple | None = None
@@ -350,6 +352,9 @@ class Viewer3D(QWidget):
         self._tiles = []
         self._data = {}
         self._collision_info = []
+        self._bake_generation += 1
+        self._baked = None
+        self._baked_key = None
         self.collision.blockSignals(True)
         self.collision.setChecked(False)
         self.collision.setEnabled(bool(manifest and manifest.get("collision")))
@@ -413,12 +418,28 @@ class Viewer3D(QWidget):
             self._redraw()
 
     def shutdown(self) -> None:
+        if self._shutdown:
+            return
+        self._shutdown = True
+        self._pending = False
         if self._loader is not None:
             self._loader.wait()
+            self._loader.loaded.disconnect(self._on_loaded)
+            self._loader.failed.disconnect(self._on_load_failed)
+            self._loader.finished.disconnect(self._on_finished)
+            self._loader = None
         if self._baker is not None:
             self._baker.wait()
+            self._baker.baked.disconnect()
+            self._baker.failed.disconnect(self._on_bake_failed)
+            self._baker.finished.disconnect(self._on_baker_finished)
+            self._baker = None
+        for worker in self.findChildren(_Loader) + self.findChildren(_Baker):
+            worker.wait()
+            worker.deleteLater()
         if self._hover_observer is not None:
             self.plotter.iren.remove_observer(self._hover_observer)
+            self._hover_observer = None
         self.plotter.close()
 
     # ------------------------------------------------------------ loading
@@ -445,6 +466,8 @@ class Viewer3D(QWidget):
         self._reload()
 
     def _reload(self) -> None:
+        if self._shutdown:
+            return
         if not self._manifest or not self._tiles or self.lod.currentIndex() < 0:
             return
         if self._loader is not None and self._loader.isRunning():
@@ -473,25 +496,47 @@ class Viewer3D(QWidget):
         self.status.setText(f"Loading {len(self._tiles)} {mode}, {count:,} triangles…")
         self._loader = _Loader(self._manifest, self._tiles, lod, detailed, collision, self._material, self)
         self._loader.loaded.connect(self._on_loaded)
-        self._loader.failed.connect(self.status.setText)
+        self._loader.failed.connect(self._on_load_failed)
         self._loader.finished.connect(self._on_finished)
         self._loader.start()
 
     def _on_finished(self) -> None:
-        if self._pending:
+        loader = self.sender()
+        if isinstance(loader, _Loader):
+            loader.deleteLater()
+            if loader is not self._loader:
+                return
+            self._loader = None
+        if not self._shutdown and self._pending:
             self._pending = False
             self._reload()
 
+    def _on_load_failed(self, message: str) -> None:
+        loader = self.sender()
+        if self._shutdown or not isinstance(loader, _Loader) or loader is not self._loader:
+            return
+        if not self._loader_matches_current(loader):
+            self._pending = True
+            return
+        self.status.setText(message)
+
+    def _loader_matches_current(self, loader: _Loader) -> bool:
+        manifest, tiles, lod, detailed = loader._args
+        return (manifest is self._manifest and tiles == self._tiles and lod == self.lod.currentIndex()
+                and detailed == (self.color.currentIndex() in (
+                    DETAILED_MATERIAL_MODE, COLOR1_MODE, CONTROL_MAP_MODE, FINAL_WEIGHT_MODE))
+                and loader._collision == self.collision.isChecked()
+                and loader._material is self._material)
+
     def _on_loaded(self, data: dict) -> None:
-        if self._loader is not None:
-            manifest, tiles, lod, detailed = self._loader._args
-            if (manifest is not self._manifest or tiles != self._tiles or lod != self.lod.currentIndex()
-                    or detailed != (self.color.currentIndex() in (
-                        DETAILED_MATERIAL_MODE, COLOR1_MODE, CONTROL_MAP_MODE, FINAL_WEIGHT_MODE))
-                    or self._loader._collision != self.collision.isChecked()
-                    or self._loader._material is not self._material):
-                self._pending = True
-                return
+        if self._shutdown:
+            return
+        sender = self.sender()
+        if isinstance(sender, _Loader) and sender is not self._loader:
+            return
+        if self._loader is not None and not self._loader_matches_current(self._loader):
+            self._pending = True
+            return
         key = tuple(self._tiles)
         first = self._framed != key
         self._framed = key
@@ -503,12 +548,18 @@ class Viewer3D(QWidget):
         if (data and "physical_colors" not in data
                 and self.color.currentIndex() not in (
                     DETAILED_MATERIAL_MODE, COLOR1_MODE, CONTROL_MAP_MODE, FINAL_WEIGHT_MODE)):
-            self.status.setText(f"{len(self._tiles)} tiles, LOD {self.lod.currentIndex()}: "
-                                f"{len(data['faces']):,} triangles, {len(data['points']):,} vertices. "
-                                "Left drag rotates, right drag or wheel zooms, middle drag pans.")
+            message = (f"{len(self._tiles)} tiles, LOD {self.lod.currentIndex()}: "
+                       f"{len(data['faces']):,} triangles, {len(data['points']):,} vertices. "
+                       "Left drag rotates, right drag or wheel zooms, middle drag pans.")
+            if self.color.currentIndex() == MATERIAL_MODE and self._baked_key == (
+                    tuple(self._tiles), self._bake_generation):
+                message += self._unsupported_material_message()
+            self.status.setText(message)
 
     # ------------------------------------------------------------ drawing
     def _redraw(self) -> None:
+        if self._shutdown:
+            return
         import pyvista as pv
 
         for actor in ([self._actor] if self._actor is not None else []) + self._extra_actors:
@@ -577,8 +628,11 @@ class Viewer3D(QWidget):
                            "or paint. Shader compilation depends on the VTK renderer.")
             if conflicts:
                 message += f" {conflicts} triangles exceed four surfaces and may show seams."
-            self.status.setText(message)
+            self._detailed_base_status = message
             self._rescale()
+            if self.color.currentIndex() == DETAILED_MATERIAL_MODE:
+                message += self._unsupported_material_message(detailed=True)
+            self.status.setText(message)
             return
         mesh = pv.PolyData.from_regular_faces(self._data["points"], self._data["faces"])
         mesh.point_data["Normals"] = self._data["normals"]
@@ -601,6 +655,7 @@ class Viewer3D(QWidget):
             texture.interpolate = True
             texture.mipmap = True
             self._actor = self.plotter.add_mesh(mesh, texture=texture, **options)
+            self.status.setText("Fast material preview." + self._unsupported_material_message())
         else:
             mesh.point_data["rgb"] = self._data["zones" if mode == 1 else "tiles"]
             self._actor = self.plotter.add_mesh(mesh, scalars="rgb", rgb=True, **options)
@@ -662,6 +717,40 @@ class Viewer3D(QWidget):
         actors = []
         conflicts = 0
         texture_cache = {}
+        displacement = self._material.displacement
+        displacement_samples = None
+        displacement_boundaries = {}
+        displacement_triangles = 0
+        missing_shadow_heights = False
+        shadow_checks = []
+        shadow_status_changed = None
+        if self._material.parallax_self_shadow.enabled:
+            viewer_ref = weakref.ref(self)
+            refresh_pending = False
+
+            def shadow_status_changed(_check):
+                nonlocal refresh_pending
+                if refresh_pending:
+                    return
+                refresh_pending = True
+
+                def refresh():
+                    nonlocal refresh_pending
+                    refresh_pending = False
+                    viewer = viewer_ref()
+                    if (viewer is not None and not viewer._shutdown
+                            and shadow_checks is getattr(viewer, "_detailed_shadow_checks", None)
+                            and viewer.color.currentIndex() == DETAILED_MATERIAL_MODE):
+                        viewer.status.setText(viewer._detailed_base_status
+                                              + viewer._unsupported_material_message(detailed=True))
+
+                QTimer.singleShot(0, refresh)
+        if displacement.enabled:
+            from ..material import MapSlot
+            from .preview_shader import _height_samples
+
+            displacement.validate()
+            displacement_samples = _height_samples(MapSlot(displacement.path, displacement.channel))
         try:
             for tile in self._data["material_tiles"]:
                 groups, count, (effective_weights, _errors) = _palette_groups(tile)
@@ -676,10 +765,31 @@ class Viewer3D(QWidget):
                         raise ValueError(f"Detailed material exceeds the {DETAIL_PALETTE_BUDGET}-palette budget; "
                                          "select fewer tiles")
                     keep, local = np.unique(selected_faces.ravel(), return_inverse=True)
-                    mesh = pv.PolyData.from_regular_faces(tile["points"][keep], local.reshape(-1, 3))
-                    mesh.point_data["Normals"] = tile["normals"][keep]
-                    mesh.point_data.active_normals_name = "Normals"
-                    mesh.active_texture_coordinates = tile["uv"][keep]
+                    slots = _slots(mask)
+                    mesh_points = tile["points"][keep]
+                    mesh_faces = local.reshape(-1, 3)
+                    mesh_uv = tile["uv"][keep]
+                    mesh_weights = color1(effective_weights[keep], slots).astype(np.float32) / 255
+                    if displacement_samples is not None:
+                        from ..displacement import displace_mesh, world_tile_uv
+
+                        displacement_uv = world_tile_uv(mesh_uv, tile["ix"], tile["iy"])
+                        (mesh_points, mesh_faces, mesh_uv, mesh_weights, base_points,
+                         displacement_coords) = displace_mesh(
+                            mesh_points, mesh_faces, mesh_uv, mesh_weights, displacement,
+                            displacement_samples, DETAIL_TRIANGLE_BUDGET - displacement_triangles,
+                            displacement_uv=displacement_uv)
+                        displacement_triangles += len(mesh_faces)
+                        displacement_boundaries.setdefault((tile["ix"], tile["iy"]), []).append(
+                            np.column_stack((base_points, displacement_coords, mesh_points)))
+                    mesh = pv.PolyData.from_regular_faces(mesh_points, mesh_faces)
+                    if displacement_samples is None:
+                        mesh.point_data["Normals"] = tile["normals"][keep]
+                        mesh.point_data.active_normals_name = "Normals"
+                    else:
+                        mesh = mesh.compute_normals(point_normals=True, cell_normals=False,
+                                                    split_vertices=False, consistent_normals=False)
+                    mesh.active_texture_coordinates = mesh_uv
                     asset_position_attribute = None
                     if ((self._material.macro_color.path
                          and self._material.macro_color.projection == "SHARED_WORLD_XZ")
@@ -689,9 +799,8 @@ class Viewer3D(QWidget):
                             or self._material.stochastic.enabled
                             or self._material.triplanar.enabled):
                         asset_position_attribute = "admAssetPositionSource"
-                        mesh.point_data[asset_position_attribute] = tile["points"][keep]
-                    slots = _slots(mask)
-                    mesh.point_data["layer_weights"] = color1(effective_weights[keep], slots).astype(np.float32) / 255
+                        mesh.point_data[asset_position_attribute] = mesh_points
+                    mesh.point_data["layer_weights"] = mesh_weights
                     mesh = _mesh_with_tangents(mesh, pv)
                     selected_channel = self.weight_channel.currentIndex() if final_weight_diagnostic else -1
                     if final_weight_diagnostic and selected_channel >= len(slots):
@@ -737,7 +846,9 @@ class Viewer3D(QWidget):
                     actor.prop.SetEmissiveTexture(white)
                     actor.prop.SetEmissiveFactor(1, 1, 1)
                     layers = [surfaces[slot] for slot in slots]
-                    install_layered_preview(
+                    if self._material.parallax_self_shadow.enabled:
+                        missing_shadow_heights |= any(not layer.height_map.path for layer in layers)
+                    shadow_check = install_layered_preview(
                         actor, pv, layers, [1] * len(layers), self._material,
                         height_blend=self._material.height_blend_enabled,
                         transition=self._material.height_blend_transition,
@@ -758,15 +869,55 @@ class Viewer3D(QWidget):
                         stochastic_variation_strength=self._material.stochastic.variation_strength,
                         stochastic_tile_size_m=tile_size,
                         triplanar_tile_size_m=tile_size,
+                        shadow_status_changed=shadow_status_changed,
                         asset_position_attribute=asset_position_attribute,
                         diagnostic=(("control", self.weight_channel.currentIndex())
                                     if control_map_diagnostic else
                                     ("final", selected_channel) if final_weight_diagnostic else None))
+                    if shadow_check is not None:
+                        shadow_checks.append(shadow_check)
+            if displacement_samples is not None:
+                from ..displacement import verify_internal_continuity, verify_tile_boundaries
+
+                for parts in displacement_boundaries.values():
+                    verify_internal_continuity(parts)
+                verify_tile_boundaries(displacement_boundaries)
+            self._detailed_missing_shadow_heights = missing_shadow_heights
+            self._detailed_shadow_checks = shadow_checks
         except (OSError, ValueError):
             for actor in actors:
                 self.plotter.remove_actor(actor, render=False)
             raise
         return actors, conflicts
+
+    def _unsupported_material_message(self, detailed=False) -> str:
+        if self._material is None:
+            return ""
+        from .preview_shader import unsupported_material_preview_effects
+
+        unsupported = unsupported_material_preview_effects(self._material)
+        limitations = []
+        if detailed:
+            unsupported = [effect for effect in unsupported if effect != "material displacement"]
+            material = self._material
+            if (material.parallax_mode == "PARALLAX_OCCLUSION"
+                    and not (material.anti_tiling.enabled or material.stochastic.enabled
+                             or material.triplanar.enabled)):
+                unsupported = [effect for effect in unsupported if effect != "parallax self-shadow"]
+                if material.parallax_self_shadow.enabled:
+                    limitations.append(
+                        "Self-shadow uses per-layer direct lighting, which can differ from the base material "
+                        "even at zero strength.")
+                    if getattr(self, "_detailed_missing_shadow_heights", False):
+                        unsupported.append("self-shadow on layers without height maps")
+                    checks = getattr(self, "_detailed_shadow_checks", [])
+                    if checks and any(not check["checked"] or not check["applied"] for check in checks):
+                        limitations.append(
+                            "Self-shadow shader replacement could not be verified on this VTK renderer.")
+        message = " Preview does not render: " + ", ".join(unsupported) + "." if unsupported else ""
+        if limitations:
+            message += " " + " ".join(limitations)
+        return message
 
     def _material_ready(self) -> bool:
         """True when a bake for the shown tiles exists; otherwise starts one."""
@@ -781,13 +932,31 @@ class Viewer3D(QWidget):
             return False
         self.status.setText("Baking the material preview…")
         self._baker = _Baker(self._bake_generation, self._manifest, self._material, self._tiles, self)
-        tiles = tuple(self._tiles)
-        self._baker.baked.connect(lambda generation, result: self._on_baked(generation, tiles, result))
-        self._baker.failed.connect(self.status.setText)
+        self._baker.baked.connect(self._on_baked)
+        self._baker.failed.connect(self._on_bake_failed)
+        self._baker.finished.connect(self._on_baker_finished)
         self._baker.start()
         return False
 
+    def _on_baker_finished(self) -> None:
+        baker = self.sender()
+        if isinstance(baker, _Baker):
+            if baker is self._baker:
+                self._baker = None
+            baker.deleteLater()
+
+    def _on_bake_failed(self, message: str) -> None:
+        baker = self.sender()
+        if (not self._shutdown and isinstance(baker, _Baker) and baker is self._baker
+                and baker._generation == self._bake_generation):
+            self.status.setText(message)
+
     def _on_baked(self, generation: int, tiles: tuple, result) -> None:
+        if self._shutdown:
+            return
+        sender = self.sender()
+        if isinstance(sender, _Baker) and sender is not self._baker:
+            return
         if generation != self._bake_generation or tiles != tuple(self._tiles):
             return
         self._baked = result
@@ -796,7 +965,8 @@ class Viewer3D(QWidget):
             self._redraw()
             image = result[0]
             self.status.setText(f"Material preview {image.shape[1]:,} × {image.shape[0]:,} px "
-                                "(albedo blended by vertex weights; lighting without normal maps)")
+                                "(albedo blended by vertex weights; lighting without normal maps)"
+                                + self._unsupported_material_message())
 
     def _rescale(self) -> None:
         if self._actor is not None:

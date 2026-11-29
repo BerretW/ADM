@@ -12,6 +12,7 @@ from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProp
 from bpy_extras.io_utils import ExportHelper, ImportHelper
 from mathutils import Vector
 
+from ..core.container import has_zstd
 from .export_adm import ExportError, ExportOptions, default_export_options, export_model, find_model_root
 from .import_adm import ImportError_, ImportOptions, import_model
 from .operators import active_armature, show_report
@@ -138,6 +139,10 @@ class ADM_OT_export(bpy.types.Operator, ExportHelper):
         ("RGBA8", "RGBA8 (uncompressed)", "Lossless, 32 bpp")])
     gpu_mipmaps: BoolProperty(name="Mipmaps", default=True,
                               description="Store a full mip chain in the KTX2/DDS image")
+    chunk_codec: EnumProperty(name="Chunk Compression", default="RAW", items=[
+        ("RAW", "Raw (Uncompressed)", "Store binary chunks uncompressed (universal compatibility)"),
+        ("ZSTD", "ZSTD", "Compress binary chunks with ZSTD (requires a ZSTD-capable ADM reader)"),
+    ])
 
     def invoke(self, context, event):
         explicit_vertex_controls = self.properties.is_property_set("vertex_controls")
@@ -167,6 +172,10 @@ class ADM_OT_export(bpy.types.Operator, ExportHelper):
             sub = col.column()
             sub.prop(self, "gpu_compression")
             sub.prop(self, "gpu_mipmaps")
+        col = lay.column(heading="Container")
+        col.prop(self, "chunk_codec")
+        if self.chunk_codec == "ZSTD" and not has_zstd():
+            col.label(text="ZSTD backend unavailable (requires Python 3.14+ or zstandard)", icon="ERROR")
 
     def _options(self, selected):
         return ExportOptions(selected_only=selected, apply_modifiers=self.apply_modifiers,
@@ -176,7 +185,8 @@ class ADM_OT_export(bpy.types.Operator, ExportHelper):
                              export_materials=self.export_materials, embed_textures=self.embed_textures,
                              vertex_controls=self.vertex_controls,
                              image_format=self.image_format,
-                             gpu_compression=self.gpu_compression, gpu_mipmaps=self.gpu_mipmaps)
+                             gpu_compression=self.gpu_compression, gpu_mipmaps=self.gpu_mipmaps,
+                             chunk_codec=self.chunk_codec)
 
     def _one(self, context, path, root, selected):
         try:
@@ -1059,6 +1069,10 @@ class ADM_OT_export_anim(bpy.types.Operator, ExportHelper):
     sample_step: IntProperty(name="Sample Step", default=1, min=1, max=10)
     optimize: BoolProperty(name="Optimize Keys", default=True,
                            description="Drop constant tracks and keys reproducible by linear interpolation")
+    chunk_codec: EnumProperty(name="Chunk Compression", default="RAW", items=[
+        ("RAW", "Raw (Uncompressed)", "Store binary chunks uncompressed (universal compatibility)"),
+        ("ZSTD", "ZSTD", "Compress binary chunks with ZSTD (requires a ZSTD-capable ADM reader)"),
+    ])
 
     @classmethod
     def poll(cls, context):
@@ -1070,12 +1084,23 @@ class ADM_OT_export_anim(bpy.types.Operator, ExportHelper):
             self.filepath = s.libraries[s.active_library].lib_id.replace("@", "_") + self.filename_ext
         return super().invoke(context, event)
 
+    def draw(self, context):
+        lay = self.layout
+        lay.use_property_split = True
+        lay.prop(self, "all_libraries")
+        lay.prop(self, "sample_step")
+        lay.prop(self, "optimize")
+        lay.prop(self, "chunk_codec")
+        if self.chunk_codec == "ZSTD" and not has_zstd():
+            lay.label(text="ZSTD backend unavailable (requires Python 3.14+ or zstandard)", icon="ERROR")
+
     def execute(self, context):
         from .export_anim import AnimExportOptions, export_library
         s = context.scene.adm_anim
         libs = list(s.libraries) if self.all_libraries else \
             ([s.libraries[s.active_library]] if 0 <= s.active_library < len(s.libraries) else [])
-        opts = AnimExportOptions(sample_step=self.sample_step, optimize=self.optimize)
+        opts = AnimExportOptions(sample_step=self.sample_step, optimize=self.optimize,
+                                 chunk_codec=self.chunk_codec)
         ok = bool(libs)
         for lib in libs:
             path = self.filepath if not self.all_libraries else \

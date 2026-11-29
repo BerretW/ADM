@@ -22,7 +22,8 @@ from ..core import constants as K
 from ..core import skeleton as SK
 from ..core import skeleton_profiles as SP
 from ..core.buffers import BinBuilder
-from ..core.container import AdmFormatError, parse_json_strict, write_container
+from ..core.container import (CODEC_RAW, CODEC_ZSTD, AdmFormatError, has_zstd,
+                              parse_json_strict, write_container)
 from ..core.mathutil import reference_correction_from_nodes
 from ..core.qa_metrics import record_success
 from ..core.rigid import rig_id_from_document
@@ -30,7 +31,7 @@ from ..core.validate import PARAM_NAME_RE, validate_adm, validate_adm_resolved
 from . import convert as cv
 from .materials import MaterialExporter, ShaderExportError, TextureExportError
 
-GENERATOR = "ADM Tools for Blender 1.24.46 (ADM 1.0)"
+GENERATOR = "ADM Tools for Blender 1.24.47 (ADM 1.0)"
 UNSUPPORTED_EXTENSIONS_PROPERTY = "_adm_unsupported_optional_extensions"
 UNKNOWN_ROOT_EXTENSIONS_PROPERTY = "_adm_unknown_root_extensions"
 UNKNOWN_NODE_EXTENSIONS_PROPERTY = "_adm_unknown_node_extensions"
@@ -70,6 +71,19 @@ def _read_unknown_extensions(owner, property_name, scope):
         raise ExportError(f"'{owner.name}': cannot preserve unknown {scope} extensions: {exc}") from exc
 
 
+def resolve_chunk_codec(chunk_codec):
+    if chunk_codec == "RAW":
+        return CODEC_RAW
+    if chunk_codec == "ZSTD":
+        if not has_zstd():
+            raise ExportError(
+                "ZSTD chunk compression is unavailable in this Python environment "
+                "(requires Python 3.14+ compression.zstd or the zstandard package)"
+            )
+        return CODEC_ZSTD
+    raise ExportError(f"unsupported chunk codec {chunk_codec!r}; expected 'RAW' or 'ZSTD'")
+
+
 class ExportOptions:
     def __init__(self, **kw):
         self.selected_only = False
@@ -85,6 +99,7 @@ class ExportOptions:
         self.image_format = "PRESERVE"  # PRESERVE | PNG | AUTO | KTX2 | DDS
         self.gpu_compression = "AUTO"  # AUTO | BC1 | BC3 | RGBA8 (KTX2/DDS payload)
         self.gpu_mipmaps = True
+        self.chunk_codec = "RAW"  # RAW | ZSTD
         self.validate = True
         for k, v in kw.items():
             if not hasattr(self, k):
@@ -190,6 +205,9 @@ def _material_texcoords(m):
     layers = (m.get("extensions") or {}).get(K.LAYERS_EXT) or {}
     if "maskTexture" in layers:
         need.add(layers["maskTexture"].get("texCoord", 0))
+    disp = (m.get("extensions") or {}).get(K.MATERIAL_DISPLACEMENT_EXT) or {}
+    if isinstance(disp.get("displacementTexture"), dict):
+        need.add(disp["displacementTexture"].get("texCoord", 0))
     for v in (m.get("shaderParameters") or {}).values():
         if isinstance(v, dict) and "index" in v:
             need.add(v.get("texCoord", 0))
@@ -1315,6 +1333,7 @@ class ModelExporter:
         self._committed_rig_ids.clear()
 
     def _export(self):
+        codec = resolve_chunk_codec(self.opts.chunk_codec)
         origins = export_objects(self.context, self.root, self.opts.selected_only)
         if self.root is not None:
             origins.append(self.root)
@@ -1413,7 +1432,7 @@ class ModelExporter:
             rid = rig_id_from_document(doc, bin_bytes, prof["skin"], prof["roles"])
             prof["rigId"] = rid
             self._pending_rig_ids.append((arm, rid))
-        data = write_container(K.ADM_MAGIC, doc, bin_bytes)
+        data = write_container(K.ADM_MAGIC, doc, bin_bytes, codec=codec)
         report = validate_adm(data) if self.opts.validate else None
         if report is not None and not report.ok:
             details = "; ".join(f"{issue.code} [{issue.path}]: {issue.message}" for issue in report.errors[:3])

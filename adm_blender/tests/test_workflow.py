@@ -823,6 +823,55 @@ def main(tmp):
     check(rep.doc["modelComponents"][0]["socket"] == "prop.socket.back", "component socket round-trip")
     check(rep.doc["hitboxes"][0]["role"] == "torso", "hitbox role round-trip")
 
+    # ZSTD opt-in chunk compression round-trip for model + animation
+    from adm_blender.core.container import CODEC_RAW, CODEC_ZSTD, has_zstd, read_container
+    from adm_blender.blender import export_adm as export_adm_mod
+    from adm_blender.blender.export_adm import ExportError as ModelExportError
+    from adm_blender.blender.export_anim import AnimExportOptions
+    if has_zstd():
+        zstd_anim_data, zstd_anim_rep = AnimExporter(
+            bpy.context, slib, AnimExportOptions(chunk_codec="ZSTD")).export()
+        check(zstd_anim_rep is not None and zstd_anim_rep.ok,
+              f"ZSTD anim export valid {errs(zstd_anim_rep)}")
+        _, zstd_anim_store = read_container(zstd_anim_data, K.ANIM_MAGIC)
+        check(all(e.codec == CODEC_ZSTD for e in zstd_anim_store.entries.values()),
+              "ZSTD anim export stores all chunks with CODEC_ZSTD")
+        zstd_anim_path = os.path.join(tmp, "hero_zstd.adm_anim")
+        with open(zstd_anim_path, "wb") as stream:
+            stream.write(zstd_anim_data)
+        zstd_anim_imp, zstd_slib = import_library(bpy.context, zstd_anim_path, AnimImportOptions(armature=arm2))
+        check(not zstd_anim_imp.warnings and len(zstd_slib.clips) == len(slib.clips),
+              f"ZSTD anim imports cleanly in Blender: {zstd_anim_imp.warnings}")
+
+        zstd_model_data, zstd_model_rep = ModelExporter(
+            bpy.context, root2, ExportOptions(vertex_controls=True, chunk_codec="ZSTD")).export()
+        check(zstd_model_rep.ok, f"ZSTD model export valid {errs(zstd_model_rep)}")
+        _, zstd_model_store = read_container(zstd_model_data, K.ADM_MAGIC)
+        check(all(e.codec == CODEC_ZSTD for e in zstd_model_store.entries.values()),
+              "ZSTD model export stores all chunks with CODEC_ZSTD")
+        zstd_model_path = os.path.join(tmp, "hero_zstd.adm")
+        with open(zstd_model_path, "wb") as stream:
+            stream.write(zstd_model_data)
+        zstd_imp = ModelImporter(bpy.context, zstd_model_path, ImportOptions())
+        zstd_root = zstd_imp.run()
+        check(zstd_root is not None, "ZSTD model imports cleanly in Blender")
+
+    # Verify default RAW codec and clear error when ZSTD backend is unavailable
+    _, raw_store = read_container(data, K.ADM_MAGIC)
+    check(all(e.codec == CODEC_RAW for e in raw_store.entries.values()),
+          "default model export stores chunks with CODEC_RAW")
+    orig_has_zstd = export_adm_mod.has_zstd
+    try:
+        export_adm_mod.has_zstd = lambda: False
+        try:
+            ModelExporter(bpy.context, root2, ExportOptions(chunk_codec="ZSTD")).export()
+        except ModelExportError as exc:
+            check("ZSTD" in str(exc), f"clear error when ZSTD unavailable: {exc}")
+        else:
+            check(False, "ZSTD export should fail when backend unavailable")
+    finally:
+        export_adm_mod.has_zstd = orig_has_zstd
+
     test_edit_mode_export(tmp)
     adm_blender.unregister()
 

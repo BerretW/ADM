@@ -1281,30 +1281,52 @@ def _macro_normal_xy(g, data):
 def _macro_normal_frame(g, data):
     geometry = g.new("ShaderNodeNewGeometry", "Macro Normal Geometric Frame")
     normal = g.vmath("NORMALIZE", geometry.outputs["Normal"])
+    projected_fallback = _macro_fallback_tangent(g, normal)
     if data["projection"] == "LOCAL_UV":
         uv_map = g.uv_map_name(data["tex_coord"])
         if data["scale"][0] == 0.0:
-            tangent = _macro_fallback_tangent(g, normal)
+            tangent = g.vmath("NORMALIZE", projected_fallback)
             bitangent = g.vmath("CROSS_PRODUCT", normal, tangent)
+            return tangent, g.vmath("NORMALIZE", bitangent), normal
+        uv_tangent_node = g.new(
+            "ShaderNodeTangent", "Macro Normal UV Tangent",
+            direction_type="UV_MAP", uv_map=uv_map,
+        )
+        du = g.vmath("SCALE", uv_tangent_node.outputs["Tangent"])
+        g.link(-1.0 if data["scale"][0] < 0.0 else 1.0, du.node.inputs["Scale"])
+        normal_u = g.vmath("SCALE", normal)
+        g.link(g.vmath("DOT_PRODUCT", du, normal), normal_u.node.inputs["Scale"])
+        projected_u = g.vmath("SUBTRACT", du, normal_u)
+        u_degenerate = g.math("LESS_THAN", g.vmath("LENGTH", projected_u), 1e-12)
+        tangent = g.vmath("NORMALIZE", g.mix(
+            "VECTOR", projected_u, projected_fallback, u_degenerate))
+        if data["scale"][1] == 0.0:
+            handedness = 1.0
         else:
-            tangent = g.vmath("SCALE", _normal_map_basis(g, uv_map, (1.0, 0.0, 0.0)))
-            tangent_sign = -1.0 if data["scale"][0] < 0.0 else 1.0
-            g.link(tangent_sign, tangent.node.inputs["Scale"])
-            if data["scale"][1] == 0.0:
-                bitangent = g.vmath("CROSS_PRODUCT", normal, tangent)
-            else:
-                bitangent = g.vmath("SCALE", _normal_map_basis(g, uv_map, (0.0, 1.0, 0.0)))
-                bitangent_sign = -1.0 if data["scale"][1] < 0.0 else 1.0
-                g.link(bitangent_sign, bitangent.node.inputs["Scale"])
-        return (g.vmath("NORMALIZE", tangent),
-                g.vmath("NORMALIZE", bitangent), normal)
+            dv = g.vmath("SCALE", _normal_map_basis(g, uv_map, (0.0, 1.0, 0.0)))
+            g.link(-1.0 if data["scale"][1] < 0.0 else 1.0, dv.node.inputs["Scale"])
+            normal_v = g.vmath("SCALE", normal)
+            g.link(g.vmath("DOT_PRODUCT", dv, normal), normal_v.node.inputs["Scale"])
+            projected_v = g.vmath("SUBTRACT", dv, normal_v)
+            v_degenerate = g.math(
+                "MAXIMUM", u_degenerate,
+                g.math("LESS_THAN", g.vmath("LENGTH", projected_v), 1e-12))
+            normalized_v = g.vmath("NORMALIZE", projected_v)
+            handedness_dot = g.vmath(
+                "DOT_PRODUCT", g.vmath("CROSS_PRODUCT", tangent, normalized_v), normal)
+            handedness = g.mix(
+                "FLOAT", 1.0, -1.0, g.math("LESS_THAN", handedness_dot, 0.0))
+            handedness = g.mix("FLOAT", handedness, 1.0, v_degenerate)
+        bitangent = g.vmath("CROSS_PRODUCT", normal, tangent)
+        bitangent = g.vmath("SCALE", bitangent)
+        g.link(handedness, bitangent.node.inputs["Scale"])
+        return tangent, g.vmath("NORMALIZE", bitangent), normal
 
     du = (data["scale"][0], 0.0, 0.0)
     dv = (0.0, 0.0, data["scale"][1])
     normal_u = g.vmath("SCALE", normal)
     g.link(g.vmath("DOT_PRODUCT", du, normal), normal_u.node.inputs["Scale"])
     projected_u = g.vmath("SUBTRACT", du, normal_u)
-    projected_fallback = _macro_fallback_tangent(g, normal)
     tangent = g.vmath("NORMALIZE", g.mix(
         "VECTOR", projected_u, projected_fallback,
         g.math("LESS_THAN", g.vmath("LENGTH", projected_u), 1e-12)))
@@ -1821,6 +1843,56 @@ BUILDERS = {
 }
 
 
+def displacement_preview_active(mat):
+    """Return True when Cycles geometric displacement preview should be wired."""
+    if mat is None:
+        return False
+    a = mat.adm
+    return (
+        bool(a.displacement_authored)
+        and bool(a.displacement_enabled)
+        and a.displacement_geometry_state == "BASE"
+        and a.displacement_image is not None
+    )
+
+
+def _wire_displacement(g, out):
+    if not displacement_preview_active(g.mat) or out is None:
+        return None
+    a = g.a
+    tex = g.new("ShaderNodeTexImage", "Displacement Texture")
+    tex.image = a.displacement_image
+    g.link(g.uv(int(a.displacement_tex_coord)), tex.inputs["Vector"])
+    if a.displacement_channel == "A":
+        sample = tex.outputs["Alpha"]
+    else:
+        parts = g.new("ShaderNodeSeparateColor", "Displacement Channel")
+        g.link(tex.outputs["Color"], parts.inputs[0])
+        sample = parts.outputs[{"R": "Red", "G": "Green", "B": "Blue"}[a.displacement_channel]]
+    if a.displacement_invert:
+        sample = g.math("SUBTRACT", 1.0, sample)
+    centered = g.math("SUBTRACT", sample, float(a.displacement_reference_height))
+    scaled = g.math("MULTIPLY", centered, float(a.displacement_scale_meters))
+    max_m = float(a.displacement_max_meters)
+    clamped = g.math("MINIMUM", g.math("MAXIMUM", scaled, -max_m), max_m)
+    disp = g.new("ShaderNodeDisplacement", "Material Displacement")
+    disp.space = "OBJECT"
+    disp.inputs["Midlevel"].default_value = 0.0
+    disp.inputs["Scale"].default_value = 1.0
+    g.link(clamped, disp.inputs["Height"])
+    g.nt.links.new(disp.outputs["Displacement"], out.inputs["Displacement"])
+    if hasattr(g.mat, "displacement_method"):
+        g.mat.displacement_method = "DISPLACEMENT"
+    return disp
+
+
+def apply_displacement(mat, out):
+    """Wire Cycles ShaderNodeDisplacement into ``out`` when dynamic displacement is active."""
+    if mat is None or mat.node_tree is None or out is None or not displacement_preview_active(mat):
+        return None
+    return _wire_displacement(_Graph(mat), out)
+
+
 def build(mat):
     """Build the preview for ``mat``'s official profile; returns the preview output or None."""
     a = mat.adm
@@ -1828,11 +1900,13 @@ def build(mat):
     version2 = a.shader_version == K.SHADER_PROFILE_V2 and a.shader != "INTERACTIVE"
     window = bpy.context.window_manager.adm if bpy.context.window_manager else None
     mask_preview = window is not None and window.vertex_color_preview
+    disp_preview = displacement_preview_active(mat)
     fn = BUILDERS.get(a.shader)
     if color1_profile and a.shader in ("LAYERED", "TERRAIN_4"):
         fn = _terrain
     if mat.node_tree is None or (
-            fn is None and not a.vertex_controls_enabled and not color1_profile and not mask_preview):
+            fn is None and not a.vertex_controls_enabled and not color1_profile
+            and not mask_preview and not disp_preview):
         return None
     g = _Graph(mat)
     if mask_preview:
@@ -1850,7 +1924,9 @@ def build(mat):
     if color1_profile:
         bsdf = _apply_color1_masks(g, bsdf)
     bsdf = _apply_vertex_controls(g, bsdf)
-    return g.output(bsdf)
+    out = g.output(bsdf)
+    _wire_displacement(g, out)
+    return out
 
 
 def apply_vertex_controls(mat, bsdf):

@@ -113,10 +113,9 @@ and collider output MUST remain independent of view-dependent shader effects.
   Control Map weights.
 - `TTP-007`: verify physical assignments and collider output remain unchanged.
 
-World Tile provides a preview-only triplanar path with persisted project and
-preset settings, but it does not read or write this ADM extension. Its
-rendered-preview evidence does not establish this contract's full conformance.
-Blender rejects required instances because it does not render this
-terrain-wide extension. Do not mark the consumer requirements above as passed
-until ADM import/export and renderer paths have implementation and
-pixel-level tests.
+World Tile exports this required extension and provides a partial VTK preview.
+Blender supports authoring, import, export, and a partial object-space
+triplanar preview. Neither implementation's rendered-preview evidence
+establishes full conformance; see the
+[material feature compatibility matrix](../MATERIAL_FEATURE_COMPATIBILITY.md)
+for the remaining gaps.

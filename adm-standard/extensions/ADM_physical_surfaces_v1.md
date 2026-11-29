@@ -1,6 +1,6 @@
 # `ADM_physical_surfaces_v1`
 
-Version 1.0.0, incorporated by the current ADM 1.0 Development / Experimental specification.
+Version 1.0.0, incorporated by the ADM 1.0 development specification.
 
 ## Physical surface profiles
 

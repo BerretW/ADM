@@ -527,9 +527,9 @@ def main():
             if material["name"] == control_mat.name
         )
         check(preview_report.ok
-              and K.TERRAIN_TRIPLANAR_EXT not in preview_material.get("extensions", {})
-              and K.TERRAIN_TRIPLANAR_EXT not in preview_report.doc.get("extensionsRequired", []),
-              "TERRAIN_4: preview-only triplanar setting is not exported as ADM support")
+              and K.TERRAIN_TRIPLANAR_EXT in preview_material.get("extensions", {})
+              and K.TERRAIN_TRIPLANAR_EXT in preview_report.doc.get("extensionsRequired", []),
+              "TERRAIN_4: triplanar setting exports as required ADM_terrain_triplanar_v1")
         control_mat.adm.terrain_triplanar_preview_enabled = False
 
     # 1. every builder with every parameter overridden ------------------------------------------

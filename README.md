@@ -7,7 +7,9 @@ The add-on uses a Sollumz-inspired create/convert workflow, with an ADM sidebar,
 types, skeleton role mapping, materials, animation libraries and validation reports. This is an
 independent project, not affiliated with Sollumz.
 
-**Status:** working reference implementation against **ADM 1.0 – Development / Experimental**. The normative requirements are exact for the current revision, but breaking changes are allowed until a separate stable-release decision. The add-on is not independently certified.
+**Status:** working reference implementation against **ADM 1.0 – Development / Experimental**.
+The standard and its implementations are not yet ready for a stable release or independently
+certified. See [coverage and open work](adm-standard/SPEC_GAPS.md).
 Legacy ADM, ADS and `.ads_anim` files are intentionally incompatible with the ADM 1.0 chunk container.
 Historical development files may be incompatible and are not automatically migrated. The
 [development-change record](adm-standard/SPEC_GAPS.md#shader-development-change-control) explains
@@ -50,7 +52,9 @@ See the [add-on guide](adm_blender/README.md) for authoring, import/export and a
 | Path | Contents |
 | --- | --- |
 | [adm_blender](adm_blender/) | Blender extension and independent Python parsing/validation core |
-| [adm-standard](adm-standard/) | Current ADM 1.0 development specification, fixtures and reference tools |
+| [adm-standard](adm-standard/) | Normative ADM 1.0 specification, fixtures and reference tools |
+| [adm-studio](adm-studio/) | Independent TypeScript/React ADM 1.0 studio, container parser, validator and conformance suite |
+| [appartus_world_tile](appartus_world_tile/) | Terrain authoring, VTK preview and ADM 1.0 terrain-tile export pipeline |
 | [adm_blender/tests](adm_blender/tests/) | Container, semantic and Blender round-trip tests |
 
 Supported authoring includes meshes, skins, morph targets, semantic skeleton profiles, facial bindings,
@@ -62,7 +66,8 @@ roles or animation compatibility.
 
 ### Important limits
 
-- RAW chunk storage is supported; optional ZSTD decoding is not.
+- RAW and ZSTD (`ADM-CODEC-ZSTD-1`) chunk storage are supported across Python (stdlib 3.14+
+  `compression.zstd` or the `zstandard` package) and Node.js (`node:zlib` in `adm-studio`).
 - Export preserves compatible unedited GPU textures and their portable fallback by default;
   other images convert to PNG. You can explicitly export PNG or encode KTX2/DDS with a PNG
   fallback. Basis Universal is not supported.
@@ -86,11 +91,13 @@ roles or animation compatibility.
   are proposals outside ADM 1.0; see [SPEC_GAPS.md](adm-standard/SPEC_GAPS.md).
 - The reference-test catalog at [reference-catalog.json](adm-standard/fixtures/reference-catalog.json)
   records coverage and missing fixtures for static models, materials, humanoids, animation, vehicles,
-  weapons, interactive surfaces and terrain. No independent implementation has verified the full
-  catalog, so the reference implementation does not prove interoperability.
+  weapons, interactive surfaces and terrain. One independent implementation (`adm-studio` in
+  TypeScript) has verified all 32 conformance fixtures via
+  `adm-standard/tools/verify_conformance_report.py`; full visual/renderer golden-image parity and
+  interoperability certification remain open.
 
 The ADM edition, file-format header, extension contracts, shader contracts and Blender add-on use
-independent version identifiers. See the [development version policy](adm-standard/ADM-1.0-SPEC.md#28-development-version-policy-extension-registry-and-governance)
+independent version identifiers. See the [version policy](adm-standard/ADM-1.0-SPEC.md#28-version-policy-extension-registry-and-governance)
 and [implementation limits](adm_blender/README.md#adm-10-container-and-fallback) before making
 interoperability or conformance claims.
 

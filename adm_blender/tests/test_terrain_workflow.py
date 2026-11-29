@@ -536,6 +536,203 @@ def main(tmp):
             f"{obj.name}: imported COLOR_1.R range {colors[0::4].min()}..{colors[0::4].max()}"
         print("Supplied scene validation, export and COLOR_1 round trip: PASS")
 
+    _test_terrain_sampling_extensions(tmp)
+
+
+def _test_terrain_sampling_extensions(tmp):
+    from adm_blender.blender import materials as M
+    from adm_blender.blender.export_adm import ExportError, ExportOptions, ModelExporter
+    from adm_blender.blender.import_adm import ImportOptions, ModelImporter
+    from adm_blender.core import constants as K
+    from adm_blender.core.container import read_container
+    from adm_blender.core.validate import validate_adm
+
+    def make_terrain_scene(name):
+        bpy.ops.wm.read_homefile(use_empty=True)
+        bpy.ops.adm.create_model_root(name=f"{name}Root")
+        root = bpy.data.objects[f"{name}Root"]
+        bpy.ops.mesh.primitive_plane_add(size=2.0)
+        plane = bpy.context.active_object
+        plane.name = name
+        plane.parent = root
+        mat = bpy.data.materials.new(f"{name}Mat")
+        mat.use_nodes = True
+        plane.data.materials.append(mat)
+        M.convert_to_adm_material(mat)
+        mat.adm.shader = "TERRAIN_4"
+        return root, plane, mat
+
+    def roundtrip_blend_and_export(root_name, blend_name):
+        blend_path = os.path.join(tmp, blend_name)
+        bpy.ops.wm.save_as_mainfile(filepath=blend_path)
+        bpy.ops.wm.open_mainfile(filepath=blend_path)
+        reloaded_root = bpy.data.objects[root_name]
+        data, report = ModelExporter(
+            bpy.context, reloaded_root, ExportOptions(vertex_controls=True)).export()
+        assert report.ok, report.format()
+        assert validate_adm(data).ok
+        doc, _ = read_container(data, K.ADM_MAGIC)
+        return doc
+
+    # 1. ADM_terrain_triplanar_v1 authoring, export, import, Cycles preview, and .blend round-trip
+    root, _plane, mat = make_terrain_scene("Triplanar")
+    mat.adm.terrain_triplanar_preview_enabled = True
+    mat.adm.terrain_triplanar_preview_scale = 1.25
+    mat.adm.terrain_triplanar_preview_blend_power = 6
+    mat.adm.terrain_triplanar_preview_layer_scale = (1.0, 0.75, 1.25, 1.5)
+    mat.adm.terrain_triplanar_preview_offset = (0.25, -0.5)
+    tri_bytes, tri_report = ModelExporter(
+        bpy.context, root, ExportOptions(vertex_controls=True)).export()
+    assert tri_report.ok, tri_report.format()
+    assert validate_adm(tri_bytes).ok
+    tri_doc, _ = read_container(tri_bytes, K.ADM_MAGIC)
+    assert K.TERRAIN_TRIPLANAR_EXT in tri_doc["extensionsUsed"]
+    assert K.TERRAIN_TRIPLANAR_EXT in tri_doc["extensionsRequired"]
+    tri_ext = tri_doc["materials"][0]["extensions"][K.TERRAIN_TRIPLANAR_EXT]
+    assert tri_ext["version"] == "1.0.0"
+    assert abs(tri_ext["scale"] - 1.25) < 1e-6
+    assert tri_ext["blendPower"] == 6
+    assert np.allclose(tri_ext["layerScale"], [1.0, 0.75, 1.25, 1.5], atol=1e-6)
+    assert np.allclose(tri_ext["offset"], [0.25, -0.5], atol=1e-6)
+
+    tri_path = os.path.join(tmp, "triplanar.adm")
+    with open(tri_path, "wb") as stream:
+        stream.write(tri_bytes)
+    bpy.ops.wm.read_homefile(use_empty=True)
+    imp = ModelImporter(bpy.context, tri_path, ImportOptions())
+    imp_root = imp.run()
+    imp_mat = next(obj for obj in imp_root.children if obj.type == "MESH").data.materials[0]
+    assert imp_mat.adm.terrain_triplanar_preview_enabled is True
+    assert abs(imp_mat.adm.terrain_triplanar_preview_scale - 1.25) < 1e-6
+    assert imp_mat.adm.terrain_triplanar_preview_blend_power == 6
+    assert np.allclose(imp_mat.adm.terrain_triplanar_preview_layer_scale, [1.0, 0.75, 1.25, 1.5], atol=1e-6)
+    assert np.allclose(imp_mat.adm.terrain_triplanar_preview_offset, [0.25, -0.5], atol=1e-6)
+    assert any(n.label == "ADM Preview Terrain Triplanar Object Coordinates"
+               for n in imp_mat.node_tree.nodes)
+    tri_reloaded = roundtrip_blend_and_export(imp_root.name, "triplanar.blend")
+    assert tri_reloaded["materials"][0]["extensions"][K.TERRAIN_TRIPLANAR_EXT] == tri_ext
+
+    # 2. ADM_terrain_anti_tiling_v1 authoring, high-bit uint32 seed, warning on import, .blend round-trip
+    root, _plane, mat = make_terrain_scene("AntiTiling")
+    mat.adm.terrain_anti_tiling_enabled = True
+    mat.adm.terrain_anti_tiling_seed = "4294967295"
+    mat.adm.terrain_anti_tiling_cell_size = 2.5
+    at_bytes, at_report = ModelExporter(
+        bpy.context, root, ExportOptions(vertex_controls=True)).export()
+    assert at_report.ok, at_report.format()
+    assert validate_adm(at_bytes).ok
+    at_doc, _ = read_container(at_bytes, K.ADM_MAGIC)
+    assert K.TERRAIN_ANTI_TILING_EXT in at_doc["extensionsUsed"]
+    assert K.TERRAIN_ANTI_TILING_EXT in at_doc["extensionsRequired"]
+    at_ext = at_doc["materials"][0]["extensions"][K.TERRAIN_ANTI_TILING_EXT]
+    assert at_ext == {"version": "1.0.0", "seed": 0xFFFFFFFF, "cellSize": 2.5}
+
+    at_path = os.path.join(tmp, "anti_tiling.adm")
+    with open(at_path, "wb") as stream:
+        stream.write(at_bytes)
+    bpy.ops.wm.read_homefile(use_empty=True)
+    imp = ModelImporter(bpy.context, at_path, ImportOptions())
+    imp_root = imp.run()
+    assert any("TERRAIN_ANTI_TILING_PREVIEW_LIMITATION" in w for w in imp.warnings), imp.warnings
+    imp_mat = next(obj for obj in imp_root.children if obj.type == "MESH").data.materials[0]
+    assert imp_mat.adm.terrain_anti_tiling_enabled is True
+    assert imp_mat.adm.terrain_anti_tiling_seed == "4294967295"
+    assert abs(imp_mat.adm.terrain_anti_tiling_cell_size - 2.5) < 1e-6
+    at_reloaded = roundtrip_blend_and_export(imp_root.name, "anti_tiling.blend")
+    assert at_reloaded["materials"][0]["extensions"][K.TERRAIN_ANTI_TILING_EXT] == at_ext
+
+    # 3. ADM_terrain_stochastic_sampling_v1 + mutual exclusion with anti-tiling
+    root, _plane, mat = make_terrain_scene("Stochastic")
+    mat.adm.terrain_anti_tiling_enabled = True
+    mat.adm.terrain_stochastic_sampling_enabled = True
+    try:
+        ModelExporter(bpy.context, root, ExportOptions(vertex_controls=True)).export()
+    except ExportError as exc:
+        assert "mutually exclusive" in str(exc)
+    else:
+        raise AssertionError("Anti-Tiling and Stochastic Sampling together must fail export")
+    mat.adm.terrain_anti_tiling_enabled = False
+    mat.adm.terrain_stochastic_sampling_seed = "3735928559"
+    mat.adm.terrain_stochastic_sampling_cell_size = 1.75
+    mat.adm.terrain_stochastic_sampling_offset_strength = 0.4
+    mat.adm.terrain_stochastic_sampling_blend_sharpness = 3.5
+    mat.adm.terrain_stochastic_sampling_variation_strength = 0.8
+    ss_bytes, ss_report = ModelExporter(
+        bpy.context, root, ExportOptions(vertex_controls=True)).export()
+    assert ss_report.ok, ss_report.format()
+    assert validate_adm(ss_bytes).ok
+    ss_doc, _ = read_container(ss_bytes, K.ADM_MAGIC)
+    assert K.TERRAIN_STOCHASTIC_SAMPLING_EXT in ss_doc["extensionsUsed"]
+    assert K.TERRAIN_STOCHASTIC_SAMPLING_EXT in ss_doc["extensionsRequired"]
+    ss_ext = ss_doc["materials"][0]["extensions"][K.TERRAIN_STOCHASTIC_SAMPLING_EXT]
+    assert ss_ext["version"] == "1.0.0"
+    assert ss_ext["mode"] == "STOCHASTIC_BLEND"
+    assert ss_ext["seed"] == 0xDEADBEEF
+    assert abs(ss_ext["cellSize"] - 1.75) < 1e-6
+    assert abs(ss_ext["offsetStrength"] - 0.4) < 1e-6
+    assert abs(ss_ext["blendSharpness"] - 3.5) < 1e-6
+    assert abs(ss_ext["variationStrength"] - 0.8) < 1e-6
+
+    ss_path = os.path.join(tmp, "stochastic.adm")
+    with open(ss_path, "wb") as stream:
+        stream.write(ss_bytes)
+    bpy.ops.wm.read_homefile(use_empty=True)
+    imp = ModelImporter(bpy.context, ss_path, ImportOptions())
+    imp_root = imp.run()
+    assert any("TERRAIN_STOCHASTIC_SAMPLING_PREVIEW_LIMITATION" in w for w in imp.warnings), imp.warnings
+    imp_mat = next(obj for obj in imp_root.children if obj.type == "MESH").data.materials[0]
+    assert imp_mat.adm.terrain_stochastic_sampling_enabled is True
+    assert imp_mat.adm.terrain_stochastic_sampling_seed == "3735928559"
+    ss_reloaded = roundtrip_blend_and_export(imp_root.name, "stochastic.blend")
+    assert ss_reloaded["materials"][0]["extensions"][K.TERRAIN_STOCHASTIC_SAMPLING_EXT] == ss_ext
+
+    # 4. ADM_terrain_macro_normal_v1 with LOCAL_UV projection, deterministic tangent frame, .blend round-trip
+    root, _plane, mat = make_terrain_scene("MacroNormalLocal")
+    normal_img = bpy.data.images.new("MacroNormalPNG", width=2, height=2)
+    normal_img.colorspace_settings.name = "Non-Color"
+    normal_img.pixels.foreach_set(np.tile([0.75, 0.5, 0.933, 1.0], 4).astype(np.float32))
+    normal_img.pack()
+    mat.adm.macro_normal_enabled = True
+    mat.adm.macro_normal_image = normal_img
+    mat.adm.macro_normal_projection = "LOCAL_UV"
+    mat.adm.macro_normal_tex_coord = 0
+    mat.adm.macro_normal_strength = 0.8
+    mat.adm.macro_normal_layer_influence = (1.0, 0.75, 0.5, 0.25)
+    mat.adm.macro_normal_scale = (2.0, -1.5)
+    mat.adm.macro_normal_offset = (0.1, -0.2)
+    mn_bytes, mn_report = ModelExporter(
+        bpy.context, root, ExportOptions(vertex_controls=True)).export()
+    assert mn_report.ok, mn_report.format()
+    assert validate_adm(mn_bytes).ok
+    mn_doc, _ = read_container(mn_bytes, K.ADM_MAGIC)
+    assert K.TERRAIN_MACRO_NORMAL_EXT in mn_doc["extensionsRequired"]
+    mn_ext = mn_doc["materials"][0]["extensions"][K.TERRAIN_MACRO_NORMAL_EXT]
+    assert mn_ext["projection"] == "LOCAL_UV"
+    assert mn_ext["texture"]["texCoord"] == 0
+    assert "origin" not in mn_ext
+
+    mn_path = os.path.join(tmp, "macro_normal_local.adm")
+    with open(mn_path, "wb") as stream:
+        stream.write(mn_bytes)
+    bpy.ops.wm.read_homefile(use_empty=True)
+    imp = ModelImporter(bpy.context, mn_path, ImportOptions())
+    imp_root = imp.run()
+    imp_mat = next(obj for obj in imp_root.children if obj.type == "MESH").data.materials[0]
+    assert imp_mat.adm.macro_normal_enabled is True
+    assert imp_mat.adm.macro_normal_projection == "LOCAL_UV"
+    assert imp_mat.adm.macro_normal_tex_coord == 0
+    assert any(n.label == "ADM Preview Macro Normal UV Tangent"
+               for n in imp_mat.node_tree.nodes)
+    mn_reloaded = roundtrip_blend_and_export(imp_root.name, "macro_normal_local.blend")
+    reloaded_ext = mn_reloaded["materials"][0]["extensions"][K.TERRAIN_MACRO_NORMAL_EXT]
+    assert reloaded_ext["projection"] == "LOCAL_UV"
+    assert reloaded_ext["texture"]["texCoord"] == 0
+    assert "origin" not in reloaded_ext
+    assert abs(reloaded_ext["strength"] - 0.8) < 1e-5
+    assert np.allclose(reloaded_ext["layerInfluence"], [1.0, 0.75, 0.5, 0.25], atol=1e-5)
+    assert np.allclose(reloaded_ext["scale"], [2.0, -1.5], atol=1e-5)
+    assert np.allclose(reloaded_ext["offset"], [0.1, -0.2], atol=1e-5)
+
 
 with tempfile.TemporaryDirectory() as tmp:
     main(tmp)

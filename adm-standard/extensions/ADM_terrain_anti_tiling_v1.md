@@ -144,6 +144,7 @@ physical assignments, or any view-independent physical result.
   compensation, including color, roughness, height, normal, and POM paths.
 - `TAT-007`: verify physical assignments and collider output remain unchanged.
 
-World Tile and Blender do not yet render this extension. Do not mark the
-consumer requirements above as passed until those paths have implementation
-and pixel-level tests.
+World Tile exports this required extension and provides a partial VTK preview.
+Blender can author, import, and export it, but its Cycles SVM preview cannot
+reproduce the normative hash. Do not treat either preview as evidence of full
+consumer conformance; see the [material feature compatibility matrix](../MATERIAL_FEATURE_COMPATIBILITY.md).

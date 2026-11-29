@@ -163,16 +163,6 @@ class ModelImporter:
         if K.MATERIAL_HEIGHT_EXT in self.doc.get("extensionsRequired", []):
             raise ImportError_(f"{K.MATERIAL_HEIGHT_EXT} is required but its effect is not supported by Blender",
                                report)
-        if K.TERRAIN_MACRO_NORMAL_EXT in self.doc.get("extensionsRequired", []):
-            macro_normal_payloads = [
-                (material.get("extensions") or {}).get(K.TERRAIN_MACRO_NORMAL_EXT)
-                for material in self.doc.get("materials", [])
-            ]
-            if any(payload is not None and payload.get("projection") != "SHARED_WORLD_XZ"
-                   for payload in macro_normal_payloads):
-                raise ImportError_(
-                    f"{K.TERRAIN_MACRO_NORMAL_EXT} is required with LOCAL_UV projection, which Blender "
-                    "does not conform to at the degenerate UV fallback near world X", report)
         unknown = sorted(set(self.doc.get("extensionsUsed", [])) - set(K.SUPPORTED_EXTENSIONS))
         if unknown:
             self.warn("OPTIONAL_EXTENSIONS_UNSUPPORTED: " + ", ".join(unknown) +
@@ -272,6 +262,35 @@ class ModelImporter:
                     if role in raw_layer):
                 self.warn(f"TERRAIN_DETAIL_MAP_IMAGE_MISSING: material '{mat.name}' retains the required "
                           "Detail Maps data but previews only the available maps")
+            if (m.get("extensions") or {}).get(K.TERRAIN_ANTI_TILING_EXT) is not None:
+                self.warn(
+                    f"TERRAIN_ANTI_TILING_PREVIEW_LIMITATION: material '{mat.name}' retains required "
+                    f"{K.TERRAIN_ANTI_TILING_EXT} data for export, but Blender Cycles SVM shader nodes "
+                    "cannot evaluate its unsigned 32-bit XOR/shift hash; viewport preview renders "
+                    "untransformed layer UVs"
+                )
+            if (m.get("extensions") or {}).get(K.TERRAIN_STOCHASTIC_SAMPLING_EXT) is not None:
+                self.warn(
+                    f"TERRAIN_STOCHASTIC_SAMPLING_PREVIEW_LIMITATION: material '{mat.name}' retains "
+                    f"required {K.TERRAIN_STOCHASTIC_SAMPLING_EXT} data for export, but Blender Cycles "
+                    "SVM shader nodes cannot evaluate its unsigned 32-bit XOR/shift hash; viewport "
+                    "preview renders untransformed layer UVs"
+                )
+            if (m.get("extensions") or {}).get(K.PARALLAX_SELF_SHADOW_EXT) is not None:
+                self.warn(
+                    f"PARALLAX_SELF_SHADOW_PREVIEW_LIMITATION: material '{mat.name}' retains required "
+                    f"{K.PARALLAX_SELF_SHADOW_EXT} data for export, but Blender Cycles shader nodes "
+                    "cannot evaluate direct-light POM height-field self-shadowing; viewport preview "
+                    "renders full direct-light visibility"
+                )
+            displacement_data = (m.get("extensions") or {}).get(K.MATERIAL_DISPLACEMENT_EXT)
+            if displacement_data is not None and displacement_data.get("enabled") \
+                    and mat.adm.displacement_image is None:
+                self.warn(
+                    f"MATERIAL_DISPLACEMENT_IMAGE_MISSING: material '{mat.name}' retains required "
+                    f"{K.MATERIAL_DISPLACEMENT_EXT} data but the displacement image is unavailable "
+                    "for Cycles preview"
+                )
             if "adm_incomplete_textures" in mat:
                 for image_index in mat["adm_incomplete_textures"]:
                     try:
@@ -357,7 +376,7 @@ class ModelImporter:
         self.create_objects()
         from .materials import refresh_shader_preview
         for mat in self.materials:
-            if mat.adm.vertex_controls_enabled:
+            if mat.adm.vertex_controls_enabled or mat.adm.displacement_authored:
                 refresh_shader_preview(mat)
         for image in (*self._gpu_images.values(), *self._normal_images.values()):
             mark_gpu_source_clean(image)

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import os
 import re
 import tempfile
@@ -37,6 +38,18 @@ MATERIAL_UNKNOWN_SHADER_IMAGE = "_adm_unknown_shader_image_"
 # ================================================================================================
 # helpers
 # ================================================================================================
+def _parse_uint32_seed(raw, mat_name, label):
+    text = str(raw).strip()
+    if not text or not text.isdigit():
+        raise ShaderExportError(
+            f"material '{mat_name}': {label} seed must be an unsigned 32-bit integer (got {raw!r})")
+    value = int(text, 10)
+    if not 0 <= value <= 0xFFFFFFFF:
+        raise ShaderExportError(
+            f"material '{mat_name}': {label} seed must be in [0, 4294967295] (got {value})")
+    return value
+
+
 def _from(socket):
     if socket is None or not socket.is_linked:
         return None
@@ -750,6 +763,9 @@ class MaterialExporter:
                           "but their internal references cannot be remapped")
         macro_color_active = (MATERIAL_MACRO_COLOR_DATA in mat or mat.adm.macro_color_enabled)
         macro_normal_active = (MATERIAL_MACRO_NORMAL_DATA in mat or mat.adm.macro_normal_enabled)
+        triplanar_active = mat.adm.terrain_triplanar_preview_enabled
+        anti_tiling_active = mat.adm.terrain_anti_tiling_enabled
+        stochastic_active = mat.adm.terrain_stochastic_sampling_enabled
         normal_strength_active = mat.adm.terrain_layer_normal_strength_enabled
         blend_softness_active = mat.adm.terrain_layer_blend_softness_enabled
         porosity_active = mat.adm.terrain_layer_porosity_enabled
@@ -762,6 +778,18 @@ class MaterialExporter:
         if detail_active and mat.adm.shader_key() not in K.TERRAIN_CONTROL_MAP_PROFILES:
             raise ShaderExportError(
                 f"material '{mat.name}': Terrain Detail Maps require a registered four-layer terrain profile")
+        if triplanar_active and mat.adm.shader_key() not in K.TERRAIN_CONTROL_MAP_PROFILES:
+            raise ShaderExportError(
+                f"material '{mat.name}': Terrain Triplanar requires a registered four-layer terrain profile")
+        if anti_tiling_active and mat.adm.shader_key() not in K.TERRAIN_CONTROL_MAP_PROFILES:
+            raise ShaderExportError(
+                f"material '{mat.name}': Terrain Anti-Tiling requires a registered four-layer terrain profile")
+        if stochastic_active and mat.adm.shader_key() not in K.TERRAIN_CONTROL_MAP_PROFILES:
+            raise ShaderExportError(
+                f"material '{mat.name}': Terrain Stochastic Sampling requires a registered four-layer terrain profile")
+        if anti_tiling_active and stochastic_active:
+            raise ShaderExportError(
+                f"material '{mat.name}': Terrain Anti-Tiling and Terrain Stochastic Sampling are mutually exclusive")
         if normal_strength_active and mat.adm.shader_key() not in K.TERRAIN_CONTROL_MAP_PROFILES:
             raise ShaderExportError(
                 f"material '{mat.name}': per-layer Normal Strength requires a registered four-layer terrain profile")
@@ -774,6 +802,7 @@ class MaterialExporter:
                 f"material '{mat.name}': per-layer Porosity requires a registered four-layer terrain profile")
         if (MATERIAL_TERRAIN_SURFACE in mat or mat.adm.control_map_enabled
                 or macro_color_active or macro_normal_active or detail_active
+                or triplanar_active or anti_tiling_active or stochastic_active
                 or normal_strength_active or blend_softness_active or porosity_active):
             try:
                 terrain_surface = json.loads(mat.get(MATERIAL_TERRAIN_SURFACE, '{"version":"1.0.0"}'))
@@ -847,7 +876,9 @@ class MaterialExporter:
                               "but its internal references cannot be remapped")
         if MATERIAL_CONTROL_MAP_DATA in mat or mat.adm.control_map_enabled:
             try:
-                control_map = json.loads(mat.get(MATERIAL_CONTROL_MAP_DATA, '{"version":"1.0.0"}'))
+                preserved_control = json.loads(mat.get(MATERIAL_CONTROL_MAP_DATA, '{"version":"1.0.0"}'))
+                if not isinstance(preserved_control, dict):
+                    raise ValueError("invalid Control Map metadata")
                 props = mat.adm
                 control_map = {"version": "1.0.0", "mode": props.control_map_mode}
                 if props.control_map_mode != "VERTEX_ONLY":
@@ -866,9 +897,29 @@ class MaterialExporter:
                     if props.control_map_mapping == "UV" and props.control_map_tex_coord:
                         texture_ref["texCoord"] = int(props.control_map_tex_coord)
                     control_map["texture"] = texture_ref
+                elif preserved_control.get("mode") == "VERTEX_ONLY":
+                    optional_values = {
+                        "mapping": props.control_map_mapping,
+                        "scale": list(props.control_map_scale),
+                        "offset": list(props.control_map_offset),
+                        "strength": float(props.control_map_strength),
+                        "channelOrder": list(props.control_map_channel_order),
+                    }
+                    for field, value in optional_values.items():
+                        if field in preserved_control:
+                            control_map[field] = value
+                    if props.control_map_mapping == "WORLD_PLANAR_XZ" and "origin" in preserved_control:
+                        control_map["origin"] = list(props.control_map_origin)
+                    if "texture" in preserved_control:
+                        old_texture = preserved_control["texture"]
+                        if not isinstance(old_texture, dict):
+                            raise ValueError("invalid Control Map texture metadata")
+                        texture_ref = {"index": 0}
+                        if props.control_map_mapping == "UV" and (
+                                props.control_map_tex_coord or "texCoord" in old_texture):
+                            texture_ref["texCoord"] = int(props.control_map_tex_coord)
+                        control_map["texture"] = texture_ref
                 sampler = json.loads(mat.get(MATERIAL_CONTROL_MAP_SAMPLER, "null"))
-                if not isinstance(control_map, dict):
-                    raise ValueError("invalid Control Map metadata")
                 texture_ref = control_map.get("texture")
                 if texture_ref is not None \
                         and not isinstance(props.control_map_image, bpy.types.Image):
@@ -1112,6 +1163,256 @@ class MaterialExporter:
                 "porosities": porosities,
             }
             self.extensions_used.add(K.TERRAIN_LAYER_POROSITY_EXT)
+        if triplanar_active:
+            surface_ids = terrain_surface.get("surfaceIds")
+            if (not isinstance(surface_ids, list) or len(surface_ids) != 4
+                    or any(not isinstance(value, str) or not value for value in surface_ids)
+                    or len(set(surface_ids)) != 4):
+                raise ShaderExportError(
+                    f"material '{mat.name}': Terrain Triplanar requires four unique stable surface IDs")
+            scale = float(mat.adm.terrain_triplanar_preview_scale)
+            blend_power = int(mat.adm.terrain_triplanar_preview_blend_power)
+            layer_scale = [float(value) for value in mat.adm.terrain_triplanar_preview_layer_scale]
+            offset = [float(value) for value in mat.adm.terrain_triplanar_preview_offset]
+            if not math.isfinite(scale) or not 0.0 < scale <= 1e6:
+                raise ShaderExportError(
+                    f"material '{mat.name}': Terrain Triplanar scale must be finite and in (0, 1e6]")
+            if not 1 <= blend_power <= 16:
+                raise ShaderExportError(
+                    f"material '{mat.name}': Terrain Triplanar blendPower must be an integer in [1, 16]")
+            if len(layer_scale) != 4 or any(not math.isfinite(v) or not 0.0 < v <= 1e6 for v in layer_scale):
+                raise ShaderExportError(
+                    f"material '{mat.name}': Terrain Triplanar layerScale must contain four values in (0, 1e6]")
+            if len(offset) != 2 or any(not math.isfinite(v) or abs(v) > 1e9 for v in offset):
+                raise ShaderExportError(
+                    f"material '{mat.name}': Terrain Triplanar offset must contain two values bounded by 1e9")
+            out.setdefault("extensions", {})[K.TERRAIN_TRIPLANAR_EXT] = {
+                "version": "1.0.0",
+                "scale": scale,
+                "blendPower": blend_power,
+                "layerScale": layer_scale,
+                "offset": offset,
+            }
+            self.extensions_used.add(K.TERRAIN_TRIPLANAR_EXT)
+            self.extensions_required.add(K.TERRAIN_TRIPLANAR_EXT)
+        if anti_tiling_active:
+            surface_ids = terrain_surface.get("surfaceIds")
+            if (not isinstance(surface_ids, list) or len(surface_ids) != 4
+                    or any(not isinstance(value, str) or not value for value in surface_ids)
+                    or len(set(surface_ids)) != 4):
+                raise ShaderExportError(
+                    f"material '{mat.name}': Terrain Anti-Tiling requires four unique stable surface IDs")
+            seed = _parse_uint32_seed(mat.adm.terrain_anti_tiling_seed, mat.name, "Terrain Anti-Tiling")
+            cell_size = float(mat.adm.terrain_anti_tiling_cell_size)
+            if not math.isfinite(cell_size) or not 0.0 < cell_size <= 1e6:
+                raise ShaderExportError(
+                    f"material '{mat.name}': Terrain Anti-Tiling cellSize must be finite and in (0, 1e6]")
+            out.setdefault("extensions", {})[K.TERRAIN_ANTI_TILING_EXT] = {
+                "version": "1.0.0",
+                "seed": seed,
+                "cellSize": cell_size,
+            }
+            self.extensions_used.add(K.TERRAIN_ANTI_TILING_EXT)
+            self.extensions_required.add(K.TERRAIN_ANTI_TILING_EXT)
+        if stochastic_active:
+            surface_ids = terrain_surface.get("surfaceIds")
+            if (not isinstance(surface_ids, list) or len(surface_ids) != 4
+                    or any(not isinstance(value, str) or not value for value in surface_ids)
+                    or len(set(surface_ids)) != 4):
+                raise ShaderExportError(
+                    f"material '{mat.name}': Terrain Stochastic Sampling requires four unique stable surface IDs")
+            seed = _parse_uint32_seed(
+                mat.adm.terrain_stochastic_sampling_seed, mat.name, "Terrain Stochastic Sampling")
+            cell_size = float(mat.adm.terrain_stochastic_sampling_cell_size)
+            offset_strength = float(mat.adm.terrain_stochastic_sampling_offset_strength)
+            blend_sharpness = float(mat.adm.terrain_stochastic_sampling_blend_sharpness)
+            variation_strength = float(mat.adm.terrain_stochastic_sampling_variation_strength)
+            if not math.isfinite(cell_size) or not 0.0 < cell_size <= 1e6:
+                raise ShaderExportError(
+                    f"material '{mat.name}': Terrain Stochastic Sampling cellSize must be finite and in (0, 1e6]")
+            if not math.isfinite(offset_strength) or not 0.0 <= offset_strength <= 1.0:
+                raise ShaderExportError(
+                    f"material '{mat.name}': Terrain Stochastic Sampling offsetStrength must be in [0, 1]")
+            if not math.isfinite(blend_sharpness) or not 1.0 <= blend_sharpness <= 8.0:
+                raise ShaderExportError(
+                    f"material '{mat.name}': Terrain Stochastic Sampling blendSharpness must be in [1, 8]")
+            if not math.isfinite(variation_strength) or not 0.0 <= variation_strength <= 1.0:
+                raise ShaderExportError(
+                    f"material '{mat.name}': Terrain Stochastic Sampling variationStrength must be in [0, 1]")
+            out.setdefault("extensions", {})[K.TERRAIN_STOCHASTIC_SAMPLING_EXT] = {
+                "version": "1.0.0",
+                "mode": "STOCHASTIC_BLEND",
+                "seed": seed,
+                "cellSize": cell_size,
+                "offsetStrength": offset_strength,
+                "blendSharpness": blend_sharpness,
+                "variationStrength": variation_strength,
+            }
+            self.extensions_used.add(K.TERRAIN_STOCHASTIC_SAMPLING_EXT)
+            self.extensions_required.add(K.TERRAIN_STOCHASTIC_SAMPLING_EXT)
+        if mat.adm.parallax_self_shadow_enabled:
+            props = mat.adm
+            height_ext = (out.get("extensions") or {}).get(K.MATERIAL_HEIGHT_EXT)
+            if not isinstance(height_ext, dict) or height_ext.get("parallaxMode") != "PARALLAX_OCCLUSION":
+                raise ShaderExportError(
+                    f"material '{mat.name}': Parallax Self-Shadow requires "
+                    f"{K.MATERIAL_HEIGHT_EXT} with parallaxMode PARALLAX_OCCLUSION")
+            strength = float(props.parallax_self_shadow_strength)
+            bias = float(props.parallax_self_shadow_bias)
+            min_light_z = float(props.parallax_self_shadow_min_light_z)
+            min_steps = int(props.parallax_self_shadow_min_steps)
+            max_steps = int(props.parallax_self_shadow_max_steps)
+            if not math.isfinite(strength) or not 0.0 <= strength <= 1.0:
+                raise ShaderExportError(
+                    f"material '{mat.name}': Parallax Self-Shadow strength must be in [0, 1]")
+            if not math.isfinite(bias) or not 0.0 <= bias <= 0.1:
+                raise ShaderExportError(
+                    f"material '{mat.name}': Parallax Self-Shadow bias must be in [0, 0.1]")
+            if not math.isfinite(min_light_z) or not 0.0 < min_light_z <= 1.0:
+                raise ShaderExportError(
+                    f"material '{mat.name}': Parallax Self-Shadow minimumLightZ must be in (0, 1]")
+            if not 1 <= min_steps <= max_steps <= 256:
+                raise ShaderExportError(
+                    f"material '{mat.name}': Parallax Self-Shadow minSteps/maxSteps must satisfy "
+                    "1 <= minSteps <= maxSteps <= 256")
+            out.setdefault("extensions", {})[K.PARALLAX_SELF_SHADOW_EXT] = {
+                "version": "1.0.0",
+                "strength": strength,
+                "bias": bias,
+                "minimumLightZ": min_light_z,
+                "minSteps": min_steps,
+                "maxSteps": max_steps,
+            }
+            self.extensions_used.add(K.PARALLAX_SELF_SHADOW_EXT)
+            self.extensions_required.add(K.PARALLAX_SELF_SHADOW_EXT)
+        if mat.adm.displacement_authored:
+            props = mat.adm
+            image = props.displacement_image
+            if not isinstance(image, bpy.types.Image):
+                raise ShaderExportError(
+                    f"material '{mat.name}': Material Displacement requires a displacement texture image")
+            tex_coord = int(props.displacement_tex_coord)
+            if tex_coord not in (0, 1):
+                raise ShaderExportError(
+                    f"material '{mat.name}': Material Displacement texCoord must be 0 or 1")
+            channel = props.displacement_channel
+            if channel not in K.SHADER_MASK_CHANNELS:
+                raise ShaderExportError(
+                    f"material '{mat.name}': Material Displacement channel must be R, G, B, or A")
+            scale_meters = float(props.displacement_scale_meters)
+            reference_height = float(props.displacement_reference_height)
+            max_meters = float(props.displacement_max_meters)
+            subdivision_level = int(props.displacement_subdivision_level)
+            enabled = bool(props.displacement_enabled)
+            geometry_state = props.displacement_geometry_state
+            if not math.isfinite(scale_meters) or not 0.0 <= scale_meters <= 1000.0:
+                raise ShaderExportError(
+                    f"material '{mat.name}': Material Displacement scaleMeters must be in [0, 1000]")
+            if not math.isfinite(reference_height) or not 0.0 <= reference_height <= 1.0:
+                raise ShaderExportError(
+                    f"material '{mat.name}': Material Displacement referenceHeight must be in [0, 1]")
+            if not math.isfinite(max_meters) or not 0.0 <= max_meters <= 1000.0 or max_meters > scale_meters:
+                raise ShaderExportError(
+                    f"material '{mat.name}': Material Displacement maxDisplacementMeters must be in "
+                    "[0, scaleMeters]")
+            if props.displacement_direction != "GEOMETRIC_NORMAL":
+                raise ShaderExportError(
+                    f"material '{mat.name}': Material Displacement direction must be GEOMETRIC_NORMAL")
+            if geometry_state not in ("BASE", "DISPLACEMENT_BAKED"):
+                raise ShaderExportError(
+                    f"material '{mat.name}': Material Displacement geometryState must be BASE or DISPLACEMENT_BAKED")
+            if geometry_state == "DISPLACEMENT_BAKED" and enabled:
+                raise ShaderExportError(
+                    f"material '{mat.name}': Material Displacement cannot be enabled when "
+                    "geometryState is DISPLACEMENT_BAKED")
+            if not 0 <= subdivision_level <= 8:
+                raise ShaderExportError(
+                    f"material '{mat.name}': Material Displacement subdivisionLevel must be in [0, 8]")
+            if props.displacement_lod_policy != "RECOMPUTE_EACH_LOD":
+                raise ShaderExportError(
+                    f"material '{mat.name}': Material Displacement lodPolicy must be RECOMPUTE_EACH_LOD")
+            try:
+                sampler = json.loads(props.displacement_sampler_json) if props.displacement_sampler_json else None
+                if sampler is not None and not isinstance(sampler, dict):
+                    raise ValueError("invalid displacement texture sampler")
+            except (TypeError, ValueError) as exc:
+                raise ShaderExportError(
+                    f"material '{mat.name}': cannot export Material Displacement sampler: {exc}") from exc
+            sampler_index = None
+            if sampler is not None:
+                sampler_key = ("preserved", json.dumps(sampler, sort_keys=True, ensure_ascii=False))
+                if sampler_key not in self._sampler_cache:
+                    self.samplers.append(sampler)
+                    self._sampler_cache[sampler_key] = len(self.samplers) - 1
+                sampler_index = self._sampler_cache[sampler_key]
+                if isinstance(sampler.get("extensions"), dict):
+                    self.extensions_used.update(sampler["extensions"])
+            image_entry = self._add_image(self._image_key(image, False), image.name, image, False)
+            texture_ref = {"index": self._texture(image_entry, sampler_index), "texCoord": tex_coord}
+            out.setdefault("extensions", {})[K.MATERIAL_DISPLACEMENT_EXT] = {
+                "version": "1.0.0",
+                "enabled": enabled,
+                "displacementTexture": texture_ref,
+                "channel": channel,
+                "invert": bool(props.displacement_invert),
+                "scaleMeters": scale_meters,
+                "referenceHeight": reference_height,
+                "maxDisplacementMeters": max_meters,
+                "direction": props.displacement_direction,
+                "geometryState": geometry_state,
+                "subdivisionLevel": subdivision_level,
+                "lodPolicy": props.displacement_lod_policy,
+            }
+            self.extensions_used.add(K.MATERIAL_DISPLACEMENT_EXT)
+            if enabled:
+                self.extensions_required.add(K.MATERIAL_DISPLACEMENT_EXT)
+        if mat.adm.distance_lod_enabled:
+            props = mat.adm
+            if not 2 <= len(props.distance_lod_bands) <= 8:
+                raise ShaderExportError(
+                    f"material '{mat.name}': Material Distance LOD requires 2 to 8 distance bands")
+            bands = []
+            prev_end = None
+            for index, band in enumerate(props.distance_lod_bands):
+                start = float(band.start_meters)
+                end = float(band.end_meters)
+                transition = float(band.transition_meters)
+                if not (math.isfinite(start) and math.isfinite(end) and math.isfinite(transition)
+                        and 0.0 <= start < end <= 1e9 and 0.0 <= transition <= end - start):
+                    raise ShaderExportError(
+                        f"material '{mat.name}': Distance LOD band {index + 1} has invalid distance or transition")
+                if index == 0 and start != 0.0:
+                    raise ShaderExportError(
+                        f"material '{mat.name}': Distance LOD first band must start at 0.0 m")
+                if prev_end is not None and start != prev_end:
+                    raise ShaderExportError(
+                        f"material '{mat.name}': Distance LOD bands must be contiguous")
+                prev_end = end
+                features = [token.strip() for token in band.preferred_features.split(",") if token.strip()]
+                if len(features) != len(set(features)) or any(
+                        feature not in K.MATERIAL_DISTANCE_LOD_FEATURES for feature in features):
+                    raise ShaderExportError(
+                        f"material '{mat.name}': Distance LOD band {index + 1} has duplicate or unknown features")
+                bands.append({
+                    "startMeters": start,
+                    "endMeters": end,
+                    "transitionMeters": transition,
+                    "preferredFeatures": features,
+                })
+            if bands[-1]["transitionMeters"] != 0.0:
+                raise ShaderExportError(
+                    f"material '{mat.name}': Distance LOD last band must have transitionMeters 0.0")
+            for index in range(len(bands) - 1):
+                if (bands[index]["preferredFeatures"] != bands[index + 1]["preferredFeatures"]
+                        and bands[index]["transitionMeters"] <= 0.0):
+                    raise ShaderExportError(
+                        f"material '{mat.name}': Distance LOD band {index + 1} must have a positive "
+                        "transition when preferred features change")
+            out.setdefault("extensions", {})[K.MATERIAL_DISTANCE_LOD_EXT] = {
+                "version": "1.0.0",
+                "bands": bands,
+            }
+            self.extensions_used.add(K.MATERIAL_DISTANCE_LOD_EXT)
         if self.vertex_controls:
             p = mat.adm
             vc = {"parameters": {
@@ -2117,6 +2418,82 @@ def build_material(m, resolve_texture, resolve_normal_texture):
         props.terrain_layer_porosities = tuple(values + [0.0] * (4 - len(values)))
         props.terrain_layer_porosity_enabled = True
 
+    triplanar = (m.get("extensions") or {}).get(K.TERRAIN_TRIPLANAR_EXT)
+    if triplanar is not None:
+        props = mat.adm
+        props.terrain_triplanar_preview_scale = float(triplanar.get("scale", 1.0))
+        props.terrain_triplanar_preview_blend_power = int(triplanar.get("blendPower", 4))
+        props.terrain_triplanar_preview_layer_scale = tuple(
+            float(value) for value in triplanar.get("layerScale", [1.0, 1.0, 1.0, 1.0])
+        )
+        props.terrain_triplanar_preview_offset = tuple(
+            float(value) for value in triplanar.get("offset", [0.0, 0.0])
+        )
+        props.terrain_triplanar_preview_enabled = True
+
+    anti_tiling = (m.get("extensions") or {}).get(K.TERRAIN_ANTI_TILING_EXT)
+    if anti_tiling is not None:
+        props = mat.adm
+        props.terrain_anti_tiling_seed = str(int(anti_tiling["seed"]))
+        props.terrain_anti_tiling_cell_size = float(anti_tiling["cellSize"])
+        props.terrain_anti_tiling_enabled = True
+
+    stochastic = (m.get("extensions") or {}).get(K.TERRAIN_STOCHASTIC_SAMPLING_EXT)
+    if stochastic is not None:
+        props = mat.adm
+        props.terrain_stochastic_sampling_seed = str(int(stochastic["seed"]))
+        props.terrain_stochastic_sampling_cell_size = float(stochastic["cellSize"])
+        props.terrain_stochastic_sampling_offset_strength = float(stochastic["offsetStrength"])
+        props.terrain_stochastic_sampling_blend_sharpness = float(stochastic["blendSharpness"])
+        props.terrain_stochastic_sampling_variation_strength = float(stochastic["variationStrength"])
+        props.terrain_stochastic_sampling_enabled = True
+
+    parallax_self_shadow = (m.get("extensions") or {}).get(K.PARALLAX_SELF_SHADOW_EXT)
+    if parallax_self_shadow is not None:
+        props = mat.adm
+        props.parallax_self_shadow_strength = float(parallax_self_shadow["strength"])
+        props.parallax_self_shadow_bias = float(parallax_self_shadow["bias"])
+        props.parallax_self_shadow_min_light_z = float(parallax_self_shadow["minimumLightZ"])
+        props.parallax_self_shadow_min_steps = int(parallax_self_shadow["minSteps"])
+        props.parallax_self_shadow_max_steps = int(parallax_self_shadow["maxSteps"])
+        props.parallax_self_shadow_enabled = True
+
+    displacement = (m.get("extensions") or {}).get(K.MATERIAL_DISPLACEMENT_EXT)
+    if displacement is not None:
+        props = mat.adm
+        disp_ref = displacement["displacementTexture"]
+        image, sampler = resolve_texture(disp_ref)
+        if image is None:
+            missing_textures.append(disp_ref)
+        props.displacement_image = image
+        props.displacement_sampler_json = (
+            json.dumps(sampler, ensure_ascii=False, allow_nan=False) if sampler is not None else ""
+        )
+        props.displacement_tex_coord = int(disp_ref.get("texCoord", 0))
+        props.displacement_channel = displacement["channel"]
+        props.displacement_invert = bool(displacement["invert"])
+        props.displacement_scale_meters = float(displacement["scaleMeters"])
+        props.displacement_reference_height = float(displacement["referenceHeight"])
+        props.displacement_max_meters = float(displacement["maxDisplacementMeters"])
+        props.displacement_direction = displacement["direction"]
+        props.displacement_geometry_state = displacement["geometryState"]
+        props.displacement_enabled = bool(displacement["enabled"])
+        props.displacement_subdivision_level = int(displacement["subdivisionLevel"])
+        props.displacement_lod_policy = displacement["lodPolicy"]
+        props.displacement_authored = True
+
+    distance_lod = (m.get("extensions") or {}).get(K.MATERIAL_DISTANCE_LOD_EXT)
+    if distance_lod is not None:
+        props = mat.adm
+        props.distance_lod_bands.clear()
+        for raw_band in distance_lod["bands"]:
+            band = props.distance_lod_bands.add()
+            band.start_meters = float(raw_band["startMeters"])
+            band.end_meters = float(raw_band["endMeters"])
+            band.transition_meters = float(raw_band["transitionMeters"])
+            band.preferred_features = ", ".join(raw_band["preferredFeatures"])
+        props.distance_lod_enabled = True
+
     def _resolve_texture(ref):
         image, sampler = resolve_texture(ref)
         if image is None:
@@ -2809,18 +3186,18 @@ def refresh_shader_preview(mat):
     mask_preview = window is not None and window.vertex_color_preview
     if mat.adm.shader == "CORE":
         convert_to_adm_material(mat)
+        from . import shader_preview
         if mat.adm.vertex_controls_enabled or K.has_color1_profile(
-                mat.adm.shader, mat.adm.shader_version) or mask_preview:
-            from . import shader_preview
+                mat.adm.shader, mat.adm.shader_version) or mask_preview \
+                or shader_preview.displacement_preview_active(mat):
             shader_preview.build(mat)
     elif mat.adm.shader == "LAYERED":
+        from . import shader_preview
         if K.has_color1_profile(mat.adm.shader, mat.adm.shader_version) or mask_preview:
-            from . import shader_preview
             shader_preview.build(mat)
         else:
             out = _build_layered_preview(mat)
             if mat.adm.vertex_controls_enabled and out is not None:
-                from . import shader_preview
                 bsdf = _from(out.inputs["Surface"])
                 if bsdf is not None:
                     controlled = shader_preview.apply_vertex_controls(mat, bsdf.node)
@@ -2829,10 +3206,13 @@ def refresh_shader_preview(mat):
                             mat.node_tree.links.remove(link)
                         mat.node_tree.links.new(controlled.outputs.get("Shader") or controlled.outputs["BSDF"],
                                                 out.inputs["Surface"])
+            if out is not None and shader_preview.displacement_preview_active(mat):
+                shader_preview.apply_displacement(mat, out)
     else:
         from . import shader_preview
         if mat.adm.shader in shader_preview.BUILDERS or mat.adm.vertex_controls_enabled \
-                or K.has_color1_profile(mat.adm.shader, mat.adm.shader_version) or mask_preview:
+                or K.has_color1_profile(mat.adm.shader, mat.adm.shader_version) or mask_preview \
+                or shader_preview.displacement_preview_active(mat):
             convert_to_adm_material(mat)
             shader_preview.build(mat)
 

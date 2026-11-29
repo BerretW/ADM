@@ -1216,39 +1216,33 @@ class AdmValidator(_Base):
         if not isinstance(surface_ids, list) or len(surface_ids) != 4:
             self.r.error("TERRAIN_CONTROL_MAP_SURFACES", p,
                          f"requires four stable IDs in {K.TERRAIN_SURFACE_EXT}.surfaceIds")
+        mapping = data.get("mapping", "UV")
+        if mapping not in ("UV", "WORLD_PLANAR_XZ"):
+            self.r.error("TERRAIN_CONTROL_MAP_MAPPING", p + ".mapping",
+                         "must be UV or WORLD_PLANAR_XZ")
+        if mapping == "UV" and "origin" in data:
+            self.r.error("TERRAIN_CONTROL_MAP_ORIGIN", p + ".origin",
+                         "is only valid with WORLD_PLANAR_XZ")
+        elif mapping == "WORLD_PLANAR_XZ" and "origin" in data and (
+                not _is_vec(data["origin"], 2) or any(abs(value) > 1e9 for value in data["origin"])):
+            self.r.error("TERRAIN_CONTROL_MAP_ORIGIN", p + ".origin",
+                         "must be a finite two-component vector bounded by 1e9 meters")
         texture = data.get("texture")
-        if mode == "VERTEX_ONLY":
-            if texture is not None:
-                self.r.error("TERRAIN_CONTROL_MAP_TEXTURE", p + ".texture",
-                             "must be omitted for VERTEX_ONLY")
-            for field in ("mapping", "origin", "scale", "offset", "strength", "channelOrder", "overrideMask"):
-                if field in data:
-                    self.r.error("TERRAIN_CONTROL_MAP_UNUSED", p + "." + field,
-                                 f"is not valid for {mode}")
+        if "texture" not in data and mode == "VERTEX_ONLY":
+            pass
         elif not self.keys(texture, p + ".texture", ("index",), ("texCoord",)):
             self.r.error("TERRAIN_CONTROL_MAP_TEXTURE", p + ".texture",
                          "is required for this mode and must reference a texture")
         elif self.index(texture["index"], texture_count, p + ".texture.index", "textures"):
-            mapping = data.get("mapping", "UV")
-            if mapping not in ("UV", "WORLD_PLANAR_XZ"):
-                self.r.error("TERRAIN_CONTROL_MAP_MAPPING", p + ".mapping",
-                             "must be UV or WORLD_PLANAR_XZ")
             if mapping == "UV":
                 tex_coord = texture.get("texCoord", 0)
                 if type(tex_coord) is not int or tex_coord not in (0, 1):
                     self.r.error("MATERIAL_TEXCOORD", p + ".texture.texCoord", "must be 0 or 1")
-                else:
+                elif mode != "VERTEX_ONLY":
                     self.material_uv_needs.setdefault(self._mi, set()).add(f"TEXCOORD_{tex_coord}")
-                if "origin" in data:
-                    self.r.error("TERRAIN_CONTROL_MAP_ORIGIN", p + ".origin",
-                                 "is only valid with WORLD_PLANAR_XZ")
             elif "texCoord" in texture:
                 self.r.error("TERRAIN_CONTROL_MAP_TEXCOORD", p + ".texture.texCoord",
                              "must be omitted with WORLD_PLANAR_XZ")
-            elif "origin" in data and (
-                    not _is_vec(data["origin"], 2) or any(abs(value) > 1e9 for value in data["origin"])):
-                self.r.error("TERRAIN_CONTROL_MAP_ORIGIN", p + ".origin",
-                             "must be a finite two-component vector bounded by 1e9 meters")
             texture_record = self.array("textures")[texture["index"]]
             if isinstance(texture_record, dict) and "sampler" in texture_record:
                 sampler_index = texture_record["sampler"]
@@ -1260,7 +1254,7 @@ class AdmValidator(_Base):
                             sampler.get("minFilter", "LINEAR") != "LINEAR"):
                         self.r.error("TERRAIN_CONTROL_MAP_FILTER", p + ".texture",
                                      "Control Maps require LINEAR minification and magnification")
-            if isinstance(texture_record, dict):
+            if isinstance(texture_record, dict) and mode != "VERTEX_ONLY":
                 required_components = 3 if mode == "TEXTURE_RGB_IMPLICIT" else 4
                 images = self.array("images")
                 checked_images = set()
@@ -1340,6 +1334,11 @@ class AdmValidator(_Base):
         if not isinstance(surface_ids, list) or len(surface_ids) != 4:
             self.r.error("TERRAIN_ANTI_TILING_SURFACES", p,
                          f"requires four stable IDs in {K.TERRAIN_SURFACE_EXT}.surfaceIds")
+        if K.TERRAIN_STOCHASTIC_SAMPLING_EXT in extensions:
+            self.r.error(
+                "TERRAIN_ANTI_TILING_CONFLICT", p,
+                f"'{key}' and '{K.TERRAIN_STOCHASTIC_SAMPLING_EXT}' are mutually exclusive",
+            )
 
     def check_terrain_stochastic_sampling(self, material, path):
         extensions = material.get("extensions", {})

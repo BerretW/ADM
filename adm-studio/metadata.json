@@ -1,0 +1,6 @@
+{
+  "name": "ADM Studio 0.4 — Webový 3D prohlížeč a binární inspektor",
+  "description": "Webový 3D prohlížeč, přehrávač animací (.adm_anim), validátor a binární inspektor chunků pro formát ADM 1.0 (Draft 0.4) podle specifikace BerretW/ADM.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

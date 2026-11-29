@@ -9,11 +9,18 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from adm_blender.core.material_math import parallax_self_shadow  # noqa: E402
+from adm_blender.core.material_math import (  # noqa: E402
+    parallax_self_shadow,
+    proposed_layered_shadow_visibility,
+)
 
 VECTORS = json.loads(
     (ROOT / "adm-standard" / "fixtures" / "expectations" /
      "parallax_self_shadow_v1.json").read_text(encoding="utf-8")
+)
+PROPOSAL_VECTORS = json.loads(
+    (ROOT / "adm-standard" / "proposals" / "fixtures" /
+     "layered_self_shadow_vectors.json").read_text(encoding="utf-8")
 )
 
 
@@ -28,6 +35,24 @@ def height_sampler(field):
 
 
 class ParallaxSelfShadowTests(unittest.TestCase):
+    def test_proposed_blended_visibility_vectors(self):
+        for vector in PROPOSAL_VECTORS["vectors"]:
+            with self.subTest(vector=vector["name"]):
+                actual = proposed_layered_shadow_visibility(
+                    vector["weights"], vector["visibilities"])
+                self.assertAlmostEqual(actual, vector["expectedVisibility"],
+                                       delta=PROPOSAL_VECTORS["visibilityTolerance"])
+
+    def test_proposed_visibility_rejects_invalid_weights(self):
+        for weights, visibilities in (
+            ([], []), ([0.5], [1, 1]), ([0.2, 0.3], [1, 1]),
+            ([float("nan"), 1], [1, 1]), ([1], [float("inf")]),
+            ([True], [1]),
+        ):
+            with self.subTest(weights=weights, visibilities=visibilities):
+                with self.assertRaises(ValueError):
+                    proposed_layered_shadow_visibility(weights, visibilities)
+
     def test_reference_vectors(self):
         self.assertEqual(VECTORS["extension"], "ADM_parallax_self_shadow_v1")
         self.assertEqual(VECTORS["version"], "1.0.0")

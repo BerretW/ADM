@@ -17,6 +17,38 @@ MAX_MANIFEST = 16 * 1024 * 1024
 MAX_CHUNK = 256 * 1024 * 1024
 KNOWN_TYPES = frozenset(("GEOM", "ANIM", "IMAG", "DATA"))
 U64_MAX = (1 << 64) - 1
+CODEC_RAW = 0
+CODEC_ZSTD = 1
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+ZSTD_SKIPPABLE_MIN = 0x184D2A50
+ZSTD_SKIPPABLE_MAX = 0x184D2A5F
+
+
+def _detect_zstd():
+    try:
+        from compression import zstd as stdlib_zstd
+        return ("compression.zstd", stdlib_zstd)
+    except ImportError:
+        pass
+    try:
+        import zstandard
+        return ("zstandard", zstandard)
+    except ImportError:
+        pass
+    return (None, None)
+
+
+_ZSTD_BACKEND_NAME, _ZSTD_MODULE = _detect_zstd()
+
+
+def zstd_backend():
+    """Return active ZSTD backend name ('compression.zstd', 'zstandard', or None)."""
+    return _ZSTD_BACKEND_NAME
+
+
+def has_zstd():
+    """Return True when a ZSTD codec backend is available."""
+    return _ZSTD_BACKEND_NAME is not None
 
 
 class AdmFormatError(Exception):
@@ -141,6 +173,107 @@ def _align(value):
     return _add(value, 15) & ~15
 
 
+def zstd_compress(raw):
+    """Compress raw chunk bytes into one standard ZSTD frame (ADM-CODEC-ZSTD-1)."""
+    raw = bytes(raw)
+    if _ZSTD_BACKEND_NAME == "compression.zstd":
+        return _ZSTD_MODULE.compress(raw)
+    if _ZSTD_BACKEND_NAME == "zstandard":
+        return _ZSTD_MODULE.ZstdCompressor().compress(raw)
+    _fail("UNSUPPORTED_CODEC", "ZSTD codec (1) requires Python 3.14+ compression.zstd or zstandard")
+
+
+def zstd_decompress(stored, raw_length):
+    """Decompress one standard ZSTD frame with bounded memory and strict §3.2 checks."""
+    if _ZSTD_BACKEND_NAME is None:
+        _fail("UNSUPPORTED_CODEC", "ZSTD codec (1) requires Python 3.14+ compression.zstd or zstandard")
+    if type(raw_length) is not int or not 0 < raw_length <= MAX_CHUNK:
+        _fail("CHUNK_SIZE", "declared rawLength out of range")
+    stored = bytes(stored)
+    if len(stored) < 4:
+        _fail("CHUNK_DECODE", "ZSTD chunk shorter than 4-byte frame magic")
+    magic = struct.unpack_from("<I", stored, 0)[0]
+    if ZSTD_SKIPPABLE_MIN <= magic <= ZSTD_SKIPPABLE_MAX:
+        _fail("CHUNK_DECODE", "ZSTD skippable frames are forbidden")
+    if stored[:4] != ZSTD_MAGIC:
+        _fail("CHUNK_DECODE", "chunk payload does not start with a standard ZSTD frame")
+
+    if _ZSTD_BACKEND_NAME == "compression.zstd":
+        try:
+            info = _ZSTD_MODULE.get_frame_info(stored)
+        except _ZSTD_MODULE.ZstdError as exc:
+            _fail("CHUNK_DECODE", f"invalid ZSTD frame header: {exc}")
+        if info.dictionary_id:
+            _fail("CHUNK_DECODE", "ZSTD dictionaries are forbidden")
+        if info.decompressed_size is not None and info.decompressed_size != raw_length:
+            _fail("CHUNK_SIZE",
+                  f"ZSTD frame content size {info.decompressed_size} != declared rawLength {raw_length}")
+        decompressor = _ZSTD_MODULE.ZstdDecompressor()
+        try:
+            out = decompressor.decompress(stored, max_length=raw_length + 1)
+        except _ZSTD_MODULE.ZstdError as exc:
+            _fail("CHUNK_DECODE", f"ZSTD decompression failed: {exc}")
+        if len(out) > raw_length:
+            _fail("CHUNK_SIZE", f"ZSTD decompressed size exceeds declared rawLength {raw_length}")
+        if not decompressor.eof:
+            _fail("CHUNK_DECODE", "truncated or incomplete ZSTD frame")
+        if decompressor.unused_data:
+            _fail("CHUNK_DECODE", "trailing bytes after ZSTD frame are forbidden")
+        if len(out) != raw_length:
+            _fail("CHUNK_SIZE",
+                  f"ZSTD decompressed size {len(out)} != declared rawLength {raw_length}")
+        return out
+
+    if _ZSTD_BACKEND_NAME == "zstandard":
+        import io
+        try:
+            params = _ZSTD_MODULE.get_frame_parameters(stored)
+        except _ZSTD_MODULE.ZstdError as exc:
+            _fail("CHUNK_DECODE", f"invalid ZSTD frame header: {exc}")
+        if getattr(params, "dict_id", 0):
+            _fail("CHUNK_DECODE", "ZSTD dictionaries are forbidden")
+        content_size = getattr(params, "content_size", None)
+        unknown = getattr(_ZSTD_MODULE, "CONTENTSIZE_UNKNOWN", -1)
+        error_sz = getattr(_ZSTD_MODULE, "CONTENTSIZE_ERROR", -2)
+        if content_size is not None and content_size not in (unknown, error_sz) and content_size != raw_length:
+            _fail("CHUNK_SIZE",
+                  f"ZSTD frame content size {content_size} != declared rawLength {raw_length}")
+        dctx = _ZSTD_MODULE.ZstdDecompressor()
+        try:
+            with dctx.stream_reader(io.BytesIO(stored), read_across_frames=False) as reader:
+                pieces = []
+                remaining = raw_length + 1
+                while remaining > 0:
+                    piece = reader.read(remaining)
+                    if not piece:
+                        break
+                    pieces.append(piece)
+                    remaining -= len(piece)
+            out = b"".join(pieces)
+        except _ZSTD_MODULE.ZstdError as exc:
+            _fail("CHUNK_DECODE", f"ZSTD decompression failed: {exc}")
+        if len(out) > raw_length:
+            _fail("CHUNK_SIZE", f"ZSTD decompressed size exceeds declared rawLength {raw_length}")
+        if len(out) != raw_length:
+            _fail("CHUNK_SIZE",
+                  f"ZSTD decompressed size {len(out)} != declared rawLength {raw_length}")
+        try:
+            dobj = dctx.decompressobj()
+            out2 = dobj.decompress(stored)
+        except _ZSTD_MODULE.ZstdError as exc:
+            _fail("CHUNK_DECODE", f"ZSTD decompression failed: {exc}")
+        if not dobj.eof:
+            _fail("CHUNK_DECODE", "truncated or incomplete ZSTD frame")
+        if dobj.unused_data:
+            _fail("CHUNK_DECODE", "trailing bytes after ZSTD frame are forbidden")
+        if len(out2) != raw_length:
+            _fail("CHUNK_SIZE",
+                  f"ZSTD decompressed size {len(out2)} != declared rawLength {raw_length}")
+        return out
+
+    _fail("UNSUPPORTED_CODEC", "ZSTD codec (1) requires Python 3.14+ compression.zstd or zstandard")
+
+
 @dataclass(frozen=True)
 class ChunkEntry:
     chunk_id: int
@@ -156,13 +289,14 @@ class ChunkEntry:
 class ChunkCollection(dict):
     """In-memory ``chunkId -> bytes`` mapping with directory metadata in ``entries``."""
 
-    def __init__(self, payloads=None, *, chunk_types=None, required=True):
+    def __init__(self, payloads=None, *, chunk_types=None, required=True, codec=CODEC_RAW, codecs=None):
         super().__init__()
         self.entries = {}
         for cid, raw in (payloads or {}).items():
-            self.add(cid, raw, (chunk_types or {}).get(cid, "DATA"), required)
+            cid_codec = (codecs or {}).get(cid, codec)
+            self.add(cid, raw, (chunk_types or {}).get(cid, "DATA"), required, codec=cid_codec)
 
-    def add(self, chunk_id, raw, chunk_type="DATA", required=True):
+    def add(self, chunk_id, raw, chunk_type="DATA", required=True, *, codec=CODEC_RAW):
         raw = bytes(raw)
         if not _u32(chunk_id, True) or chunk_id in self:
             _fail("CHUNK_ID", "chunk IDs must be unique nonzero u32 values")
@@ -173,8 +307,10 @@ class ChunkCollection(dict):
             _fail("CHUNK_ENTRY", "chunk type must be an ASCII FourCC")
         if not raw or len(raw) > MAX_CHUNK:
             _fail("CHUNK_ENTRY", "chunk length must be 1..256 MiB")
+        if type(codec) is not int or codec not in (CODEC_RAW, CODEC_ZSTD):
+            _fail("UNSUPPORTED_CODEC", f"unsupported codec {codec}")
         self[chunk_id] = raw
-        self.entries[chunk_id] = ChunkEntry(chunk_id, chunk_type, bool(required), 0, 0,
+        self.entries[chunk_id] = ChunkEntry(chunk_id, chunk_type, bool(required), codec, 0,
                                           len(raw), len(raw), hashlib.sha256(raw).digest())
 
 
@@ -278,7 +414,8 @@ class ChunkStore(Mapping):
         if cid not in self._cache:
             entry = self.entries[cid]
             _supported(entry)
-            raw = self._source.read(entry.file_offset, entry.stored_length)
+            stored = self._source.read(entry.file_offset, entry.stored_length)
+            raw = zstd_decompress(stored, entry.raw_length) if entry.codec == CODEC_ZSTD else stored
             if not hmac.compare_digest(hashlib.sha256(raw).digest(), entry.sha256):
                 _fail("HASH_MISMATCH", f"SHA-256 mismatch in chunk {cid}")
             self._cache[cid] = raw
@@ -308,8 +445,13 @@ class ChunkStore(Mapping):
 def _supported(entry):
     if entry.chunk_type not in KNOWN_TYPES:
         _fail("UNSUPPORTED_CHUNK", f"unsupported chunk type {entry.chunk_type}")
-    if entry.codec != 0:
-        _fail("UNSUPPORTED_CODEC", f"unsupported codec {entry.codec}")
+    if entry.codec == CODEC_RAW:
+        return
+    if entry.codec == CODEC_ZSTD:
+        if not has_zstd():
+            _fail("UNSUPPORTED_CODEC", "unsupported codec 1 (ZSTD backend unavailable)")
+        return
+    _fail("UNSUPPORTED_CODEC", f"unsupported codec {entry.codec}")
 
 
 def _dependencies(doc, entries):
@@ -404,13 +546,13 @@ def read_container(data, expected_magic, limits=DEFAULT_LIMITS, *, file_size=Non
         _fail(
             "UNSUPPORTED_VERSION",
             f"container version {major}.{minor} is unsupported; this reader supports "
-            f"{VERSION_MAJOR}.{VERSION_MINOR} (ADM 1.0 Development / Experimental). "
+            f"{VERSION_MAJOR}.{VERSION_MINOR} (ADM 1.0 – Stable). "
             "Older development versions are not migrated.",
         )
     if hsize != HEADER_SIZE:
         _fail(
             "UNSUPPORTED_LAYOUT",
-            f"header size {hsize} is unsupported; ADM 1.0 Development / Experimental "
+            f"header size {hsize} is unsupported; ADM 1.0 – Stable "
             f"requires {HEADER_SIZE} bytes. Older development layouts are not migrated.",
         )
     if (flags, moff, esize, reserved) != (0, HEADER_SIZE, ENTRY.size, 0):
@@ -484,14 +626,20 @@ def dump_json(doc):
                       allow_nan=False).encode("utf-8")
 
 
-def write_container(magic, doc, payloads=None, *, chunk_types=None, limits=DEFAULT_LIMITS):
-    """Write RAW chunks. Plain mappings use DATA, or ``chunk_types[id]`` FourCC.
+def write_container(magic, doc, payloads=None, *, chunk_types=None, limits=DEFAULT_LIMITS,
+                    codec=None, codecs=None, compress=False):
+    """Write RAW (default) or opt-in ZSTD chunks. Plain mappings use DATA, or ``chunk_types[id]`` FourCC.
 
-    ``ChunkCollection`` and ``ChunkStore`` preserve type/required metadata.
-    No legacy monolithic BIN input is accepted.
+    ``ChunkCollection`` and ``ChunkStore`` preserve type/required/codec metadata unless overridden
+    via ``codec``, ``codecs``, or ``compress=True``. No legacy monolithic BIN input is accepted.
     """
     if magic not in (ADM_MAGIC, ANIM_MAGIC):
         _fail("HEADER", "unsupported magic")
+    if compress and codec is not None and codec != CODEC_ZSTD:
+        raise ValueError("compress=True conflicts with non-ZSTD codec")
+    default_codec = CODEC_ZSTD if compress else codec
+    if default_codec is not None and (type(default_codec) is not int or default_codec not in (CODEC_RAW, CODEC_ZSTD)):
+        _fail("UNSUPPORTED_CODEC", f"unsupported codec {default_codec}")
     if payloads is None:
         payloads = ChunkCollection()
     if not isinstance(payloads, Mapping):
@@ -510,24 +658,35 @@ def write_container(magic, doc, payloads=None, *, chunk_types=None, limits=DEFAU
     cursor = _align(doff + len(payloads) * ENTRY.size)
     packed, blocks, metadata = [], [], {}
     total_raw = 0
+    total_stored = 0
     for cid in sorted(payloads):
         raw = bytes(payloads[cid])
         previous = getattr(payloads, "entries", {}).get(cid)
         typ = (chunk_types or {}).get(cid, previous.chunk_type if previous else "DATA")
         required = previous.required if previous else True
+        if codecs is not None and cid in codecs:
+            cid_codec = codecs[cid]
+        elif default_codec is not None:
+            cid_codec = default_codec
+        elif previous is not None:
+            cid_codec = previous.codec
+        else:
+            cid_codec = CODEC_RAW
         one = ChunkCollection()
-        one.add(cid, raw, typ, required)
+        one.add(cid, raw, typ, required, codec=cid_codec)
         entry = one.entries[cid]
         if required:
             _supported(entry)
+        stored = zstd_compress(raw) if cid_codec == CODEC_ZSTD else raw
         total_raw = _add(total_raw, len(raw))
+        total_stored = _add(total_stored, len(stored))
         _limit(len(raw) > limits.max_chunk_bytes or total_raw > limits.max_total_raw_bytes
-               or total_raw > limits.max_stored_bytes, "chunks exceed configured limits")
-        packed.append(ENTRY.pack(cid, entry.chunk_type.encode("ascii"), int(required), 0, 0,
-                                 cursor, len(raw), len(raw), entry.sha256))
-        blocks.append((cursor, raw))
+               or total_stored > limits.max_stored_bytes, "chunks exceed configured limits")
+        packed.append(ENTRY.pack(cid, entry.chunk_type.encode("ascii"), int(required), cid_codec, 0,
+                                 cursor, len(stored), len(raw), entry.sha256))
+        blocks.append((cursor, stored))
         metadata[cid] = entry
-        cursor = _align(_add(cursor, len(raw)))
+        cursor = _align(_add(cursor, len(stored)))
     _views(doc, metadata)
     _dependencies(doc, metadata)
     _stream_hints(doc, metadata)
@@ -536,6 +695,6 @@ def write_container(magic, doc, payloads=None, *, chunk_types=None, limits=DEFAU
                                     cursor, HEADER_SIZE, len(js), doff, len(packed), ENTRY.size, 0)
     out[HEADER_SIZE:HEADER_SIZE + len(js)] = js
     out[doff:doff + len(packed) * ENTRY.size] = b"".join(packed)
-    for off, raw in blocks:
-        out[off:off + len(raw)] = raw
+    for off, stored in blocks:
+        out[off:off + len(stored)] = stored
     return bytes(out)

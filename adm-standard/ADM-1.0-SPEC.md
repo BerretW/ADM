@@ -1,12 +1,12 @@
 # ADM 1.0 — Apparatus Drawable Model & Animation Standard
 
-**Status:** ADM 1.0 – Development / Experimental. The current text is normative for this development revision; it is not a stable public release.<br>
+**Status:** ADM 1.0 – Development / Experimental. This text is normative for this development revision; it is not a stable public release.<br>
 **Development policy adopted:** 2026-11-17
 **Formats:** `.adm` (drawable model), `.adm_anim` (standalone animation library)
 **Current file-format version:** 1.0 (`major=1, minor=0`) for both container magics
 **Compatibility:** older ADM / ADS / `.ads_anim` and superseded development layouts are not automatically migrated
 **Intended license:** specification CC0-1.0; reference implementations preferably MIT or Apache-2.0
-**Conformance:** this specification defines exact requirements for the current development revision; it does not certify an implementation. Independent conformance testing and certification are separate activities described in §25 and §30.
+**Conformance:** this specification defines exact requirements for ADM 1.0; it does not certify an implementation. Independent conformance testing and certification are separate activities described in §25 and §30.
 
 > **Normative rule:** ADM describes reusable *model assets*, NOT game entities. It standardizes appearance, standardized shader bindings and shader-parameter animation, rest transforms, articulation, visual animation, morph shapes, attachment markers, LOD, geometric collision descriptors, and metadata. It does not define NPC AI, inventory, network replication, vehicle drivetrain, damage logic, scripts, character controllers, game physics, or audio playback. An application supplies these systems.
 >
@@ -833,22 +833,22 @@ The full identifier is `human@walking@wounded:walk1`. The application may show t
 **Model instantiation:** a single `.adm` may have hundreds of nodes and many meshes. The `.adm_anim` library does not reference the model filename, uses the target profile, and may animate any model validating against that profile. Nothing in this example causes an NPC to move automatically; a host chooses when/where it evaluates the clip.
 
 
-## 28. Development version policy, extension registry, and governance
+## 28. Version policy, extension registry, and governance
 
 ADM 1.0 is the current development edition, not a promise of stable compatibility. Normative
-requirements still apply exactly to a conforming implementation of the current revision. An
-incompatible change is allowed when it is technically justified, is recorded in the changelog, and
-updates affected validators, fixtures and tests. The Git history preserves prior revisions; the
-project does not promise automatic migration or support for historical development files.
+requirements apply to conforming implementations of the current revision. An incompatible change
+is allowed when technically justified, recorded in the changelog, and accompanied by updates to
+affected validators, fixtures, and tests. Historical development assets do not receive automatic
+migration or compatibility support.
 
 Use the following independent version identifiers:
 
 | Version identifier | Source | When to change it |
 |---|---|---|
-| ADM edition | This specification, currently `ADM 1.0 – Development / Experimental` | Change only when the project adopts a separately identified edition or stable release. |
+| ADM edition | This specification, currently `ADM 1.0 – Development / Experimental` | Change when the project adopts a separately identified edition or stable release. |
 | ADM file-format version | The binary header, currently `1.0` | Change when an incompatible change affects core bytes or semantics that the header must distinguish. Readers reject unsupported values and do not migrate earlier layouts. |
-| Extension version | The extension's own contract and data | Change when that extension's interface or meaning changes; an extension does not change the core file version. |
-| Shader contract version | The exact `(shader.id, shader.version)` pair | Use SemVer to identify compatibility-relevant contract changes; shader versions do not change the ADM file-format version. |
+| Extension version | The extension's own contract and data | Change independently when that extension's interface or meaning changes; an extension does not change the core file version. |
+| Shader contract version | The exact `(shader.id, shader.version)` pair | Use SemVer independently to identify compatibility-relevant contract changes; shader versions do not change the ADM file-format version. |
 | Blender add-on version | `adm_blender/blender_manifest.toml` | Change for add-on releases only; it does not identify an ADM format or shader revision. |
 
 The skeleton-profile registry's `registryVersion` identifies that registry document's schema, and

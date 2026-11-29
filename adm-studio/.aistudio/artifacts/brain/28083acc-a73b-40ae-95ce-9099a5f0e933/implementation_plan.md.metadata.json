@@ -1,0 +1,6 @@
+{
+  "summary": "Implementační plán pro interaktivní 3D testovací arénu ADM 1.0 s FPS pohledem, palnou i chladnou zbraní v socketu ruky, NPC figurínami (stojící, hlídkující a přechod do zraněné chůze) a diagnostikou zásahů hitboxů, koliderů a násobičů poškození.",
+  "updatedAt": "2026-11-18T12:10:36.262691913Z",
+  "requestFeedback": true,
+  "userFacing": true
+}

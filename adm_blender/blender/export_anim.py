@@ -19,7 +19,7 @@ from ..core.validate import (BCP47_RE, EVENT_NAME_RE, LIBRARY_ID_RE, NAMESPACE_R
                              _canonical_json, validate_anim)
 from . import convert as cv
 from . import material_anim as mat_anim
-from .export_adm import GENERATOR, ExportError, compute_rig_id, find_model_root
+from .export_adm import GENERATOR, ExportError, compute_rig_id, find_model_root, resolve_chunk_codec
 from .component_profiles import (component_model_binding, component_rest_issues,
                                  restore_component_transform, snapshot_component_transform)
 from .materials import scene_shader_registry
@@ -33,6 +33,7 @@ class AnimExportOptions:
     def __init__(self, **kw):
         self.sample_step = 1
         self.optimize = True
+        self.chunk_codec = "RAW"  # RAW | ZSTD
         self.validate = True
         for k, v in kw.items():
             if not hasattr(self, k):
@@ -582,6 +583,7 @@ class AnimExporter:
             raise ExportError(str(exc)) from exc
 
     def _export(self):
+        codec = resolve_chunk_codec(self.opts.chunk_codec)
         libd = self.library_dict()
         clips = []
         ids = set()
@@ -605,7 +607,7 @@ class AnimExporter:
                if ch.get("target", {}).get("kind") == "shaderParameter"):
             doc["extensionsUsed"].append(K.VERTEX_CONTROL_EXT)
             doc["extensionsRequired"].append(K.VERTEX_CONTROL_EXT)
-        data = write_container(K.ANIM_MAGIC, doc, self.b.bytes())
+        data = write_container(K.ANIM_MAGIC, doc, self.b.bytes(), codec=codec)
         report = validate_anim(data) if self.opts.validate else None
         if report is not None and not report.ok:
             raise ExportError("exported animation library failed ADM validation", report)

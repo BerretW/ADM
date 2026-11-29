@@ -1,5 +1,5 @@
 {
-  "independentImplementationsVerified": 0,
+  "independentImplementationsVerified": 1,
   "interoperabilityClaim": false,
   "categories": [
     {
@@ -85,24 +85,25 @@
         "The mask expectation file provides reference vectors for registered COLOR_1 profiles.",
         "World Tile VTK and Blender Cycles consume one shared minified Control Map checker fixture and compare its linear 0.5/0.5 average.",
         "Independent Macro Color vectors cover sRGB decoding, all three blend modes, per-layer influence, and local/shared coordinates.",
-        "The ADM validator checks Macro Color profile compatibility, stable IDs, sampler settings, image channels, and GPU color space.",
+        "The ADM validator checks Macro Color profile compatibility, stable IDs, sampler settings, image channels, and GPU color space; World Tile and Blender author, import/export, and render all blend modes with local and shared-world projections.",
         "Independent Macro Normal vectors cover BC5 reconstruction, RNM, per-layer influence, tangent frames, and local/shared coordinates.",
         "Independent Detail Maps vectors cover smooth distance fade, sRGB-to-linear albedo blending, linear roughness blending, BC5 reconstruction, RNM, and neutral behavior.",
         "Independent per-layer Normal Strength vectors cover tangent-XY scaling, normalization, zero strength, missing maps, and weighted layer composition.",
-        "The ADM validator checks per-layer Normal Strength version, registered profile, ordered surface IDs, four strength values, and bounds; Blender rejects the required extension.",
-        "The ADM validator checks Detail Maps version, stable layer ordering, references, UV sets, sampler filters, ranges, fade, texture roles, formats, and channels; Blender still rejects the required extension.",
+        "The ADM validator checks per-layer Normal Strength version, registered profile, ordered surface IDs, four strength values, and bounds; World Tile and Blender author, export/import, and render per-layer Normal Strength.",
+        "The ADM validator checks Detail Maps version, stable layer ordering, references, UV sets, sampler filters, ranges, fade, texture roles, formats, and channels; World Tile and Blender author, import/export, and render albedo, roughness, RNM normals, and camera fade.",
         "Independent anti-tiling vectors cover deterministic hashed cell transforms, four-tap smooth blending, per-tap derivatives, and tangent-normal transforms.",
         "Independent stochastic-sampling vectors cover signed-cell hashing, translated four-tap weights, boundary continuity, derivatives, variation strength, scalar blends, and normalized tangent normals.",
-        "The ADM validator checks stochastic-sampling version, mode, parameter bounds and types, four-layer profile, stable IDs, and required-extension behavior; Blender rejects it when required.",
+        "The ADM validator checks stochastic-sampling version, mode, parameter bounds and types, four-layer profile, stable IDs, and required-extension behavior; World Tile, Blender, and ADM Studio support authoring/export/import and validation while Cycles SVM preview remains limited by the absence of an exact unsigned 32-bit hash path.",
         "Independent terrain triplanar vectors cover normalized axis weights, signed coordinates/frames, per-axis derivatives, color blending, and tangent-normal transforms.",
         "Independent displacement vectors cover signed meter offsets, inversion, maximum clamps, baked geometry, conservative bounds, and subdivision budgets.",
-        "The ADM validator checks displacement texture references, UV sets, channels, bounds, geometry state, subdivision level, LOD policy, and required-data declarations; the required reader path remains unsupported.",
+        "The ADM validator checks displacement texture references, UV sets, channels, bounds, geometry state, subdivision level, LOD policy, and required-data declarations; World Tile, Blender, and ADM Studio support authoring/export/import and validation, and Blender previews displacement.",
         "Independent material Distance LOD vectors cover band selection, smooth transitions, normalized blend weights, and distances beyond the final band.",
-        "The ADM validator checks material Distance LOD ordering, continuity, feature IDs/dependencies, transition widths, and advisory declaration rules.",
+        "The ADM validator checks material Distance LOD ordering, continuity, feature IDs/dependencies, transition widths, and advisory declaration rules; World Tile, Blender, and ADM Studio support authoring/export/import and validation.",
+        "Independent parallax self-shadowing vectors cover bounded POM-hit light rays and direct-light visibility; World Tile, Blender, and ADM Studio support authoring/export/import and validation while Cycles direct-light preview remains limited by the absence of a direct-light-direction node path.",
         "Independent vectors verify BC5-to-RGB normal reconstruction; the ADM validator checks role-specific fallback scope, BC5 format, image type, channels, dimensions, and required declarations.",
         "GPU codec and Blender round-trip tests cover mip retention, byte-identical compatible-source export, R16/multichannel 16-bit precision, and portable fallbacks; World Tile tests cover same-size scalar packing and explicit resource-budget failure.",
-        "The ADM validator checks terrain triplanar ranges, four stable IDs, four-layer profile eligibility, and required-extension behavior.",
-        "The ADM validator checks Macro Normal profile compatibility, stable IDs, BC5 UNORM format, channels, sampler settings, and projection bounds.",
+        "The ADM validator checks terrain triplanar ranges, four stable IDs, four-layer profile eligibility, and required-extension behavior; World Tile, Blender, and ADM Studio support authoring/export/import, preview, and validation.",
+        "The ADM validator checks Macro Normal profile compatibility, stable IDs, BC5 UNORM format, channels, sampler settings, and projection bounds; World Tile authors, exports, and renders local/shared RNM preview, Blender imports/exports and renders SHARED_WORLD and LOCAL_UV Macro Normal, and ADM Studio validates the extension.",
         "Procedural Rock, Cobblestone, Sand, Dirt, and Grass maps are generated without third-party assets.",
         "The advanced ADM comparison scene imports and re-exports four advanced profiles with layer AO, height, and parallax metadata.",
         "The bundled scene renders with and without POM in the fixture-specific VTK visualization."
@@ -110,15 +111,14 @@
       "notTested": [
         "A single measured material fixture covering every listed PBR, COLOR_0, tint and emission behavior.",
         "A second independent renderer bake and cross-reader visual golden image.",
-        "Rendered Macro Normal output, portable-fallback equivalence, and filtered cross-tile mip/border continuity.",
-        "Rendered Detail Maps output, distance-fade camera behavior, mip generation/filtering, and integration into either terrain consumer.",
-        "Direct pixel-by-pixel filtering output comparison between World Tile VTK and Blender Cycles.",
-        "Anti-tiling and triplanar renderer conformance, authoring, tile continuity, mip selection, and POM.",
+        "Macro Normal filtered mip/gutter behavior, tile continuity, cross-reader parity, and portable-fallback equivalence.",
+        "Detail Maps explicit mip selection/filtering, full-footprint tiled gutters, and filtered cross-reader parity.",
+        "Cross-reader filtered pixel parity across Macro Color, Macro Normal, Detail Maps, Normal Strength, Blend Softness, and separately tiled Control Map mip gutters.",
+        "Cycles exact unsigned 32-bit hash preview for anti-tiling and stochastic sampling, Cycles direct-light preview for parallax self-shadowing, Blender POM, per-projection mip selection, terrain LOD/floating-origin, and Control Map ordering conformance.",
         "Official KTX validation, target-GPU uploads, and texture resource behavior on non-Windows platforms.",
-        "Rendered displacement silhouette, normal/tangent reconstruction, bounded geometry generation, LOD/tile seams, baking, and unchanged physical colliders.",
+        "Cross-reader rendered displacement silhouette, normal/tangent reconstruction, bounded geometry generation, LOD/tile seams, baking, and unchanged physical colliders.",
         "Rendered material Distance LOD transitions for color, normals, and layer weights, including runtime quality-policy choices and physical-independence.",
-        "Rendered displacement silhouette, normal/tangent reconstruction, bounded geometry generation, LOD/tile seams, baking, and unchanged physical colliders.",
-        "Rendered stochastic-sampling output, mip selection, POM behavior, tile/floating-origin continuity, and physical-independence renderer conformance."
+        "Complete mip/LOD footprint conformance for anti-tiling and stochastic sampling."
       ],
       "requiredFixtureData": [
         "Materials covering PBR, COLOR_0 tint, COLOR_1 masks, emission and portable fallbacks."

@@ -1330,6 +1330,23 @@ def parallax_self_shadow(
     return 1.0, view_steps, light_steps
 
 
+def proposed_layered_shadow_visibility(
+    weights: Sequence[float], visibilities: Sequence[float],
+) -> float:
+    """Evaluate the non-normative blended-material self-shadow proposal."""
+    if len(weights) == 0 or len(weights) != len(visibilities):
+        raise ValueError("shadow weights and visibilities must have the same non-zero length")
+    if any(isinstance(value, bool) for value in (*weights, *visibilities)):
+        raise ValueError("shadow weights and visibilities must be numeric")
+    checked_weights = tuple(_unit(value, "shadow weight") for value in weights)
+    checked_visibilities = tuple(_unit(value, "shadow visibility") for value in visibilities)
+    total = math.fsum(checked_weights)
+    if abs(total - 1.0) > 1e-12:
+        raise ValueError("shadow weights must sum to one")
+    return math.fsum(weight * visibility for weight, visibility
+                     in zip(checked_weights, checked_visibilities)) / total
+
+
 def material_displacement_meters(
     sample_height: float,
     scale_meters: float,
@@ -1385,6 +1402,37 @@ def displace_position(
         point[axis] + normal[axis] / normal_length * magnitude for axis in range(3)
     )
     return tuple(_finite(value, "displaced position") for value in result)
+
+
+def displace_interpolated_normal(
+    position: Sequence[float],
+    corner_normals: Sequence[Sequence[float]],
+    barycentric: Sequence[float],
+    displacement_meters: float,
+) -> tuple[float, float, float]:
+    """Offset a position along a normalized interpolation of three corner normals."""
+    if len(corner_normals) != 3 or len(barycentric) != 3:
+        raise ValueError("three corner normals and barycentric weights are required")
+    if any(isinstance(value, bool) for value in barycentric):
+        raise ValueError("barycentric weights must be numeric")
+    weights = tuple(_finite(value, "barycentric weight") for value in barycentric)
+    if any(value < 0.0 or value > 1.0 for value in weights) or abs(sum(weights) - 1.0) > 1e-12:
+        raise ValueError("barycentric weights must be in [0,1] and sum to one")
+    normals = []
+    for normal in corner_normals:
+        if len(normal) != 3 or any(isinstance(value, bool) for value in normal):
+            raise ValueError("corner normals must contain three numeric components")
+        vector = tuple(_finite(value, "corner normal component") for value in normal)
+        scale = max(abs(value) for value in vector)
+        if scale == 0.0:
+            raise ValueError("corner normals must be non-zero")
+        scaled = tuple(value / scale for value in vector)
+        length = math.hypot(*scaled)
+        if scale <= 1e-12 / length:
+            raise ValueError("corner normals must be non-zero")
+        normals.append(tuple(value / length for value in scaled))
+    direction = tuple(sum(weights[i] * normals[i][axis] for i in range(3)) for axis in range(3))
+    return displace_position(position, direction, displacement_meters)
 
 
 def displaced_geometry_bounds(

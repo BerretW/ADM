@@ -9,20 +9,151 @@ LIMIT_CHUNK=256*1024*1024
 LIMIT_FILE=8*1024*1024*1024
 HASH_BLOCK=1024*1024
 MAX_CHUNKS=65535
+CODEC_RAW=0
+CODEC_ZSTD=1
+ZSTD_MAGIC=b"\x28\xb5\x2f\xfd"
+ZSTD_SKIPPABLE_MIN=0x184D2A50
+ZSTD_SKIPPABLE_MAX=0x184D2A5F
 class AdmError(ValueError): pass
+
+
+def _detect_zstd():
+    try:
+        from compression import zstd as stdlib_zstd
+        return ("compression.zstd", stdlib_zstd)
+    except ImportError:
+        pass
+    try:
+        import zstandard
+        return ("zstandard", zstandard)
+    except ImportError:
+        pass
+    return (None, None)
+
+
+_ZSTD_BACKEND_NAME, _ZSTD_MODULE = _detect_zstd()
+
+
+def zstd_backend():
+    return _ZSTD_BACKEND_NAME
+
+
+def has_zstd():
+    return _ZSTD_BACKEND_NAME is not None
+
+
+def zstd_compress(raw):
+    raw = bytes(raw)
+    if _ZSTD_BACKEND_NAME == "compression.zstd":
+        return _ZSTD_MODULE.compress(raw)
+    if _ZSTD_BACKEND_NAME == "zstandard":
+        return _ZSTD_MODULE.ZstdCompressor().compress(raw)
+    raise AdmError("ADM_ERR_UNSUPPORTED_CODEC")
+
+
+def zstd_decompress(stored, raw_length):
+    if _ZSTD_BACKEND_NAME is None:
+        raise AdmError("ADM_ERR_UNSUPPORTED_CODEC")
+    if type(raw_length) is not int or not 0 < raw_length <= LIMIT_CHUNK:
+        raise AdmError("ADM_ERR_CHUNK_SIZE")
+    stored = bytes(stored)
+    if len(stored) < 4:
+        raise AdmError("ADM_ERR_CHUNK_DECODE")
+    magic = struct.unpack_from("<I", stored, 0)[0]
+    if ZSTD_SKIPPABLE_MIN <= magic <= ZSTD_SKIPPABLE_MAX:
+        raise AdmError("ADM_ERR_CHUNK_DECODE")
+    if stored[:4] != ZSTD_MAGIC:
+        raise AdmError("ADM_ERR_CHUNK_DECODE")
+
+    if _ZSTD_BACKEND_NAME == "compression.zstd":
+        try:
+            info = _ZSTD_MODULE.get_frame_info(stored)
+        except _ZSTD_MODULE.ZstdError as exc:
+            raise AdmError("ADM_ERR_CHUNK_DECODE") from exc
+        if info.dictionary_id:
+            raise AdmError("ADM_ERR_CHUNK_DECODE")
+        if info.decompressed_size is not None and info.decompressed_size != raw_length:
+            raise AdmError("ADM_ERR_CHUNK_SIZE")
+        decompressor = _ZSTD_MODULE.ZstdDecompressor()
+        try:
+            out = decompressor.decompress(stored, max_length=raw_length + 1)
+        except _ZSTD_MODULE.ZstdError as exc:
+            raise AdmError("ADM_ERR_CHUNK_DECODE") from exc
+        if len(out) > raw_length:
+            raise AdmError("ADM_ERR_CHUNK_SIZE")
+        if not decompressor.eof or decompressor.unused_data:
+            raise AdmError("ADM_ERR_CHUNK_DECODE")
+        if len(out) != raw_length:
+            raise AdmError("ADM_ERR_CHUNK_SIZE")
+        return out
+
+    if _ZSTD_BACKEND_NAME == "zstandard":
+        import io
+        try:
+            params = _ZSTD_MODULE.get_frame_parameters(stored)
+        except _ZSTD_MODULE.ZstdError as exc:
+            raise AdmError("ADM_ERR_CHUNK_DECODE") from exc
+        if getattr(params, "dict_id", 0):
+            raise AdmError("ADM_ERR_CHUNK_DECODE")
+        content_size = getattr(params, "content_size", None)
+        unknown = getattr(_ZSTD_MODULE, "CONTENTSIZE_UNKNOWN", -1)
+        error_sz = getattr(_ZSTD_MODULE, "CONTENTSIZE_ERROR", -2)
+        if content_size is not None and content_size not in (unknown, error_sz) and content_size != raw_length:
+            raise AdmError("ADM_ERR_CHUNK_SIZE")
+        dctx = _ZSTD_MODULE.ZstdDecompressor()
+        try:
+            with dctx.stream_reader(io.BytesIO(stored), read_across_frames=False) as reader:
+                pieces = []
+                remaining = raw_length + 1
+                while remaining > 0:
+                    piece = reader.read(remaining)
+                    if not piece:
+                        break
+                    pieces.append(piece)
+                    remaining -= len(piece)
+            out = b"".join(pieces)
+        except _ZSTD_MODULE.ZstdError as exc:
+            raise AdmError("ADM_ERR_CHUNK_DECODE") from exc
+        if len(out) != raw_length:
+            raise AdmError("ADM_ERR_CHUNK_SIZE")
+        try:
+            dobj = dctx.decompressobj()
+            out2 = dobj.decompress(stored)
+        except _ZSTD_MODULE.ZstdError as exc:
+            raise AdmError("ADM_ERR_CHUNK_DECODE") from exc
+        if not dobj.eof or dobj.unused_data:
+            raise AdmError("ADM_ERR_CHUNK_DECODE")
+        if len(out2) != raw_length:
+            raise AdmError("ADM_ERR_CHUNK_SIZE")
+        return out
+
+    raise AdmError("ADM_ERR_UNSUPPORTED_CODEC")
 
 def align(n):return (n+15)&~15
 
 def serial(o):return json.dumps(o,ensure_ascii=False,separators=(',',':'),allow_nan=False).encode('utf-8')
 
-def create(path, magic, manifest, chunks):
+def create(path, magic, manifest, chunks, *, codec=None, compress=False):
     if magic not in (b'ADM0',b'AMA0'):raise AdmError('magic')
+    if compress and codec is not None and codec != CODEC_ZSTD:
+        raise ValueError('compress=True conflicts with non-ZSTD codec')
+    default_codec = CODEC_ZSTD if compress else (CODEC_RAW if codec is None else codec)
     mb=serial(manifest); n=len(chunks); d=align(64+len(mb)); cursor=align(d+80*n)
     directory=[];payload=[]
-    for cid,typ,raw,required in sorted(chunks,key=lambda x:x[0]):
+    for item in sorted(chunks,key=lambda x:x[0]):
+        if len(item) == 4:
+            cid,typ,raw,required = item
+            chunk_codec = default_codec
+        elif len(item) == 5:
+            cid,typ,raw,required,chunk_codec = item
+        else:
+            raise ValueError('chunk tuple must have 4 or 5 elements')
         assert len(typ)==4 and 0 < cid < 2**32 and raw and len(raw)<=LIMIT_CHUNK
-        directory.append(ENTRY.pack(cid,typ,1 if required else 0,0,0,cursor,len(raw),len(raw),hashlib.sha256(raw).digest()))
-        payload.append((cursor,raw));cursor=align(cursor+len(raw))
+        if type(chunk_codec) is not int or chunk_codec not in (CODEC_RAW, CODEC_ZSTD):
+            raise AdmError('ADM_ERR_UNSUPPORTED_CODEC')
+        stored = zstd_compress(raw) if chunk_codec == CODEC_ZSTD else raw
+        directory.append(ENTRY.pack(cid,typ,1 if required else 0,chunk_codec,0,cursor,len(stored),len(raw),hashlib.sha256(raw).digest()))
+        payload.append((cursor,stored));cursor=align(cursor+len(stored))
     out=bytearray(cursor)
     out[:64]=HEADER.pack(magic,1,0,64,0,len(out),64,len(mb),d,n,80,0)
     out[64:64+len(mb)]=mb
@@ -284,13 +415,13 @@ def verify(path, verify_payload=True, *, max_file_bytes=LIMIT_FILE):
         if (major, minor) != (1, 0):
             raise AdmError(
                 f"ADM_ERR_UNSUPPORTED_VERSION: container version {major}.{minor} is unsupported; "
-                "this reader supports 1.0 (ADM 1.0 Development / Experimental). "
+                "this reader supports 1.0 (ADM 1.0 – Stable). "
                 "Older development versions are not migrated."
             )
         if header_size != 64:
             raise AdmError(
                 f"ADM_ERR_UNSUPPORTED_LAYOUT: header size {header_size} is unsupported; "
-                "ADM 1.0 Development / Experimental requires 64 bytes. "
+                "ADM 1.0 – Stable requires 64 bytes. "
                 "Older development layouts are not migrated."
             )
         if (flags, reserved, manifest_offset, entry_size) != (0, 0, 64, ENTRY.size):
@@ -350,15 +481,23 @@ def verify(path, verify_payload=True, *, max_file_bytes=LIMIT_FILE):
             _zero_region(stream, payload_end, offset, file_size)
             if chunk_type not in (b"GEOM", b"ANIM", b"IMAG", b"DATA") and entry_flags & 1:
                 raise AdmError("ADM_ERR_UNSUPPORTED_CHUNK")
-            if codec not in (0, 1) and entry_flags & 1:
+            if codec not in (CODEC_RAW, CODEC_ZSTD) and entry_flags & 1:
                 raise AdmError("ADM_ERR_UNSUPPORTED_CODEC")
-            if codec == 0 and stored != raw:
+            if codec == CODEC_ZSTD and not has_zstd() and entry_flags & 1:
+                raise AdmError("ADM_ERR_UNSUPPORTED_CODEC")
+            if codec == CODEC_RAW and stored != raw:
                 raise AdmError("ADM_ERR_CHUNK_SIZE")
             if verify_payload:
-                if codec != 0:
+                if codec == CODEC_RAW:
+                    if _hash_region(stream, offset, stored, file_size) != digest:
+                        raise AdmError("ADM_ERR_HASH_MISMATCH")
+                elif codec == CODEC_ZSTD:
+                    stored_bytes = _read_at(stream, offset, stored, file_size)
+                    raw_bytes = zstd_decompress(stored_bytes, raw)
+                    if hashlib.sha256(raw_bytes).digest() != digest:
+                        raise AdmError("ADM_ERR_HASH_MISMATCH")
+                else:
                     raise AdmError("ADM_ERR_UNSUPPORTED_CODEC")
-                if _hash_region(stream, offset, stored, file_size) != digest:
-                    raise AdmError("ADM_ERR_HASH_MISMATCH")
             chunks[cid] = (chunk_type, raw)
             last_id = cid
             payload_end = offset + stored
@@ -473,13 +612,13 @@ class RangeReader:
             if (major, minor) != (1, 0):
                 raise AdmError(
                     f"ADM_ERR_UNSUPPORTED_VERSION: container version {major}.{minor} is unsupported; "
-                    "this reader supports 1.0 (ADM 1.0 Development / Experimental). "
+                    "this reader supports 1.0 (ADM 1.0 – Stable). "
                     "Older development versions are not migrated."
                 )
             if header_size != 64:
                 raise AdmError(
                     f"ADM_ERR_UNSUPPORTED_LAYOUT: header size {header_size} is unsupported; "
-                    "ADM 1.0 Development / Experimental requires 64 bytes. "
+                    "ADM 1.0 – Stable requires 64 bytes. "
                     "Older development layouts are not migrated."
                 )
             if ((flags, reserved, manifest_offset, entry_size) != (0, 0, 64, ENTRY.size)
@@ -517,14 +656,16 @@ class RangeReader:
                     ENTRY.unpack_from(directory, index * ENTRY.size)
                 if (not 0 < cid <= 0xffffffff or cid <= last_id
                         or entry_flags & ~1 or entry_reserved
-                        or not stored or stored > LIMIT_CHUNK or not raw or raw > LIMIT_CHUNK
+                        or not stored or not raw or raw > LIMIT_CHUNK
                         or any(byte < 32 or byte > 126 for byte in chunk_type)
                         or offset % 16 or offset < align(payload_end)
                         or offset + stored > self.file_size):
                     raise AdmError("ADM_ERR_CHUNK_ENTRY")
-                if codec == 0 and stored != raw:
+                if codec == CODEC_RAW and stored != raw:
                     raise AdmError("ADM_ERR_CHUNK_SIZE")
-                if codec not in (0, 1) and entry_flags & 1:
+                if codec not in (CODEC_RAW, CODEC_ZSTD) and entry_flags & 1:
+                    raise AdmError("ADM_ERR_UNSUPPORTED_CODEC")
+                if codec == CODEC_ZSTD and not has_zstd() and entry_flags & 1:
                     raise AdmError("ADM_ERR_UNSUPPORTED_CODEC")
                 if chunk_type not in (b"GEOM", b"ANIM", b"IMAG", b"DATA") and entry_flags & 1:
                     raise AdmError("ADM_ERR_UNSUPPORTED_CHUNK")
@@ -548,11 +689,15 @@ class RangeReader:
     def load(self, cid):
         if type(cid) is not int or cid not in self.chunks:
             raise AdmError("ADM_ERR_CHUNK_ID")
-        _typ, codec, offset, stored, _raw, digest = self.chunks[cid]
-        if codec != 0:
+        _typ, codec, offset, stored, raw_length, digest = self.chunks[cid]
+        if codec not in (CODEC_RAW, CODEC_ZSTD):
+            raise AdmError("ADM_ERR_UNSUPPORTED_CODEC")
+        if codec == CODEC_ZSTD and not has_zstd():
             raise AdmError("ADM_ERR_UNSUPPORTED_CODEC")
         with self.path.open("rb") as stream:
             data = self._read(stream, offset, stored)
+        if codec == CODEC_ZSTD:
+            data = zstd_decompress(data, raw_length)
         if hashlib.sha256(data).digest() != digest:
             raise AdmError("ADM_ERR_HASH_MISMATCH")
         return data

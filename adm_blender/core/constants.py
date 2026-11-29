@@ -141,6 +141,9 @@ TERRAIN_DETAIL_MAPS_EXT = "ADM_terrain_detail_maps_v1"
 TERRAIN_LAYER_NORMAL_STRENGTH_EXT = "ADM_terrain_layer_normal_strength_v1"
 TERRAIN_LAYER_BLEND_SOFTNESS_EXT = "ADM_terrain_layer_blend_softness_v1"
 TERRAIN_LAYER_POROSITY_EXT = "ADM_terrain_layer_porosity_v1"
+TERRAIN_ANTI_TILING_EXT = "ADM_terrain_anti_tiling_v1"
+TERRAIN_STOCHASTIC_SAMPLING_EXT = "ADM_terrain_stochastic_sampling_v1"
+TERRAIN_TRIPLANAR_EXT = "ADM_terrain_triplanar_v1"
 PARALLAX_SELF_SHADOW_EXT = "ADM_parallax_self_shadow_v1"
 MATERIAL_DISPLACEMENT_EXT = "ADM_material_displacement_v1"
 MATERIAL_DISTANCE_LOD_EXT = "ADM_material_distance_lod_v1"
@@ -149,11 +152,6 @@ MATERIAL_DISTANCE_LOD_FEATURES = (
     "HEIGHT_BLEND", "NORMAL_MAPS", "PARALLAX", "POM", "SELF_SHADOW",
     "DETAIL_MAPS", "MACRO_COLOR", "MACRO_NORMAL", "ANTI_TILING", "TRIPLANAR",
 )
-# These extensions remain unsupported until Blender implements their rendering.
-TERRAIN_ANTI_TILING_EXT = "ADM_terrain_anti_tiling_v1"
-TERRAIN_STOCHASTIC_SAMPLING_EXT = "ADM_terrain_stochastic_sampling_v1"
-TERRAIN_TRIPLANAR_EXT = "ADM_terrain_triplanar_v1"
-TERRAIN_DETAIL_MAPS_EXT = "ADM_terrain_detail_maps_v1"
 TERRAIN_CONTROL_MAP_MODES = (
     "VERTEX_ONLY", "TEXTURE_RGBA", "TEXTURE_RGB_IMPLICIT",
     "VERTEX_MULTIPLY", "VERTEX_OVERRIDE", "VERTEX_MODULATE",
@@ -177,6 +175,10 @@ SUPPORTED_EXTENSIONS = (LAYERS_EXT, VERTEX_CONTROL_EXT, MATERIAL_HEIGHT_EXT, EXT
                         TERRAIN_DETAIL_MAPS_EXT, TERRAIN_LAYER_NORMAL_STRENGTH_EXT,
                         TERRAIN_LAYER_BLEND_SOFTNESS_EXT,
                         TERRAIN_LAYER_POROSITY_EXT,
+                        TERRAIN_ANTI_TILING_EXT, TERRAIN_STOCHASTIC_SAMPLING_EXT,
+                        TERRAIN_TRIPLANAR_EXT,
+                        PARALLAX_SELF_SHADOW_EXT, MATERIAL_DISPLACEMENT_EXT,
+                        MATERIAL_DISTANCE_LOD_EXT,
                         INTERACTIVE_SURFACES_EXT,
                         HUMANOID_SOCKETS_EXT, JOINT_DISPLAY_EXT, ANIMATION_TIMING_EXT,
                         TEXTURE_ROLE_FALLBACK_EXT)

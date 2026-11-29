@@ -67,10 +67,9 @@ the 3D viewer, then open the **ADM tiles** tab and enable **Triplanar**. Adjust
 **Scale**, **Blend power**, and **Offset X/Y** to tune the projection. Each
 surface also has a **Triplanar scale** control on the Material tab.
 
-These settings are saved in the project and terrain presets. They affect the
-Detailed preview only; ADM export and Blender do not yet support the
-terrain-wide triplanar extension. Triplanar preview cannot be combined with
-anti-tiling preview.
+These settings are saved in the project and terrain presets and exported in
+the terrain-wide triplanar extension. The Detailed preview cannot combine
+triplanar projection with anti-tiling.
 
 ### Preview stochastic terrain sampling
 
@@ -79,12 +78,57 @@ then open the **ADM tiles** tab and enable **Stochastic sampling**. Set the
 seed, cell size, offset strength, blend sharpness, and variation strength to
 tune the four-tap texture preview.
 
-These settings are saved in the project and terrain presets. They affect the
-Detailed preview only; ADM export and Blender do not yet support the stochastic
-sampling extension. Stochastic preview cannot be combined with anti-tiling or
-terrain-wide triplanar preview. It changes visual texture sampling only:
+These settings are saved in the project and terrain presets and exported in
+the stochastic sampling extension. Stochastic preview cannot be combined with
+anti-tiling or terrain-wide triplanar preview. It changes visual texture sampling only:
 Control Map weights and physical collider assignments remain independent of
 the view-dependent shader effect.
+
+The detailed terrain preview renders geometric material displacement with a
+250,000-triangle preview budget and checks the boundaries of selected adjacent
+tiles. It rejects mismatched boundaries rather than showing a seam. The surface
+and fast material previews do not render displacement. The detailed preview
+renders parallax self-shadow with POM on layers with height maps, except when
+anti-tiling, stochastic sampling, or triplanar projection is enabled. The
+surface and fast previews do not render self-shadow. No preview renders material
+distance LOD transitions. The previews report these omissions. See the [material feature compatibility
+matrix](../adm-standard/MATERIAL_FEATURE_COMPATIBILITY.md) for renderer and
+interoperability limits.
+
+Use **Material displacement** to select a linear texture channel, displacement
+scale and bound, reference height, and subdivision level. The detailed preview
+rebuilds render geometry for the selected LOD; it does not change collision
+geometry. Export uses a shared tile-coordinate UV set for the displacement
+texture. Before export, World Tile rejects mismatched adjacent tile and LOD
+boundary geometry and UVs. It also checks base-triangle normals unless every
+stored level of the primary and fallback images is provably at the reference
+height. This conservative check can reject a boundary even when its sampled
+displacement would be zero.
+Displacement follows each base triangle's geometric normal. Before writing
+textures or tiles, export checks internal topology and compares subdivided
+shared edges using the prepared primary texture's stored mip levels and the
+fallback image. It rejects gaps and potentially unsafe block-compressed samples;
+it also conservatively checks the full normalized sample range when runtime mip
+levels might vary. Exact continuity under runtime-generated mip selection remains
+unverified. For 16-bit
+multichannel PNGs, this check supports RGB, RGBA and grayscale with alpha,
+including PNG row filters, Adam7 interlacing and RGB transparency. It rejects
+images whose estimated decoded working set exceeds the 512 MiB texture budget
+or whose chunk count exceeds 65,536.
+
+To export parallax self-shadow settings, select **Parallax occlusion** under
+**Terrain shader settings**, enable **Export self-shadow settings**, and set
+the strength, bias, minimum light Z, and step bounds in **Parallax self-shadow**.
+The exporter validates the height source and step ranges. Self-shadow preview
+computes each layer's direct light separately; without self-shadow, the terrain
+shader combines material parameters before lighting, so enabling self-shadow
+can change multilayer lighting even at zero strength.
+
+To export advisory distance bands, select **Configure distance bands** under
+**Material distance LOD**. Enter contiguous distance ranges and ordered feature
+IDs. Different adjacent feature lists require a positive transition on the
+earlier band. These preferences do not change the AWT preview or collision
+geometry; renderers may choose whether to apply them.
 
 For an existing `.venv`, rerun `.venv\Scripts\python -m pip install -e ".[gui]"`
 to update dependencies. The launcher installs them only when it creates `.venv`.
@@ -421,11 +465,12 @@ adm/
   BC5 normal maps reconstruct their Z component in the surface and blend previews.
   Scalar GPU fallbacks retain red values and use zero for green and blue.
   16-bit grayscale TIFF inputs retain their samples in the R16 primary and PNG
-  fallback. Multichannel 16-bit data PNGs remain byte-identical PNG primaries; RGB and RGBA
+  fallback. Grayscale 16-bit data PNGs with transparency and multichannel 16-bit data
+  PNGs remain byte-identical PNG primaries; RGB and RGBA
   16-bit TIFF data maps become 16-bit PNG primaries without reducing channel precision. They
   have no separate fallback, and export reports the choice. Other multichannel 16-bit TIFF
   layouts are rejected rather than quantized. The height preview also retains the selected
-  channel's 16-bit TIFF samples. When a 16-bit grayscale PNG or TIFF uses a green or blue map channel, export remaps
+  channel's 16-bit TIFF samples. When an opaque 16-bit grayscale PNG or TIFF uses a green or blue map channel, export remaps
   that selection to red in ADM and reports the change. The project keeps the
   original selection. Scalar GPU input channels are not remapped.
   Single 2D textures are supported (not texture arrays, cubemaps or volumes).
@@ -433,7 +478,7 @@ adm/
   role-based default, BC7, or uncompressed RGBA8 for converted 8-bit images. Compatible GPU
   sources remain byte-identical, even when they use another container or encoding, unless you
   enable **Re-encode compatible GPU sources**. That option rebuilds mipmaps and can lose
-  quality. Scalar 16-bit data uses R16,
+  quality. Opaque scalar 16-bit data uses R16,
   and multichannel 16-bit data stays in PNG rather than being quantized to the selected 8-bit
   encoding. The export report identifies textures that retain a different format.
   Each surface map can override the export encoding. Data maps also offer R8, R16, and BC4:

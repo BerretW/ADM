@@ -1,14 +1,15 @@
-# ADM 1.0 Development / Experimental
+# ADM 1.0 – Development / Experimental
 
-**Status:** Open standard, development edition. ADM 1.0 defines exact, normative rules for the current revision, but those rules are not publicly stable. Breaking changes are allowed until a separate decision declares a stable release.
+**Status:** Open standard, development edition. ADM 1.0 defines normative rules for the current
+revision, but is not yet a stable release.
 
 This kit contains the normative specification for the **native, chunk-streamable** game-model
 format `.adm` and independent animation-library format `.adm_anim`. ADM is implementation- and
-engine-independent. Models are **asset descriptions**, not game entities. Historical development
-files may be incompatible and are not automatically migrated.
+engine-independent. Models are **asset descriptions**, not game entities. Historical pre-1.0
+development files may be incompatible and are not automatically migrated.
 
 The file header identifies the current binary format as `1.0`; extension contracts, shader
-contracts and the Blender add-on have independent versions. See [§28](ADM-1.0-SPEC.md#28-development-version-policy-extension-registry-and-governance)
+contracts and the Blender add-on have independent versions. See [§28](ADM-1.0-SPEC.md#28-version-policy-extension-registry-and-governance)
 for when to change each version. The historic shader hash snapshot records its 2026-11-15
 publication state; CI now checks current changes against Git and requires a linked development
 record instead of freezing published entries.
@@ -74,17 +75,16 @@ python3 tools/container.py fixtures/valid/triangle.adm
 
 `tools/run_tests.py` uses Python 3.9+ standard library. It is the container-kit test only; it does not test renderer equivalence, full animation evaluation, complete semantic/IK conformance, ARKit52 or full Blender round-trip. Additional reference toolkit tests are recorded in `TEST-RESULTS.md`.
 
-## Versioning and development policy
+## Versioning policy
 
-The current edition is **ADM 1.0 – Development / Experimental**. The requirements remain
-normative for this revision, but future changes may be incompatible. The project does not promise
-support for historical development files or automatic migration. A stable public version will be
-announced only by a separate decision.
+The current edition is **ADM 1.0 – Development / Experimental**. Requirements are normative for
+this revision, but may change incompatibly before a stable release. The project does not promise
+support for historical development files or automatic migration.
 
 The standard edition, file-format header, each extension, each shader contract, and the Blender
 add-on use separate version identifiers. Raise a version only when it communicates an actual
 compatibility boundary; do not retain obsolete implementations only to support an earlier
-development asset. See [the version policy](ADM-1.0-SPEC.md#28-development-version-policy-extension-registry-and-governance).
+development asset. See [the version policy](ADM-1.0-SPEC.md#28-version-policy-extension-registry-and-governance).
 
 ## Major design decisions
 
@@ -105,14 +105,16 @@ development asset. See [the version policy](ADM-1.0-SPEC.md#28-development-versi
 
 ## Conformance status
 
-The repository's fixtures and validators cover only a subset of §25/§30. The reference
-implementation is not evidence of interoperability, and no independent second implementation has
-verified these fixtures. The numerical conformance corpus, renderer/IK interoperability evidence
-and production stress tests remain incomplete. See [`SPEC_GAPS.md`](SPEC_GAPS.md) and the
+The repository's fixtures and validators cover a growing subset of §25/§30. An independent
+implementation (`adm-studio` in TypeScript) reports outcomes for 32 fixtures via
+`tools/verify_conformance_report.py` and checks 19 Control Map and Macro Color
+weight, color, and coordinate vectors against its CPU math. Those report checks
+do not verify GPU rendering or filtering. Full visual/renderer golden-image parity, the
+complete numerical conformance corpus, renderer/IK interoperability evidence, and production stress
+tests remain incomplete. See [`SPEC_GAPS.md`](SPEC_GAPS.md) and the
 [reference-test catalog](fixtures/reference-catalog.json) for implemented checks, partial
 coverage, untested behavior and required fixture data. The expected values are engine-independent;
-the catalog adds no engine-specific ADM metadata. A stable public version will be declared only by
-a separate decision.
+the catalog adds no engine-specific ADM metadata.
 
 The specification governs the data format; engine scheduling, gameplay behavior, renderer backend and network replication stay outside its scope.
 
@@ -146,15 +148,17 @@ Run `python3 tools/test_profiles.py` alongside the existing `python3 tools/run_t
 - `extensions/ADM_terrain_macro_normal_v1.md`: BC5 terrain normal overlays, local/shared
   projection, deterministic tangent frames, RNM blending, and collision independence.
 - `extensions/ADM_terrain_anti_tiling_v1.md`: deterministic cell hashes, four-tap blending,
-  per-sample derivatives, tangent-normal transforms, and physical independence. Current readers
-  do not implement its renderer behavior; the Blender validator rejects it when required.
+  per-sample derivatives, tangent-normal transforms, and physical independence. World Tile,
+  Blender, and ADM Studio support authoring/export/import and validation; Blender Cycles preview
+  remains limited by the absence of an exact unsigned 32-bit XOR/shift node path.
 - `extensions/ADM_terrain_stochastic_sampling_v1.md`: deterministic translation-only cell samples,
   smooth four-tap blending, per-tap derivatives, normalized tangent normals, and physical
-  independence. Current readers do not implement its renderer behavior; Blender rejects it when
-  required.
+  independence. World Tile, Blender, and ADM Studio support authoring/export/import and
+  validation; Blender Cycles preview remains limited by the absence of an exact unsigned 32-bit
+  hash path.
 - `extensions/ADM_terrain_triplanar_v1.md`: terrain-wide object-space projections, signed
-  right-handed frames, normal transforms, and physical independence. The Blender validator rejects
-  this required extension until a renderer implements it.
+  right-handed frames, normal transforms, and physical independence. World Tile, Blender, and ADM
+  Studio support authoring/export/import, preview, and validation.
 - `extensions/ADM_physical_surface_types_v1.md`: descriptive physical type, subtype and tag metadata
   added to existing physical materials without changing their physics coefficients.
 - `extensions/ADM_physical_surfaces_v1.md`: collider defaults, stable per-triangle assignments and

@@ -4,6 +4,13 @@
 
 ### Added
 
+- Implemented optional ZSTD chunk compression (`ADM-CODEC-ZSTD-1`, `codec = 1`) across Python
+  (stdlib 3.14+ `compression.zstd` or `zstandard` in `adm-standard/tools/container.py` and
+  `adm_blender/core/container.py`) and Node.js (`node:zlib` in `adm-studio/src/adm/container.ts`).
+- Expanded extension handling across World Tile, Blender, and ADM Studio. See the material feature
+  compatibility matrix for partial and unverified renderer support.
+- Added an ADM Studio conformance report covering 32 fixture outcomes. Its numeric expectation list
+  is empty, so the report does not establish numerical or visual renderer conformance.
 - Defined `ADM_terrain_stochastic_sampling_v1` with deterministic translation-only cell
   offsets, smooth four-tap blending, per-tap derivatives, normalized tangent normals,
   reference vectors, and Blender required-extension validation. Renderer support remains open.

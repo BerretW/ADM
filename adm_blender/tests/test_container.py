@@ -15,10 +15,11 @@ import tempfile
 import unittest
 
 from adm_blender.core.buffers import BinBuilder, read_accessor, read_accessor_flat, read_view
+from adm_blender.core import container as container_mod
 from adm_blender.core.container import (
-    ADM_MAGIC, ANIM_MAGIC, HEADER, ENTRY, AdmFormatError, ChunkCollection,
-    Limits, ResourceLimitError, chunk_length, chunk_type, dump_json, has_chunk,
-    parse_json_strict, read_container, write_container,
+    ADM_MAGIC, ANIM_MAGIC, CODEC_RAW, CODEC_ZSTD, HEADER, ENTRY, AdmFormatError, ChunkCollection,
+    Limits, ResourceLimitError, chunk_length, chunk_type, dump_json, has_chunk, has_zstd,
+    parse_json_strict, read_container, write_container, zstd_backend, zstd_compress, zstd_decompress,
 )
 
 FIXTURES = Path(__file__).resolve().parents[2] / "adm-standard" / "fixtures"
@@ -318,7 +319,7 @@ class ContainerTests(unittest.TestCase):
 
     def test_optional_unknown_type_and_unsupported_codecs(self):
         _, _, data = self.sample()
-        for codec in (1, 99):
+        for codec in (2, 99):
             required = patch_entry(data, 0, 3, codec)
             self.assert_code("ADM_ERR_UNSUPPORTED_CODEC", read_container, required, ADM_MAGIC)
             optional = patch_entry(required, 0, 2, 0)
@@ -339,7 +340,7 @@ class ContainerTests(unittest.TestCase):
 
     def test_required_geometry_unsupported_dependency(self):
         _, _, data = self.sample(dependencies=[{"chunkId": 1, "requires": [2]}])
-        data = patch_entry(patch_entry(data, 1, 2, 0), 1, 3, 1)
+        data = patch_entry(patch_entry(data, 1, 2, 0), 1, 3, 99)
         self.assert_code("ADM_ERR_UNSUPPORTED_CODEC", read_container, data, ADM_MAGIC)
 
     def test_header_bounds_and_legacy_rejected(self):
@@ -504,6 +505,203 @@ class BufferTests(unittest.TestCase):
         np.testing.assert_array_equal(read_accessor_np(doc, store, index),
                                       [[1, 2, 3], [0, 4, 5]])
         self.assertEqual(read_accessor(doc, store, index), [(1.0, 2.0, 3.0), (0.0, 4.0, 5.0)])
+
+
+class ZstdCodecTests(unittest.TestCase):
+    def assert_code(self, code, function, *args, **kwargs):
+        with self.assertRaises(AdmFormatError) as error:
+            function(*args, **kwargs)
+        self.assertEqual(error.exception.code, code)
+        return error.exception
+
+    @staticmethod
+    def _build_raw_zstd_container(stored, raw_length, sha256_digest, *, required=True):
+        doc = manifest()
+        js = dump_json(doc)
+        doff = (64 + len(js) + 15) & ~15
+        off = (doff + ENTRY.size + 15) & ~15
+        total = (off + len(stored) + 15) & ~15
+        out = bytearray(total)
+        out[:64] = HEADER.pack(ADM_MAGIC, 1, 0, 64, 0, total, 64, len(js), doff, 1, ENTRY.size, 0)
+        out[64:64 + len(js)] = js
+        out[doff:doff + ENTRY.size] = ENTRY.pack(
+            1, b"DATA", 1 if required else 0, CODEC_ZSTD, 0, off, len(stored), raw_length, sha256_digest
+        )
+        out[off:off + len(stored)] = stored
+        return bytes(out)
+
+    @unittest.skipUnless(has_zstd(), "no ZSTD backend available")
+    def test_zstd_roundtrip_lazy_loading_and_mixed_codecs(self):
+        self.assertIn(zstd_backend(), ("compression.zstd", "zstandard"))
+        payload1 = b"ADM-ZSTD-PAYLOAD-" * 500
+        payload2 = b"raw-chunk-bytes"
+        doc = manifest()
+        doc["bufferViews"] = [
+            {"chunkId": 1, "byteOffset": 0, "byteLength": len(payload1)},
+            {"chunkId": 2, "byteOffset": 0, "byteLength": len(payload2)},
+        ]
+        chunks = ChunkCollection()
+        chunks.add(1, payload1, "GEOM", True, codec=CODEC_ZSTD)
+        chunks.add(2, payload2, "DATA", True, codec=CODEC_RAW)
+        data = write_container(ADM_MAGIC, doc, chunks)
+
+        source = TrackingSource(data)
+        doc_out, store = read_container(source, ADM_MAGIC, file_size=len(data))
+        self.assertEqual(doc_out, doc)
+        self.assertFalse(source.payload_reads(store.entries))
+        self.assertEqual(store.entries[1].codec, CODEC_ZSTD)
+        self.assertEqual(store.entries[2].codec, CODEC_RAW)
+        self.assertLess(store.entries[1].stored_length, store.entries[1].raw_length)
+        self.assertEqual(chunk_length(store, 1), len(payload1))
+        self.assertEqual(store.entries[1].sha256, hashlib.sha256(payload1).digest())
+        self.assertFalse(source.payload_reads(store.entries))
+
+        self.assertEqual(store[1], payload1)
+        self.assertEqual(source.payload_reads(store.entries),
+                         [(store.entries[1].file_offset, store.entries[1].stored_length)])
+        self.assertEqual(store[2], payload2)
+
+        # Opt-in compress=True and per-chunk codecs override
+        all_zstd = write_container(ADM_MAGIC, doc, {1: payload1, 2: payload2}, compress=True)
+        _, store_z = read_container(all_zstd, ADM_MAGIC)
+        self.assertEqual(store_z.entries[1].codec, CODEC_ZSTD)
+        self.assertEqual(store_z.entries[2].codec, CODEC_ZSTD)
+        self.assertEqual(dict(store_z), {1: payload1, 2: payload2})
+
+        # Repack preserves codec unless explicitly overridden
+        repacked = write_container(ADM_MAGIC, doc, store)
+        _, store_r = read_container(repacked, ADM_MAGIC)
+        self.assertEqual(store_r.entries[1].codec, CODEC_ZSTD)
+        self.assertEqual(store_r.entries[2].codec, CODEC_RAW)
+        self.assertEqual(dict(store_r), {1: payload1, 2: payload2})
+
+        repacked_raw = write_container(ADM_MAGIC, doc, store, codec=CODEC_RAW)
+        _, store_raw = read_container(repacked_raw, ADM_MAGIC)
+        self.assertEqual(store_raw.entries[1].codec, CODEC_RAW)
+        self.assertEqual(dict(store_raw), {1: payload1, 2: payload2})
+
+        # Cross-verify with adm-standard/tools/container.py
+        spec = importlib.util.spec_from_file_location(
+            "adm_reference_container_zstd", FIXTURES.parent / "tools" / "container.py")
+        reference = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reference)
+        with tempfile.TemporaryDirectory(prefix="adm_zstd_xref_") as tmp:
+            p = Path(tmp) / "mixed.adm"
+            p.write_bytes(data)
+            res = reference.verify(p)
+            self.assertEqual(res["chunks"], 2)
+            rr = reference.RangeReader(p)
+            self.assertEqual(rr.load(1), payload1)
+            self.assertEqual(rr.load(2), payload2)
+
+    @unittest.skipUnless(has_zstd(), "no ZSTD backend available")
+    def test_zstd_rejects_skippable_nonmagic_trailing_concat_truncated_bomb_and_hash(self):
+        raw = b"hello zstd world! " * 100
+        frame = zstd_compress(raw)
+        digest = hashlib.sha256(raw).digest()
+
+        # 1. Skippable frame alone and before valid frame
+        for magic in (0x184D2A50, 0x184D2A5F):
+            skip = struct.pack("<II", magic, 4) + b"skip"
+            for payload in (skip, skip + frame):
+                data = self._build_raw_zstd_container(payload, len(raw), digest)
+                _, store = read_container(data, ADM_MAGIC)
+                self.assert_code("ADM_ERR_CHUNK_DECODE", store.load, 1)
+
+        # 2. Non-ZSTD magic and < 4 bytes
+        for bad in (b"NOT_ZSTD_FRAME", b"\x28\xb5"):
+            data = self._build_raw_zstd_container(bad, len(raw), digest)
+            _, store = read_container(data, ADM_MAGIC)
+            self.assert_code("ADM_ERR_CHUNK_DECODE", store.load, 1)
+
+        # 3. Trailing garbage bytes after single valid frame
+        data = self._build_raw_zstd_container(frame + b"\x00", len(raw), digest)
+        _, store = read_container(data, ADM_MAGIC)
+        self.assert_code("ADM_ERR_CHUNK_DECODE", store.load, 1)
+
+        # 4. Trailing skippable frame after single valid frame
+        skip = struct.pack("<II", 0x184D2A50, 0)
+        data = self._build_raw_zstd_container(frame + skip, len(raw), digest)
+        _, store = read_container(data, ADM_MAGIC)
+        self.assert_code("ADM_ERR_CHUNK_DECODE", store.load, 1)
+
+        # 5. Two concatenated frames (both claiming 1x and 2x rawLength)
+        data1 = self._build_raw_zstd_container(frame + frame, len(raw), digest)
+        _, store1 = read_container(data1, ADM_MAGIC)
+        self.assert_code("ADM_ERR_CHUNK_DECODE", store1.load, 1)
+
+        data2 = self._build_raw_zstd_container(
+            frame + frame, len(raw) * 2, hashlib.sha256(raw + raw).digest())
+        _, store2 = read_container(data2, ADM_MAGIC)
+        with self.assertRaises(AdmFormatError) as err:
+            store2.load(1)
+        self.assertIn(err.exception.code, ("ADM_ERR_CHUNK_DECODE", "ADM_ERR_CHUNK_SIZE"))
+
+        # 6. Truncated frame
+        data = self._build_raw_zstd_container(frame[:-2], len(raw), digest)
+        _, store = read_container(data, ADM_MAGIC)
+        self.assert_code("ADM_ERR_CHUNK_DECODE", store.load, 1)
+
+        # 7. Decompressed size mismatch (declared rawLength smaller or larger than actual)
+        for wrong_len in (len(raw) - 1, len(raw) + 1):
+            data = self._build_raw_zstd_container(frame, wrong_len, digest)
+            _, store = read_container(data, ADM_MAGIC)
+            self.assert_code("ADM_ERR_CHUNK_SIZE", store.load, 1)
+
+        # 8. Zip-bomb with streaming frame (no content size in header): 1 MiB zeros claiming 64 bytes
+        if zstd_backend() == "compression.zstd":
+            from compression import zstd as std_zstd
+            comp = std_zstd.ZstdCompressor()
+            bomb = comp.compress(b"\x00" * (1024 * 1024)) + comp.flush()
+            self.assertIsNone(std_zstd.get_frame_info(bomb).decompressed_size)
+            data = self._build_raw_zstd_container(bomb, 64, hashlib.sha256(b"\x00" * 64).digest())
+            _, store = read_container(data, ADM_MAGIC)
+            self.assert_code("ADM_ERR_CHUNK_SIZE", store.load, 1)
+
+            # Streaming frame with exact matching rawLength MUST succeed
+            stream_raw = b"streaming-ok!" * 200
+            comp_ok = std_zstd.ZstdCompressor()
+            stream_frame = comp_ok.compress(stream_raw) + comp_ok.flush()
+            self.assertIsNone(std_zstd.get_frame_info(stream_frame).decompressed_size)
+            data_ok = self._build_raw_zstd_container(
+                stream_frame, len(stream_raw), hashlib.sha256(stream_raw).digest())
+            _, store_ok = read_container(data_ok, ADM_MAGIC)
+            self.assertEqual(store_ok[1], stream_raw)
+
+            # Dictionary-compressed frame MUST be rejected
+            samples = [f"sample-record-{i:04d}-" * 32 for i in range(64)]
+            zdict = std_zstd.train_dict([s.encode() for s in samples], 4096)
+            dict_frame = std_zstd.compress(samples[0].encode(), zstd_dict=zdict)
+            data_dict = self._build_raw_zstd_container(
+                dict_frame, len(samples[0].encode()), hashlib.sha256(samples[0].encode()).digest())
+            _, store_dict = read_container(data_dict, ADM_MAGIC)
+            self.assert_code("ADM_ERR_CHUNK_DECODE", store_dict.load, 1)
+
+        # 9. SHA-256 mismatch on decompressed payload
+        bad_digest = bytes([digest[0] ^ 0xFF]) + digest[1:]
+        data = self._build_raw_zstd_container(frame, len(raw), bad_digest)
+        _, store = read_container(data, ADM_MAGIC)
+        self.assert_code("ADM_ERR_HASH_MISMATCH", store.load, 1)
+
+    def test_zstd_unavailable_backend_raises_unsupported_codec(self):
+        raw = b"hello"
+        stored = zstd_compress(raw) if has_zstd() else b"\x28\xb5\x2f\xfd" + raw
+        req_data = self._build_raw_zstd_container(stored, len(raw), hashlib.sha256(raw).digest(), required=True)
+        opt_data = self._build_raw_zstd_container(stored, len(raw), hashlib.sha256(raw).digest(), required=False)
+
+        orig_name, orig_mod = container_mod._ZSTD_BACKEND_NAME, container_mod._ZSTD_MODULE
+        container_mod._ZSTD_BACKEND_NAME, container_mod._ZSTD_MODULE = None, None
+        try:
+            self.assertFalse(has_zstd())
+            self.assertIsNone(zstd_backend())
+            self.assert_code("ADM_ERR_UNSUPPORTED_CODEC", write_container,
+                             ADM_MAGIC, manifest(), {1: raw}, compress=True)
+            self.assert_code("ADM_ERR_UNSUPPORTED_CODEC", read_container, req_data, ADM_MAGIC)
+            _, store = read_container(opt_data, ADM_MAGIC)
+            self.assert_code("ADM_ERR_UNSUPPORTED_CODEC", store.load, 1)
+            self.assert_code("ADM_ERR_UNSUPPORTED_CODEC", zstd_decompress, stored, len(raw))
+        finally:
+            container_mod._ZSTD_BACKEND_NAME, container_mod._ZSTD_MODULE = orig_name, orig_mod
 
 
 if __name__ == "__main__":

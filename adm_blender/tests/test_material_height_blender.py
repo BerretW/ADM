@@ -615,6 +615,47 @@ def main():
         assert control_doc["materials"][0]["extensions"][K.TERRAIN_CONTROL_MAP_EXT]["texture"]["index"] == \
             ref["index"]
 
+        print("PHASE preserve optional VERTEX_ONLY Control Map fields", flush=True)
+        for with_texture in (False, True):
+            vertex_doc = copy.deepcopy(control_doc)
+            vertex_control = {
+                "version": "1.0.0", "mode": "VERTEX_ONLY",
+                "mapping": "UV" if with_texture else "WORLD_PLANAR_XZ",
+                "scale": [0.0, 1.0], "offset": [1.0, 2.0], "strength": 0.25,
+                "channelOrder": [3, 2, 1, 0],
+            }
+            if with_texture:
+                vertex_control["texture"] = {"index": ref["index"], "texCoord": 1}
+            else:
+                vertex_control["origin"] = [12.0, 34.0]
+            vertex_doc["materials"][0]["extensions"][K.TERRAIN_CONTROL_MAP_EXT] = vertex_control
+            vertex_fixture = write_container(K.ADM_MAGIC, vertex_doc, chunks)
+            vertex_report = validate_adm(vertex_fixture)
+            assert vertex_report.ok, vertex_report.format()
+            vertex_path = os.path.join(folder, f"vertex_only_{with_texture}.adm")
+            with open(vertex_path, "wb") as stream:
+                stream.write(vertex_fixture)
+            vertex_root = ModelImporter(bpy.context, vertex_path, ImportOptions()).run()
+            for reload_blend in (False, True):
+                if reload_blend:
+                    vertex_root_name = vertex_root.name
+                    vertex_blend_path = os.path.join(folder, f"vertex_only_{with_texture}.blend")
+                    bpy.ops.wm.save_as_mainfile(filepath=vertex_blend_path)
+                    bpy.ops.wm.open_mainfile(filepath=vertex_blend_path)
+                    vertex_root = bpy.data.objects[vertex_root_name]
+                vertex_encoded, vertex_export_report = ModelExporter(
+                    bpy.context, vertex_root, ExportOptions()).export()
+                assert vertex_export_report.ok, vertex_export_report.errors
+                vertex_exported, _ = read_container(vertex_encoded, K.ADM_MAGIC)
+                vertex_result = vertex_exported["materials"][0]["extensions"][K.TERRAIN_CONTROL_MAP_EXT]
+                for key, value in vertex_control.items():
+                    if key != "texture":
+                        assert vertex_result[key] == value, (key, vertex_result)
+                assert ("texture" in vertex_result) == with_texture
+                if with_texture:
+                    assert vertex_result["texture"]["texCoord"] == 1
+                    assert vertex_result["texture"]["index"] < len(vertex_exported["textures"])
+
         print("PHASE import/export required terrain Macro Color", flush=True)
         macro_doc = copy.deepcopy(control_doc)
         macro_material = macro_doc["materials"][0]
@@ -838,13 +879,17 @@ def main():
         finally:
             bpy.data.images.remove(imported_fallback_check)
 
-        print("PHASE reject required terrain Macro Normal", flush=True)
+        print("PHASE import required LOCAL_UV terrain Macro Normal", flush=True)
         normal_doc = copy.deepcopy(macro_doc)
         normal_material = normal_doc["materials"][0]
         normal_material["extensions"].pop(K.TERRAIN_MACRO_COLOR_EXT)
         normal_material["extensions"][K.TERRAIN_MACRO_NORMAL_EXT] = {
             "version": "1.0.0", "texture": {"index": macro_texture_index, "texCoord": 0},
             "projection": "LOCAL_UV",
+            "strength": 0.75,
+            "layerInfluence": [1.0, 0.5, 0.25, 0.0],
+            "scale": [2.0, -1.5],
+            "offset": [0.1, 0.2],
         }
         normal_doc["extensionsUsed"].remove(K.TERRAIN_MACRO_COLOR_EXT)
         normal_doc["extensionsUsed"].append(K.TERRAIN_MACRO_NORMAL_EXT)
@@ -856,17 +901,20 @@ def main():
         normal_path = os.path.join(folder, "required_macro_normal.adm")
         with open(normal_path, "wb") as stream:
             stream.write(normal_fixture)
-        before = (len(bpy.data.objects), len(bpy.data.materials), len(bpy.data.images))
-        try:
-            ModelImporter(bpy.context, normal_path, ImportOptions()).run()
-        except ImportError_ as exc:
-            assert (K.TERRAIN_MACRO_NORMAL_EXT in str(exc)
-                    and "required" in str(exc)
-                    and "LOCAL_UV" in str(exc)
-                    and "world X" in str(exc))
-        else:
-            raise AssertionError("Required unsupported terrain Macro Normal was accepted")
-        assert before == (len(bpy.data.objects), len(bpy.data.materials), len(bpy.data.images))
+        imported_local_root = ModelImporter(bpy.context, normal_path, ImportOptions()).run()
+        local_exported_bytes, local_export_report = ModelExporter(
+            bpy.context, imported_local_root, ExportOptions(vertex_controls=True)).export()
+        assert local_export_report.ok, local_export_report.format()
+        local_exported, _ = read_container(local_exported_bytes, K.ADM_MAGIC)
+        assert K.TERRAIN_MACRO_NORMAL_EXT in local_exported["extensionsRequired"]
+        local_normal_ext = local_exported["materials"][0]["extensions"][K.TERRAIN_MACRO_NORMAL_EXT]
+        assert local_normal_ext["projection"] == "LOCAL_UV"
+        assert local_normal_ext["texture"]["texCoord"] == 0
+        assert "origin" not in local_normal_ext
+        assert abs(local_normal_ext["strength"] - 0.75) < 1e-5
+        assert np.allclose(local_normal_ext["layerInfluence"], [1.0, 0.5, 0.25, 0.0], atol=1e-5)
+        assert np.allclose(local_normal_ext["scale"], [2.0, -1.5], atol=1e-5)
+        assert np.allclose(local_normal_ext["offset"], [0.1, 0.2], atol=1e-5)
         print("PHASE layered shader parallax without a normal map", flush=True)
         doc["extensionsRequired"].remove(K.MATERIAL_HEIGHT_EXT)
         del material["extensions"][K.MATERIAL_HEIGHT_EXT]
@@ -931,6 +979,133 @@ def main():
         exported, binary = read_container(encoded, K.ADM_MAGIC)
         assert exported["materials"][0]["normalTexture"]["texCoord"] == 1
         check_uv1_tangent(exported, binary)
+
+        print("PHASE parallax self-shadow, displacement, and distance LOD round-trip", flush=True)
+        bpy.ops.wm.read_homefile(use_empty=True)
+        bpy.ops.mesh.primitive_cube_add()
+        adv_obj = bpy.context.object
+        adv_uv1 = adv_obj.data.uv_layers.new(name="UVMap_1")
+        for source_uv, target_uv in zip(adv_obj.data.uv_layers[0].data, adv_uv1.data):
+            target_uv.uv = (source_uv.uv.x, source_uv.uv.y)
+        adv_mat = bpy.data.materials.new("Advanced Extensions")
+        adv_mat.use_nodes = True
+        adv_obj.data.materials.append(adv_mat)
+        disp_img = bpy.data.images.new("DispHeight", 4, 4, alpha=True)
+        disp_img.colorspace_settings.name = "Non-Color"
+        disp_img.pixels.foreach_set(np.tile(np.array((0.25, 0.5, 0.75, 1.0), dtype=np.float32), 16))
+        disp_img.update()
+        disp_img.pack()
+        bpy.ops.adm.create_model_root(name="AdvRoot")
+        adv_root = bpy.data.objects["AdvRoot"]
+
+        # 1. Parallax self-shadow without POM height fails cleanly
+        adv_mat.adm.parallax_self_shadow_enabled = True
+        try:
+            ModelExporter(bpy.context, adv_root, ExportOptions()).export()
+        except ExportError as exc:
+            assert "PARALLAX_OCCLUSION" in str(exc)
+        else:
+            raise AssertionError("Parallax Self-Shadow without POM height was accepted")
+
+        # Attach POM height metadata and author valid parallax self-shadow
+        adv_mat[M.MATERIAL_HEIGHT_DATA] = (
+            '{"version":"1.0.0","heightTexture":{"index":0,"texCoord":0},'
+            '"parallaxMode":"PARALLAX_OCCLUSION","parallaxScale":0.04}'
+        )
+        adv_mat[M.MATERIAL_HEIGHT_SAMPLER] = "null"
+        adv_mat[M.MATERIAL_HEIGHT_IMAGE] = disp_img
+        adv_mat.adm.parallax_self_shadow_strength = 0.65
+        adv_mat.adm.parallax_self_shadow_bias = 0.003
+        adv_mat.adm.parallax_self_shadow_min_light_z = 0.15
+        adv_mat.adm.parallax_self_shadow_min_steps = 6
+        adv_mat.adm.parallax_self_shadow_max_steps = 24
+
+        # 2. Dynamic displacement (BASE + enabled) wires ShaderNodeDisplacement
+        adv_mat.adm.displacement_authored = True
+        adv_mat.adm.displacement_geometry_state = "BASE"
+        adv_mat.adm.displacement_enabled = True
+        adv_mat.adm.displacement_image = disp_img
+        adv_mat.adm.displacement_tex_coord = 1
+        adv_mat.adm.displacement_channel = "G"
+        adv_mat.adm.displacement_invert = True
+        adv_mat.adm.displacement_scale_meters = 0.25
+        adv_mat.adm.displacement_reference_height = 0.4
+        adv_mat.adm.displacement_max_meters = 0.12
+        adv_mat.adm.displacement_subdivision_level = 3
+        M.refresh_shader_preview(adv_mat)
+        active_out = next(n for n in adv_mat.node_tree.nodes if n.type == "OUTPUT_MATERIAL" and n.is_active_output)
+        assert active_out.inputs["Displacement"].is_linked
+        assert active_out.inputs["Displacement"].links[0].from_node.type == "DISPLACEMENT"
+
+        # 3. Advisory Material Distance LOD (2 bands, never in extensionsRequired)
+        adv_mat.adm.distance_lod_enabled = True
+        adv_mat.adm.distance_lod_bands.clear()
+        b0 = adv_mat.adm.distance_lod_bands.add()
+        b0.start_meters = 0.0
+        b0.end_meters = 40.0
+        b0.transition_meters = 8.0
+        b0.preferred_features = "POM, SELF_SHADOW"
+        b1 = adv_mat.adm.distance_lod_bands.add()
+        b1.start_meters = 40.0
+        b1.end_meters = 500.0
+        b1.transition_meters = 0.0
+        b1.preferred_features = "POM"
+
+        adv_bytes, adv_report = ModelExporter(bpy.context, adv_root, ExportOptions()).export()
+        assert adv_report.ok, [str(issue) for issue in adv_report.errors]
+        adv_doc, _ = read_container(adv_bytes, K.ADM_MAGIC)
+        assert K.PARALLAX_SELF_SHADOW_EXT in adv_doc["extensionsUsed"]
+        assert K.PARALLAX_SELF_SHADOW_EXT in adv_doc["extensionsRequired"]
+        assert K.MATERIAL_DISPLACEMENT_EXT in adv_doc["extensionsUsed"]
+        assert K.MATERIAL_DISPLACEMENT_EXT in adv_doc["extensionsRequired"]
+        assert K.MATERIAL_DISTANCE_LOD_EXT in adv_doc["extensionsUsed"]
+        assert K.MATERIAL_DISTANCE_LOD_EXT not in adv_doc.get("extensionsRequired", [])
+
+        # Import back, check preview-limitation warning + displacement preview + .blend save/reload
+        adv_path = os.path.join(folder, "advanced_ext.adm")
+        with open(adv_path, "wb") as stream:
+            stream.write(adv_bytes)
+        adv_imp = ModelImporter(bpy.context, adv_path, ImportOptions())
+        adv_imp_root = adv_imp.run()
+        assert any("PARALLAX_SELF_SHADOW_PREVIEW_LIMITATION" in w for w in adv_imp.warnings)
+        imp_mat = adv_imp.materials[0]
+        imp_out = next(n for n in imp_mat.node_tree.nodes if n.type == "OUTPUT_MATERIAL" and n.is_active_output)
+        assert imp_out.inputs["Displacement"].is_linked
+        assert imp_out.inputs["Displacement"].links[0].from_node.type == "DISPLACEMENT"
+
+        adv_blend = os.path.join(folder, "advanced_ext.blend")
+        adv_imp_root_name = adv_imp_root.name
+        bpy.ops.wm.save_as_mainfile(filepath=adv_blend)
+        bpy.ops.wm.open_mainfile(filepath=adv_blend)
+        reloaded_root = bpy.data.objects[adv_imp_root_name]
+        reloaded_bytes, reloaded_report = ModelExporter(bpy.context, reloaded_root, ExportOptions()).export()
+        assert reloaded_report.ok, [str(issue) for issue in reloaded_report.errors]
+        reloaded_doc, _ = read_container(reloaded_bytes, K.ADM_MAGIC)
+        reloaded_exts = reloaded_doc["materials"][0]["extensions"]
+        assert reloaded_exts[K.PARALLAX_SELF_SHADOW_EXT] == adv_doc["materials"][0]["extensions"][K.PARALLAX_SELF_SHADOW_EXT]
+        assert {k: v for k, v in reloaded_exts[K.MATERIAL_DISPLACEMENT_EXT].items() if k != "displacementTexture"} == {
+            k: v for k, v in adv_doc["materials"][0]["extensions"][K.MATERIAL_DISPLACEMENT_EXT].items()
+            if k != "displacementTexture"
+        }
+        assert reloaded_exts[K.MATERIAL_DISPLACEMENT_EXT]["displacementTexture"]["texCoord"] == 1
+        assert reloaded_exts[K.MATERIAL_DISTANCE_LOD_EXT] == adv_doc["materials"][0]["extensions"][K.MATERIAL_DISTANCE_LOD_EXT]
+        assert K.MATERIAL_DISTANCE_LOD_EXT not in reloaded_doc.get("extensionsRequired", [])
+
+        # 4. Baked displacement skips Cycles preview deformation and is NOT required
+        reloaded_mesh = next(obj for obj in reloaded_root.children_recursive if obj.type == "MESH")
+        baked_mat = reloaded_mesh.data.materials[0]
+        baked_mat.adm.displacement_geometry_state = "DISPLACEMENT_BAKED"
+        assert baked_mat.adm.displacement_enabled is False
+        M.refresh_shader_preview(baked_mat)
+        baked_out = next(n for n in baked_mat.node_tree.nodes if n.type == "OUTPUT_MATERIAL" and n.is_active_output)
+        assert not baked_out.inputs["Displacement"].is_linked
+        baked_bytes, baked_report = ModelExporter(bpy.context, reloaded_root, ExportOptions()).export()
+        assert baked_report.ok, [str(issue) for issue in baked_report.errors]
+        baked_doc, _ = read_container(baked_bytes, K.ADM_MAGIC)
+        assert K.MATERIAL_DISPLACEMENT_EXT in baked_doc["extensionsUsed"]
+        assert K.MATERIAL_DISPLACEMENT_EXT not in baked_doc.get("extensionsRequired", [])
+        assert baked_doc["materials"][0]["extensions"][K.MATERIAL_DISPLACEMENT_EXT]["geometryState"] == "DISPLACEMENT_BAKED"
+        assert baked_doc["materials"][0]["extensions"][K.MATERIAL_DISPLACEMENT_EXT]["enabled"] is False
     print("RESULT: PASS", flush=True)
 
 

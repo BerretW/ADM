@@ -295,9 +295,9 @@ class Draft4Tests(unittest.TestCase):
         doc["extensionsUsed"].append(K.MATERIAL_DISTANCE_LOD_EXT)
         return doc
 
-    def test_terrain_anti_tiling_contract_validation_and_unsupported_reader(self):
+    def test_terrain_anti_tiling_contract_validation_and_supported_reader(self):
         doc = self.terrain_anti_tiling_doc()
-        self.assertEqual(self.codes(doc), {"EXTENSION_UNSUPPORTED"})
+        self.assertEqual(self.codes(doc), set())
 
         invalid_cases = (
             ("version", "2.0.0", "TERRAIN_ANTI_TILING_VERSION"),
@@ -324,9 +324,23 @@ class Draft4Tests(unittest.TestCase):
         changed["extensionsRequired"].remove(K.TERRAIN_ANTI_TILING_EXT)
         self.assertIn("TERRAIN_ANTI_TILING_REQUIRED", self.codes(changed))
 
-    def test_terrain_stochastic_sampling_contract_validation_and_unsupported_reader(self):
+        changed = copy.deepcopy(doc)
+        changed["materials"][0]["extensions"][K.TERRAIN_STOCHASTIC_SAMPLING_EXT] = {
+            "version": "1.0.0",
+            "mode": "STOCHASTIC_BLEND",
+            "seed": 73,
+            "cellSize": 1.0,
+            "offsetStrength": 0.65,
+            "blendSharpness": 2.0,
+            "variationStrength": 1.0,
+        }
+        changed["extensionsUsed"].append(K.TERRAIN_STOCHASTIC_SAMPLING_EXT)
+        changed["extensionsRequired"].append(K.TERRAIN_STOCHASTIC_SAMPLING_EXT)
+        self.assertIn("TERRAIN_ANTI_TILING_CONFLICT", self.codes(changed))
+
+    def test_terrain_stochastic_sampling_contract_validation_and_supported_reader(self):
         doc = self.terrain_stochastic_sampling_doc()
-        self.assertEqual(self.codes(doc), {"EXTENSION_UNSUPPORTED"})
+        self.assertEqual(self.codes(doc), set())
 
         invalid_cases = (
             ("version", "2.0.0", "TERRAIN_STOCHASTIC_SAMPLING_VERSION"),
@@ -362,9 +376,9 @@ class Draft4Tests(unittest.TestCase):
         changed["extensionsRequired"].remove(K.TERRAIN_STOCHASTIC_SAMPLING_EXT)
         self.assertIn("TERRAIN_STOCHASTIC_SAMPLING_REQUIRED", self.codes(changed))
 
-    def test_terrain_triplanar_contract_validation_and_unsupported_reader(self):
+    def test_terrain_triplanar_contract_validation_and_supported_reader(self):
         doc = self.terrain_triplanar_doc()
-        self.assertEqual(self.codes(doc), {"EXTENSION_UNSUPPORTED"})
+        self.assertEqual(self.codes(doc), set())
 
         invalid_cases = (
             ("version", "2.0.0", "TERRAIN_TRIPLANAR_VERSION"),
@@ -519,7 +533,7 @@ class Draft4Tests(unittest.TestCase):
 
     def test_parallax_self_shadow_contract_validation(self):
         doc = self.parallax_self_shadow_doc()
-        self.assertEqual(self.codes(doc), {"EXTENSION_UNSUPPORTED"})
+        self.assertEqual(self.codes(doc), set())
         report = Report("ADM")
         validator = AdmValidator(report)
         validator.doc = doc
@@ -577,9 +591,9 @@ class Draft4Tests(unittest.TestCase):
             {issue.code for issue in report.errors},
         )
 
-    def test_material_displacement_contract_validation_and_unsupported_reader(self):
+    def test_material_displacement_contract_validation_and_supported_reader(self):
         doc = self.material_displacement_doc()
-        self.assertEqual(self.codes(doc), {"EXTENSION_UNSUPPORTED"})
+        self.assertEqual(self.codes(doc), set())
         report = Report("ADM")
         validator = AdmValidator(report)
         validator.doc = doc
@@ -1199,6 +1213,26 @@ class Draft4Tests(unittest.TestCase):
         control["mode"] = "VERTEX_ONLY"
         del control["texture"]
         del control["mapping"]
+        control.update(scale=[0.0, 1.0], offset=[1.0, 2.0], strength=0.25,
+                       channelOrder=[3, 2, 1, 0])
+        report = self.validate()
+        self.assertTrue(report.ok, report.format())
+        control.update(mapping="WORLD_PLANAR_XZ", origin=[12.0, 34.0], texture={"index": 0})
+        self.doc["textures"][0]["source"] = 1
+        report = self.validate()
+        self.assertTrue(report.ok, report.format())
+        control["texture"]["texCoord"] = 0
+        self.assertIn("TERRAIN_CONTROL_MAP_TEXCOORD", self.codes())
+        control["mapping"] = "UV"
+        self.assertIn("TERRAIN_CONTROL_MAP_ORIGIN", self.codes())
+        del control["origin"]
+        control["texture"]["texCoord"] = 1
+        report = self.validate()
+        self.assertTrue(report.ok, report.format())
+        del control["texture"]
+        control["overrideMask"] = [1.0] * 4
+        self.assertIn("TERRAIN_CONTROL_MAP_OVERRIDE_MASK", self.codes())
+        del control["overrideMask"]
         material["extensions"][K.TERRAIN_SURFACE_EXT]["surfaceIds"] = surface_ids[:3]
         self.assertIn("TERRAIN_CONTROL_MAP_SURFACES", self.codes())
 

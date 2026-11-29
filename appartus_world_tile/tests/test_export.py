@@ -17,7 +17,8 @@ from awt.adm_export import (INDEX_NAME, ExportSettings, _core, _palette_conflict
                             seam_consistent_weights, triangle_masks,
                             _shared_lod_palette_masks, _world_vertex_key)
 from awt.material import (Band, Biome, BiomeSurface, MacroColorSettings, MacroNormalSettings, MapSlot,
-                          PhysicalMaterial, Surface, TerrainMaterial, prepare_texture)
+                          MaterialDisplacementSettings, MaterialDistanceLodBand, MaterialDistanceLodSettings,
+                          ParallaxSelfShadowSettings, PhysicalMaterial, Surface, TerrainMaterial, prepare_texture)
 from awt.pipeline import BuildParams, build, load_manifest
 from awt.ply import read_ply, weight_fields, write_ply
 from awt.project import PROJECT_VERSION, Project, load_project
@@ -443,6 +444,23 @@ class ExportTest(unittest.TestCase):
             out.append((prim, attrs, _accessor(doc, chunks, prim["indices"]).reshape(-1, 3)))
         return out
 
+    def test_texture_preparation_failure_does_not_write_sidecars(self):
+        prepared_count = 0
+
+        def prepare(*args, **kwargs):
+            nonlocal prepared_count
+            prepared_count += 1
+            if prepared_count == 2:
+                raise ValueError("invalid texture")
+            return prepare_adm_texture(*args, **kwargs)
+
+        with patch("awt.adm_export.prepare_adm_texture", side_effect=prepare):
+            with self.assertRaisesRegex(ValueError, "invalid texture"):
+                export_tiles(self.manifest, self.material, self.settings, "all")
+
+        self.assertEqual(prepared_count, 2)
+        self.assertEqual(os.listdir(self.settings.out_dir), [])
+
     def test_independent_collision_exports_as_a_mesh_collider(self):
         self.params.collision_max_error_m = 0.8
         self.params.collision_max_triangles_per_tile = 4096
@@ -793,16 +811,24 @@ class ExportTest(unittest.TestCase):
         self.material.anti_tiling.seed = 37
         self.material.anti_tiling.cell_size = 0.25
         anti_settings = ExportSettings(
-            out_dir=os.path.join(self.tmp.name, "adm-anti-tiling-preview"),
+            out_dir=os.path.join(self.tmp.name, "adm-anti-tiling"),
             palette_conflict_policy="APPROXIMATE")
         export_tiles(manifest, self.material, anti_settings, "selected", [tile_id])
         anti_doc, anti_chunks = _read_adm(
             os.path.join(anti_settings.out_dir, tile_id + ".adm"))
-        self.assertNotIn("ADM_terrain_anti_tiling_v1", anti_doc["extensionsRequired"])
+        self.assertIn("ADM_terrain_anti_tiling_v1", anti_doc["extensionsUsed"])
+        self.assertIn("ADM_terrain_anti_tiling_v1", anti_doc["extensionsRequired"])
+        for exported in anti_doc["materials"]:
+            self.assertEqual(
+                exported["extensions"]["ADM_terrain_anti_tiling_v1"],
+                {"version": "1.0.0", "seed": 37, "cellSize": 0.25},
+            )
+            self.assertEqual(len(exported["extensions"]["ADM_terrain_surface_v1"]["surfaceIds"]), 4)
         self.assertEqual(
             collision_snapshot(anti_doc, anti_chunks),
             collision_snapshot(baseline_doc, baseline_chunks),
         )
+        self.material.anti_tiling.enabled = False
 
         self.material.stochastic.enabled = True
         self.material.stochastic.seed = 73
@@ -811,13 +837,27 @@ class ExportTest(unittest.TestCase):
         self.material.stochastic.blend_sharpness = 3.0
         self.material.stochastic.variation_strength = 0.6
         stochastic_settings = ExportSettings(
-            out_dir=os.path.join(self.tmp.name, "adm-stochastic-preview"),
+            out_dir=os.path.join(self.tmp.name, "adm-stochastic"),
             palette_conflict_policy="APPROXIMATE", control_map_resolution=16)
         export_tiles(manifest, self.material, stochastic_settings, "selected", [tile_id])
         stochastic_doc, stochastic_chunks = _read_adm(
             os.path.join(stochastic_settings.out_dir, tile_id + ".adm"))
-        self.assertNotIn(
-            "ADM_terrain_stochastic_sampling_v1", stochastic_doc.get("extensionsRequired", []))
+        self.assertIn("ADM_terrain_stochastic_sampling_v1", stochastic_doc["extensionsUsed"])
+        self.assertIn("ADM_terrain_stochastic_sampling_v1", stochastic_doc["extensionsRequired"])
+        for exported in stochastic_doc["materials"]:
+            self.assertEqual(
+                exported["extensions"]["ADM_terrain_stochastic_sampling_v1"],
+                {
+                    "version": "1.0.0",
+                    "mode": "STOCHASTIC_BLEND",
+                    "seed": 73,
+                    "cellSize": 0.75,
+                    "offsetStrength": 0.8,
+                    "blendSharpness": 3.0,
+                    "variationStrength": 0.6,
+                },
+            )
+            self.assertEqual(len(exported["extensions"]["ADM_terrain_surface_v1"]["surfaceIds"]), 4)
         np.testing.assert_array_equal(
             control_map_pixels(stochastic_doc, stochastic_settings.out_dir),
             control_map_pixels(control_doc, control_settings.out_dir),
@@ -826,22 +866,40 @@ class ExportTest(unittest.TestCase):
             collision_snapshot(stochastic_doc, stochastic_chunks),
             collision_snapshot(baseline_doc, baseline_chunks),
         )
+        self.material.stochastic.enabled = False
 
         self.material.triplanar.enabled = True
         self.material.triplanar.scale = 1.5
         self.material.triplanar.blend_power = 3
+        self.material.triplanar.offset = [0.25, -0.5]
         self.material.surface("grass").triplanar_scale = 2.0
         triplanar_settings = ExportSettings(
-            out_dir=os.path.join(self.tmp.name, "adm-triplanar-preview"),
+            out_dir=os.path.join(self.tmp.name, "adm-triplanar"),
             palette_conflict_policy="APPROXIMATE")
         export_tiles(manifest, self.material, triplanar_settings, "selected", [tile_id])
         triplanar_doc, triplanar_chunks = _read_adm(
             os.path.join(triplanar_settings.out_dir, tile_id + ".adm"))
-        self.assertNotIn("ADM_terrain_triplanar_v1", triplanar_doc["extensionsRequired"])
+        self.assertIn("ADM_terrain_triplanar_v1", triplanar_doc["extensionsUsed"])
+        self.assertIn("ADM_terrain_triplanar_v1", triplanar_doc["extensionsRequired"])
+        scales_by_id = {s.id: float(s.triplanar_scale) for s in self.material.surfaces}
+        for exported in triplanar_doc["materials"]:
+            surface_ids = exported["extensions"]["ADM_terrain_surface_v1"]["surfaceIds"]
+            self.assertEqual(len(surface_ids), 4)
+            self.assertEqual(
+                exported["extensions"]["ADM_terrain_triplanar_v1"],
+                {
+                    "version": "1.0.0",
+                    "scale": 1.5,
+                    "blendPower": 3,
+                    "layerScale": [scales_by_id[sid] for sid in surface_ids],
+                    "offset": [0.25, -0.5],
+                },
+            )
         self.assertEqual(
             collision_snapshot(triplanar_doc, triplanar_chunks),
             collision_snapshot(baseline_doc, baseline_chunks),
         )
+        self.material.triplanar.enabled = False
 
         baseline_ids = {
             material_id
@@ -853,6 +911,153 @@ class ExportTest(unittest.TestCase):
             collision_snapshot(control_doc, control_chunks),
             collision_snapshot(baseline_doc, baseline_chunks),
         )
+
+    def test_terrain_sampling_extensions_export_validate_and_invalidate(self):
+        _buffers, constants, _container, validate = _core()
+        tile_id = self.manifest["tiles"][0]["id"]
+        scales_by_name = {"grass": 1.25, "soil": 0.75, "gravel": 2.0, "rock": 1.5}
+        for name, value in scales_by_name.items():
+            self.material.surface(name).triplanar_scale = value
+
+        def assert_schema_valid(adm_path: str, ext_name: str) -> dict:
+            data = Path(adm_path).read_bytes()
+            report = validate.validate_adm(data)
+            if ext_name in constants.SUPPORTED_EXTENSIONS:
+                self.assertTrue(report.ok, report.format())
+            else:
+                self.assertEqual(
+                    [(err.code, err.path) for err in report.errors],
+                    [("EXTENSION_UNSUPPORTED", "extensionsRequired")],
+                    report.format(),
+                )
+                self.assertIn(f"'{ext_name}'", report.errors[0].message)
+            return report.doc
+
+        for version in ("2.0.0", "2.1.0", "2.2.0"):
+            self.material.terrain_shader_version = version
+
+            # 1. ADM_terrain_anti_tiling_v1
+            self.material.anti_tiling.enabled = True
+            self.material.anti_tiling.seed = 0xDEADBEEF
+            self.material.anti_tiling.cell_size = 2.5
+            out_dir = os.path.join(self.tmp.name, f"sampling-anti-{version}")
+            settings = ExportSettings(out_dir=out_dir, palette_conflict_policy="APPROXIMATE")
+            export_tiles(self.manifest, self.material, settings, "selected", [tile_id])
+            doc = assert_schema_valid(os.path.join(out_dir, tile_id + ".adm"), constants.TERRAIN_ANTI_TILING_EXT)
+            self.assertIn(constants.TERRAIN_ANTI_TILING_EXT, doc["extensionsUsed"])
+            self.assertIn(constants.TERRAIN_ANTI_TILING_EXT, doc["extensionsRequired"])
+            for mat in doc["materials"]:
+                self.assertEqual(len(mat["extensions"][constants.TERRAIN_SURFACE_EXT]["surfaceIds"]), 4)
+                self.assertEqual(
+                    mat["extensions"][constants.TERRAIN_ANTI_TILING_EXT],
+                    {"version": "1.0.0", "seed": 0xDEADBEEF, "cellSize": 2.5},
+                )
+            self.assertNotIn(tile_id, changed_tiles(self.manifest, self.material, settings))
+            self.material.anti_tiling.seed = 42
+            self.assertIn(tile_id, changed_tiles(self.manifest, self.material, settings))
+            self.material.anti_tiling.enabled = False
+
+            # 2. ADM_terrain_stochastic_sampling_v1
+            self.material.stochastic.enabled = True
+            self.material.stochastic.seed = 99
+            self.material.stochastic.cell_size = 1.5
+            self.material.stochastic.offset_strength = 0.5
+            self.material.stochastic.blend_sharpness = 4.0
+            self.material.stochastic.variation_strength = 0.75
+            out_dir = os.path.join(self.tmp.name, f"sampling-stoch-{version}")
+            settings = ExportSettings(out_dir=out_dir, palette_conflict_policy="APPROXIMATE")
+            export_tiles(self.manifest, self.material, settings, "selected", [tile_id])
+            doc = assert_schema_valid(
+                os.path.join(out_dir, tile_id + ".adm"), constants.TERRAIN_STOCHASTIC_SAMPLING_EXT)
+            self.assertIn(constants.TERRAIN_STOCHASTIC_SAMPLING_EXT, doc["extensionsUsed"])
+            self.assertIn(constants.TERRAIN_STOCHASTIC_SAMPLING_EXT, doc["extensionsRequired"])
+            for mat in doc["materials"]:
+                self.assertEqual(len(mat["extensions"][constants.TERRAIN_SURFACE_EXT]["surfaceIds"]), 4)
+                self.assertEqual(
+                    mat["extensions"][constants.TERRAIN_STOCHASTIC_SAMPLING_EXT],
+                    {
+                        "version": "1.0.0",
+                        "mode": "STOCHASTIC_BLEND",
+                        "seed": 99,
+                        "cellSize": 1.5,
+                        "offsetStrength": 0.5,
+                        "blendSharpness": 4.0,
+                        "variationStrength": 0.75,
+                    },
+                )
+            self.assertNotIn(tile_id, changed_tiles(self.manifest, self.material, settings))
+            self.material.stochastic.variation_strength = 0.25
+            self.assertIn(tile_id, changed_tiles(self.manifest, self.material, settings))
+            self.material.stochastic.enabled = False
+
+            # 3. ADM_terrain_triplanar_v1
+            self.material.triplanar.enabled = True
+            self.material.triplanar.scale = 0.5
+            self.material.triplanar.blend_power = 8
+            self.material.triplanar.offset = [-1.25, 3.5]
+            out_dir = os.path.join(self.tmp.name, f"sampling-triplanar-{version}")
+            settings = ExportSettings(out_dir=out_dir, palette_conflict_policy="APPROXIMATE")
+            export_tiles(self.manifest, self.material, settings, "selected", [tile_id])
+            doc = assert_schema_valid(os.path.join(out_dir, tile_id + ".adm"), constants.TERRAIN_TRIPLANAR_EXT)
+            self.assertIn(constants.TERRAIN_TRIPLANAR_EXT, doc["extensionsUsed"])
+            self.assertIn(constants.TERRAIN_TRIPLANAR_EXT, doc["extensionsRequired"])
+            scales_by_id = {s.id: float(s.triplanar_scale) for s in self.material.surfaces}
+            for mat in doc["materials"]:
+                surface_ids = mat["extensions"][constants.TERRAIN_SURFACE_EXT]["surfaceIds"]
+                self.assertEqual(len(surface_ids), 4)
+                self.assertEqual(
+                    mat["extensions"][constants.TERRAIN_TRIPLANAR_EXT],
+                    {
+                        "version": "1.0.0",
+                        "scale": 0.5,
+                        "blendPower": 8,
+                        "layerScale": [scales_by_id[sid] for sid in surface_ids],
+                        "offset": [-1.25, 3.5],
+                    },
+                )
+            self.assertNotIn(tile_id, changed_tiles(self.manifest, self.material, settings))
+            self.material.surface("grass").triplanar_scale = 3.0
+            self.assertIn(tile_id, changed_tiles(self.manifest, self.material, settings))
+            self.material.surface("grass").triplanar_scale = 1.25
+            self.material.triplanar.enabled = False
+
+    def test_terrain_sampling_extensions_reject_combinations_and_few_surfaces(self):
+        tile_id = self.manifest["tiles"][0]["id"]
+        combos = (
+            (True, True, False),
+            (True, False, True),
+            (False, True, True),
+            (True, True, True),
+        )
+        for anti, stoch, tri in combos:
+            with self.subTest(anti=anti, stoch=stoch, tri=tri):
+                self.material.anti_tiling.enabled = anti
+                self.material.stochastic.enabled = stoch
+                self.material.triplanar.enabled = tri
+                with self.assertRaisesRegex(ValueError, "cannot be combined"):
+                    export_tiles(self.manifest, self.material, self.settings, "selected", [tile_id])
+        self.material.anti_tiling.enabled = False
+        self.material.stochastic.enabled = False
+        self.material.triplanar.enabled = False
+
+        small_material = TerrainMaterial(
+            surfaces=self.material.surfaces[:3],
+            biomes=[Biome("small", surfaces=[BiomeSurface("grass")])],
+        )
+        small_params = BuildParams(
+            input_path=self.params.input_path,
+            out_dir=os.path.join(self.tmp.name, "small-tiles"),
+            tile_cells=32, max_errors_m=[0.2], spacing_m=2.0,
+        )
+        build(small_params, small_material)
+        small_manifest = load_manifest(small_params.out_dir)
+        small_settings = ExportSettings(out_dir=os.path.join(self.tmp.name, "small-adm"))
+        for attr in ("anti_tiling", "stochastic", "triplanar"):
+            with self.subTest(extension=attr):
+                getattr(small_material, attr).enabled = True
+                with self.assertRaisesRegex(ValueError, "at least four defined terrain surfaces"):
+                    export_tiles(small_manifest, small_material, small_settings, "all")
+                getattr(small_material, attr).enabled = False
 
     def test_external_control_map_exports_stable_channels_and_invalidates_changed_masks(self):
         self.params.collision_max_error_m = 0.8
@@ -999,7 +1204,7 @@ class ExportTest(unittest.TestCase):
 
         with open(project_path, encoding="utf-8") as handle:
             payload = json.load(handle)
-        self.assertEqual(payload["format_version"], 20)
+        self.assertEqual(payload["format_version"], PROJECT_VERSION)
         self.assertEqual(
             payload["material"]["surfaces"][0]["blend_softness"], 0.4)
         self.assertTrue(payload["material"]["terrain_porosity_enabled"])
@@ -3096,6 +3301,1023 @@ class ExportTest(unittest.TestCase):
         self.assertEqual(image[-2, image.shape[1] // 2].tolist(), [0, 0, 255])
         mixed = image[image.shape[0] // 2, image.shape[1] // 2].tolist()
         self.assertTrue(mixed[0] > 100 and mixed[2] > 100 and mixed[1] == 0)
+
+    def _assert_adm_valid_allowing(self, adm_path: str, allowed_unsupported: set[str]) -> dict:
+        _buffers, constants, _container, validate = _core()
+        data = Path(adm_path).read_bytes()
+        report = validate.validate_adm_resolved(data, adm_path)
+        if report.ok:
+            return report.doc
+        unlisted = {ext for ext in allowed_unsupported if ext not in constants.SUPPORTED_EXTENSIONS}
+        self.assertTrue(
+            unlisted and all(
+                err.code == "EXTENSION_UNSUPPORTED"
+                and err.path == "extensionsRequired"
+                and any(f"'{ext}'" in err.message for ext in unlisted)
+                for err in report.errors
+            ),
+            report.format(),
+        )
+        return report.doc
+
+    def test_parallax_self_shadow_export_validation_and_invalidation(self):
+        _buffers, constants, _container, _validate = _core()
+        tile_id = self.manifest["tiles"][0]["id"]
+        height_path = os.path.join(self.tmp.name, "pss-height.png")
+        Image.new("L", (8, 8), 140).save(height_path)
+        material = TerrainMaterial.from_dict(self.material.to_dict(None), None)
+        material.terrain_shader_version = "2.1.0"
+        material.parallax_mode = "PARALLAX_OCCLUSION"
+        for surface in material.surfaces:
+            surface.height_map = MapSlot(height_path, 0, False)
+            surface.parallax_scale = 0.04
+        material.parallax_self_shadow = ParallaxSelfShadowSettings(
+            enabled=True, strength=0.6, bias=0.004, minimum_light_z=0.15, min_steps=6, max_steps=24,
+        )
+        out_dir = os.path.join(self.tmp.name, "adm-pss")
+        settings = ExportSettings(out_dir=out_dir, palette_conflict_policy="APPROXIMATE")
+        export_tiles(self.manifest, material, settings, "selected", [tile_id])
+        doc = self._assert_adm_valid_allowing(
+            os.path.join(out_dir, tile_id + ".adm"), {constants.PARALLAX_SELF_SHADOW_EXT},
+        )
+        self.assertIn(constants.MATERIAL_HEIGHT_EXT, doc["extensionsUsed"])
+        self.assertIn(constants.PARALLAX_SELF_SHADOW_EXT, doc["extensionsUsed"])
+        self.assertIn(constants.PARALLAX_SELF_SHADOW_EXT, doc["extensionsRequired"])
+        for mat in doc["materials"]:
+            self.assertEqual(mat["extensions"][constants.MATERIAL_HEIGHT_EXT]["parallaxMode"], "PARALLAX_OCCLUSION")
+            self.assertEqual(
+                mat["extensions"][constants.PARALLAX_SELF_SHADOW_EXT],
+                {
+                    "version": "1.0.0",
+                    "strength": 0.6,
+                    "bias": 0.004,
+                    "minimumLightZ": 0.15,
+                    "minSteps": 6,
+                    "maxSteps": 24,
+                },
+            )
+        for prim in doc["meshes"][0]["primitives"]:
+            self.assertIn("TANGENT", prim["attributes"])
+        self.assertNotIn(tile_id, changed_tiles(self.manifest, material, settings))
+        material.parallax_self_shadow.strength = 0.8
+        self.assertIn(tile_id, changed_tiles(self.manifest, material, settings))
+
+        # Validation rejections
+        with self.assertRaises(ValueError):
+            ParallaxSelfShadowSettings(enabled=True, bias=0.2).validate()
+        with self.assertRaises(ValueError):
+            ParallaxSelfShadowSettings(enabled=True, minimum_light_z=0.0).validate()
+        with self.assertRaises(ValueError):
+            ParallaxSelfShadowSettings(enabled=True, min_steps=16, max_steps=8).validate()
+        bad = TerrainMaterial.from_dict(material.to_dict(None), None)
+        bad.parallax_mode = "PARALLAX"
+        with self.assertRaisesRegex(ValueError, "PARALLAX_OCCLUSION"):
+            export_tiles(
+                self.manifest, bad,
+                ExportSettings(out_dir=os.path.join(self.tmp.name, "bad-pss"), palette_conflict_policy="APPROXIMATE"),
+                "selected", [tile_id],
+            )
+
+    def test_displacement_budget_is_checked_before_writing_tiles(self):
+        from awt.adm_export import _check_displacement_triangle_budget
+
+        _check_displacement_triangle_budget([np.zeros(15, dtype=np.uint64)], {0: 0}, 8, "tile")
+        with self.assertRaisesRegex(ValueError, "1,000,000"):
+            _check_displacement_triangle_budget([np.zeros(16, dtype=np.uint64)], {0: 0}, 8, "tile")
+        path = os.path.join(self.tmp.name, "displacement.png")
+        Image.new("L", (2, 2), 255).save(path)
+        self.material.displacement = MaterialDisplacementSettings(
+            enabled=True, path=path, subdivision_level=8)
+        with self.assertRaisesRegex(ValueError, "1,000,000"):
+            export_tiles(self.manifest, self.material, self.settings, "all")
+        self.assertFalse(any(name.endswith(".adm") for name in os.listdir(self.settings.out_dir)))
+
+    def test_displacement_rejects_internal_t_junction_before_writing_sidecars(self):
+        tile = self.manifest["tiles"][0]
+        path = os.path.join(self.manifest["_dir"], tile["lods"][0]["file"])
+        original, _faces = read_ply(path)
+        vertices = np.zeros(5, dtype=original.dtype)
+        width, height = tile["size_m"]
+        vertices["x"] = [0, width, width, 0, width / 2]
+        vertices["y"] = [0, 0, height, height, height / 2]
+        vertices["s"] = vertices["x"] / width
+        vertices["t"] = vertices["y"] / height
+        vertices["nz"] = 1
+        vertices[weight_fields(vertices)[0]] = 255
+        write_ply(path, vertices, np.array([[0, 1, 2], [0, 4, 3], [4, 2, 3]]))
+        texture = os.path.join(self.tmp.name, "displacement.png")
+        Image.new("L", (2, 2), 255).save(texture)
+        self.material.displacement = MaterialDisplacementSettings(enabled=True, path=texture)
+        with self.assertRaisesRegex(ValueError, r"LOD 0: .*internal open edge or T-junction"):
+            export_tiles(self.manifest, self.material, self.settings, "selected", [tile["id"]])
+        self.assertFalse(list(Path(self.settings.out_dir).rglob("*.adm")))
+        self.assertFalse(list(Path(self.settings.out_dir).rglob("*.dds")))
+
+    def test_displacement_topology_accepts_duplicate_shared_vertices_and_rejects_nonmanifold(self):
+        from awt.displacement import verify_terrain_topology
+
+        points = np.array([[-1, 0, -1], [1, 0, -1], [1, 0, 1], [-1, 0, 1],
+                           [-1, 0, -1], [1, 0, 1]], dtype=np.float32)
+        faces = np.array([[0, 1, 2], [4, 5, 3]])
+        verify_terrain_topology(points, faces, [2, 2])
+        with self.assertRaisesRegex(ValueError, "non-manifold"):
+            verify_terrain_topology(points, np.vstack((faces, faces[0])), [2, 2])
+
+    def test_displacement_internal_edge_samples_and_inversion(self):
+        from awt.displacement import verify_displaced_internal_edges
+
+        points = np.array([[-1, 0, -1], [1, 0, -1], [1, 0, 1], [-1, 1, 1]], dtype=np.float32)
+        faces = np.array([[0, 1, 2], [0, 2, 3]])
+        uv = np.array([[0, 0], [1, 0], [1, 1], [0, 1]], dtype=np.float32)
+        settings = MaterialDisplacementSettings(
+            enabled=True, path="unused", subdivision_level=2, reference_height=0.25,
+            scale_meters=0.2, max_displacement_meters=0.2)
+        samples = np.full((2, 2), 0.25)
+        verify_displaced_internal_edges(points, faces, uv, settings, samples)
+        settings.invert = True
+        with self.assertRaisesRegex(ValueError, "internal edge"):
+            verify_displaced_internal_edges(points, faces, uv, settings, samples)
+        settings.invert = False
+        with self.assertRaisesRegex(ValueError, "decoding uncertainty"):
+            verify_displaced_internal_edges(points, faces, uv, settings, samples, 1 / 255)
+        flat = points.copy()
+        flat[3, 1] = 0
+        verify_displaced_internal_edges(flat, faces, uv, settings, samples, 1 / 255)
+        settings.reference_height = 0
+        settings.subdivision_level = 0
+        uv[0] = [0.25, 0.25]
+        uv[2] = [0.75, 0.75]
+        checker = np.array([[0, 1], [1, 0]], dtype=np.float64)
+        verify_displaced_internal_edges(points, faces, uv, settings, checker)
+        settings.subdivision_level = 1
+        with self.assertRaisesRegex(ValueError, "internal edge"):
+            verify_displaced_internal_edges(points, faces, uv, settings, checker)
+
+        duplicates = np.vstack((flat[:3], flat[[0, 2, 3]]))
+        differing_uv = np.array([[0.25, 0.25]] * 3 + [[0.75, 0.25]] * 3)
+        with self.assertRaisesRegex(ValueError, "internal edge"):
+            verify_displaced_internal_edges(
+                duplicates, np.array([[0, 1, 2], [3, 4, 5]]), differing_uv, settings,
+                np.array([[0, 1], [0, 1]], dtype=np.float64))
+        invalid_uv = uv.copy()
+        invalid_uv[0, 0] = np.nan
+        with self.assertRaisesRegex(ValueError, "texture coordinates must be finite"):
+            verify_displaced_internal_edges(flat, faces, invalid_uv, settings, samples)
+        with self.assertRaisesRegex(ValueError, "texture must contain finite"):
+            verify_displaced_internal_edges(flat, faces, uv, settings, np.array([[np.inf]]))
+        with self.assertRaisesRegex(ValueError, "texture must contain finite"):
+            verify_displaced_internal_edges(flat, faces, uv, settings, np.array([[1.1]]))
+        with self.assertRaisesRegex(ValueError, "sample uncertainty"):
+            verify_displaced_internal_edges(flat, faces, uv, settings, samples, np.nan)
+
+    def test_experimental_displacement_matches_independent_geometry_vectors(self):
+        from awt.displacement import _sample_level_zero, displace_interpolated_mesh
+
+        fixture_path = (Path(__file__).resolve().parents[2] / "adm-standard" / "proposals"
+                        / "fixtures" / "continuous_displacement_vectors.json")
+        fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+        for vector in fixture["samplingVectors"]:
+            with self.subTest(sampler=vector["name"]):
+                actual = _sample_level_zero(
+                    np.asarray(fixture["samplingImage"]), np.asarray([vector["uv"]]),
+                    vector["wrapS"], vector["wrapT"], vector["filter"])[0]
+                self.assertAlmostEqual(actual, vector["expected"], delta=fixture["samplingTolerance"])
+        for vector in fixture["vectors"]:
+            with self.subTest(vector=vector["name"]):
+                points = np.asarray(vector["positions"], dtype=np.float64)
+                settings = MaterialDisplacementSettings(
+                    enabled=True, invert=vector["invert"], reference_height=vector["referenceHeight"],
+                    scale_meters=vector["scaleMeters"], max_displacement_meters=vector["maxDisplacementMeters"],
+                    subdivision_level=vector["level"])
+                sampler = vector.get("sampler", {})
+                samples = fixture["samplingImage"] if sampler else [[vector["height"]]]
+                output = displace_interpolated_mesh(
+                    points, np.array([[0, 1, 2]]), np.tile(vector.get("sampleUv", [0, 0]), (3, 1)),
+                    np.ones((3, 1)), np.asarray(vector["normals"]), settings, np.asarray(samples),
+                    4 ** vector["level"], wrap_s=sampler.get("wrapS", "REPEAT"),
+                    wrap_t=sampler.get("wrapT", "REPEAT"), filter_mode=sampler.get("filter", "LINEAR"))
+                base = np.asarray(vector["barycentric"]) @ points
+                selected = np.all(output[4] == base, axis=1)
+                self.assertEqual(np.count_nonzero(selected), 1)
+                np.testing.assert_allclose(output[0][selected][0], vector["expectedPosition"],
+                                           rtol=0, atol=fixture["positionToleranceMeters"])
+
+    def test_experimental_interpolated_displacement_preflights_sharp_edges(self):
+        from awt.displacement import verify_displaced_internal_edges
+
+        points = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0],
+                           [1, 0, 0], [1, 1, 1], [0, 1, 0]], dtype=np.float64)
+        faces = np.array([[0, 1, 2], [3, 4, 5]])
+        uv = points[:, :2].copy()
+        normals = np.array([[0, 0, 1], [0, 0, 1], [0, 1, 1],
+                            [0, 0, 1], [0, 0, 1], [0, 1, 1]], dtype=np.float64)
+        settings = MaterialDisplacementSettings(
+            enabled=True, reference_height=0, scale_meters=0.2,
+            max_displacement_meters=0.2, subdivision_level=2)
+        samples = np.ones((1, 1))
+        with self.assertRaisesRegex(ValueError, "internal edge"):
+            verify_displaced_internal_edges(points, faces, uv, settings, samples)
+        verify_displaced_internal_edges(points, faces, uv, settings, samples, normals=normals)
+        normals[3] = [1, 0, 0]
+        with self.assertRaisesRegex(ValueError, "internal edge"):
+            verify_displaced_internal_edges(points, faces, uv, settings, samples, normals=normals)
+        verify_displaced_internal_edges(points, faces, uv, settings, np.zeros((1, 1)), normals=normals)
+        normals[3] = [2.5e-6, 0, 1]
+        verify_displaced_internal_edges(points, faces, uv, settings, samples, normals=normals)
+        normals[3] = [1e-5, 0, 1]
+        with self.assertRaisesRegex(ValueError, "internal edge"):
+            verify_displaced_internal_edges(points, faces, uv, settings, samples, normals=normals)
+        settings.subdivision_level = 3
+        interior_normals = np.array([[1, 0, 0], [-1/3, np.sqrt(8)/3, 0], [-1/3, -np.sqrt(8)/3, 0]])
+        with self.assertRaisesRegex(ValueError, "Interpolated displacement normal"):
+            verify_displaced_internal_edges(points[:3], np.array([[0, 1, 2]]), uv[:3], settings,
+                                            samples, normals=interior_normals)
+        with self.assertRaisesRegex(ValueError, "corner normals"):
+            verify_displaced_internal_edges(points[:3], np.array([[0, 1, 2]]), uv[:3], settings,
+                                            samples, normals=np.tile([1e-12, 0, 0], (3, 1)))
+        verify_displaced_internal_edges(points[:3], np.array([[0, 1, 2]]), uv[:3], settings,
+                                        samples, normals=np.tile([8e-13, 8e-13, 0], (3, 1)))
+        with self.assertRaisesRegex(ValueError, "degenerate"):
+            verify_displaced_internal_edges(points[:3], np.array([[0, 1, 1]]), uv[:3], settings, samples)
+        with self.assertRaisesRegex(ValueError, "valid triangle indices"):
+            verify_displaced_internal_edges(points[:3], np.array([[0, 1, 3]]), uv[:3], settings, samples)
+        with self.assertRaisesRegex(ValueError, "valid triangle indices"):
+            verify_displaced_internal_edges(points[:3], np.array([[0, 1, 1.5]]), uv[:3], settings, samples)
+        non_manifold = np.array([[0, 1, 2], [1, 0, 4], [0, 1, 5]])
+        with self.assertRaisesRegex(ValueError, "non-manifold"):
+            verify_displaced_internal_edges(points, non_manifold, uv, settings, samples)
+        huge = np.array([[1e300, 0, 0], [0, 1e300, 0], [0, 0, 1e300]])
+        with self.assertRaisesRegex(ValueError, "non-finite base triangle"):
+            verify_displaced_internal_edges(huge, np.array([[0, 1, 2]]), uv[:3], settings, samples)
+
+    def test_displacement_png16_samples_are_bounded_and_preserve_precision(self):
+        from awt.adm_export import _displacement_image_samples, _png_scalar_image
+        from awt.material import PreparedImage
+        _core()
+        from adm_blender.core.png import _chunk
+
+        values = np.array([[0, 1, 32769, 65535]], dtype=np.uint16)
+        image = _png_scalar_image(values, "scalar")
+        samples, uncertainty = _displacement_image_samples(image, 0)
+        np.testing.assert_allclose(samples, values.astype(np.float64) / 65535, atol=3e-8, rtol=0)
+        np.testing.assert_array_equal(_displacement_image_samples(image, 3)[0], np.ones(values.shape))
+        self.assertEqual(uncertainty, 0)
+        expected = (image.width * 4 * 2 + 1) * image.height
+        working_set = 3 * len(image.data) + 2 * (expected + 1) + values.size * 16
+        with patch("awt.adm_export.MAX_TEXTURE_BYTES", working_set):
+            np.testing.assert_allclose(_displacement_image_samples(image, 0)[0], samples)
+        with patch("awt.adm_export.MAX_TEXTURE_BYTES", working_set - 1), \
+                patch("zlib.decompressobj", side_effect=AssertionError("decoded before budget check")):
+            with self.assertRaisesRegex(ValueError, "decoded texture memory budget"):
+                _displacement_image_samples(image, 0)
+        header, ending = image.data[:33], image.data[-12:]
+        def malformed(raw):
+            return PreparedImage(header + _chunk(b"IDAT", zlib.compress(raw)) + ending,
+                                 image.mime, "", image.width, image.height, "bad")
+        for raw in (b"\x00" * 10000, b"\x05" + b"\x00" * 32, b"\x00" * 5):
+            with self.subTest(length=len(raw)), self.assertRaises(ValueError):
+                _displacement_image_samples(malformed(raw), 0)
+        corrupted = bytearray(image.data)
+        corrupted[29] ^= 1
+        invalid = PreparedImage(bytes(corrupted), image.mime, "", image.width, image.height, "bad")
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            _displacement_image_samples(invalid, 0)
+
+    def test_displacement_png16_filtered_channels_and_transparency(self):
+        from awt.adm_export import _displacement_image_samples
+        from awt.material import PreparedImage
+        _core()
+        from adm_blender.core.png import _chunk
+
+        def encoded(values, color, transparent=None, interlace=False):
+            height, width, channels = values.shape
+            rows = []
+            bpp = channels * 2
+            layouts = ([(0, 0, 1, 1)] if not interlace else
+                       [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4),
+                        (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)])
+            for x0, y0, dx, dy in layouts:
+                pixels = values[y0::dy, x0::dx]
+                if not pixels.shape[0] or not pixels.shape[1]:
+                    continue
+                source = pixels.astype(">u2").view(np.uint8).reshape(pixels.shape[0], -1)
+                for y in range(len(source)):
+                    raw = source[y]
+                    previous = source[y - 1] if y else np.zeros_like(raw)
+                    filter_type = y % 5
+                    filtered = bytearray([filter_type])
+                    for x in range(len(raw)):
+                        left = int(raw[x - bpp]) if x >= bpp else 0
+                        up = int(previous[x])
+                        upper_left = int(previous[x - bpp]) if x >= bpp else 0
+                        p = left + up - upper_left
+                        distances = (abs(p - left), abs(p - up), abs(p - upper_left))
+                        paeth = (left, up, upper_left)[distances.index(min(distances))]
+                        predictor = (0, left, up, (left + up) // 2, paeth)[filter_type]
+                        filtered.append((int(raw[x]) - predictor) & 255)
+                    rows.append(bytes(filtered))
+            compressed = zlib.compress(b"".join(rows))
+            ihdr = struct.pack(">IIBBBBB", width, height, 16, color, 0, 0, int(interlace))
+            data = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"tEXt", b"key\x00value")
+            if transparent is not None:
+                data += _chunk(b"tRNS", struct.pack(">HHH", *transparent))
+            midpoint = len(compressed) // 2
+            data += (_chunk(b"IDAT", compressed[:midpoint]) + _chunk(b"IDAT", compressed[midpoint:])
+                     + _chunk(b"IEND", b""))
+            return PreparedImage(data, "image/png", "", width, height, "filtered")
+
+        for color, channels in ((2, 3), (4, 2), (6, 4)):
+            for height, width in ((1, 1), (2, 3), (9, 11)):
+                for interlace in (False, True):
+                    values = (np.arange(height * width * channels, dtype=np.uint16) * 991).reshape(
+                        height, width, channels)
+                    transparent = tuple(int(v) for v in values[-1, -1]) if color == 2 else None
+                    image = encoded(values, color, transparent, interlace)
+                    with Image.open(io.BytesIO(image.data)) as independent:
+                        rgba = np.asarray(independent.convert("RGBA"))
+                    if color == 4:
+                        expected_rgba = np.concatenate((np.repeat(values[..., :1], 3, axis=2),
+                                                        values[..., 1:2]), axis=2) >> 8
+                    elif color == 2:
+                        np.testing.assert_array_equal(rgba[..., :3], values >> 8)
+                        expected_rgba = None
+                    else:
+                        expected_rgba = values >> 8
+                    if expected_rgba is not None:
+                        np.testing.assert_array_equal(rgba, expected_rgba)
+                    for channel in range(4):
+                        with self.subTest(color=color, channel=channel, size=(width, height),
+                                          interlace=interlace):
+                            if color == 2 and channel == 3:
+                                expected = (~np.all(values == transparent, axis=2)).astype(np.float64)
+                            else:
+                                source_channel = (0 if channel < 3 else 1) if color == 4 else channel
+                                expected = values[..., source_channel].astype(np.float64) / 65535
+                            samples, uncertainty = _displacement_image_samples(image, channel)
+                            np.testing.assert_array_equal(samples, expected)
+                            self.assertEqual(uncertainty, 0)
+
+        valid = encoded(np.zeros((5, 4, 3), dtype=np.uint16), 2)
+        with patch("awt.adm_export.MAX_DISPLACEMENT_PNG_CHUNKS", 5):
+            _displacement_image_samples(valid, 0)
+        with patch("awt.adm_export.MAX_DISPLACEMENT_PNG_CHUNKS", 4):
+            with self.assertRaisesRegex(ValueError, "chunk count limit"):
+                _displacement_image_samples(valid, 0)
+        end = valid.data[-12:]
+        split = valid.data.index(b"IDAT") - 4
+        nonconsecutive = valid.data[:split] + _chunk(b"IDAT", b"") + _chunk(b"tEXt", b"x\x00y") \
+            + valid.data[split:-12] + end
+        bad = PreparedImage(nonconsecutive, "image/png", "", valid.width, valid.height, "bad")
+        with self.assertRaisesRegex(ValueError, "Nonconsecutive"):
+            _displacement_image_samples(bad, 0)
+
+        tile = self.manifest["tiles"][0]
+        path = os.path.join(self.manifest["_dir"], tile["lods"][0]["file"])
+        original, _faces = read_ply(path)
+        vertices = np.zeros(4, dtype=original.dtype)
+        width, height = tile["size_m"]
+        vertices["x"] = [0, width, width, 0]
+        vertices["y"] = [0, 0, height, height]
+        vertices["z"] = [0, 0, 0, 1]
+        vertices["s"] = vertices["x"] / width
+        vertices["t"] = vertices["y"] / height
+        vertices["nz"] = 1
+        vertices[weight_fields(vertices)[0]] = 255
+        write_ply(path, vertices, np.array([[0, 1, 2], [0, 2, 3]]))
+        tile["lods"][0]["used_surfaces"] = [0]
+        self.manifest["tiles"] = [tile]
+        texture = os.path.join(self.tmp.name, "filtered-alpha16.png")
+        png = encoded(np.zeros((5, 4, 2), dtype=np.uint16), 4, interlace=True).data
+        Path(texture).write_bytes(png)
+        self.material.displacement = MaterialDisplacementSettings(
+            enabled=True, path=texture, channel=3, reference_height=0,
+            scale_meters=0.2, max_displacement_meters=0.2)
+        settings = ExportSettings(out_dir=os.path.join(self.tmp.name, "filtered-safe"),
+                                  palette_conflict_policy="APPROXIMATE")
+        export_tiles(self.manifest, self.material, settings, "selected", [tile["id"]])
+        doc, _ = _read_adm(os.path.join(settings.out_dir, tile["id"] + ".adm"))
+        extension = doc["materials"][0]["extensions"]["ADM_material_displacement_v1"]
+        image = doc["images"][doc["textures"][extension["displacementTexture"]["index"]]["source"]]
+        self.assertEqual(extension["channel"], "A")
+        self.assertEqual(Path(settings.out_dir, image["uri"]).read_bytes(), png)
+        self.material.displacement.invert = True
+        settings.out_dir = os.path.join(self.tmp.name, "filtered-unsafe")
+        with self.assertRaisesRegex(ValueError, "displacement primary image mip 0: .*internal edge"):
+            export_tiles(self.manifest, self.material, settings, "selected", [tile["id"]])
+        self.assertFalse(list(Path(settings.out_dir).rglob("*.adm")))
+
+    def test_displacement_preflight_checks_fallback_before_writing_sidecars(self):
+        from awt.adm_export import PreparedTexture, _png_scalar_image
+        _core()
+        from adm_blender.core import gputex
+        from awt.material import PreparedImage
+        import hashlib
+
+        tile = self.manifest["tiles"][0]
+        path = os.path.join(self.manifest["_dir"], tile["lods"][0]["file"])
+        original, _faces = read_ply(path)
+        vertices = np.zeros(4, dtype=original.dtype)
+        width, height = tile["size_m"]
+        vertices["x"] = [0, width, width, 0]
+        vertices["y"] = [0, 0, height, height]
+        vertices["z"] = [0, 0, 0, 1]
+        vertices["s"] = vertices["x"] / width
+        vertices["t"] = vertices["y"] / height
+        vertices["nz"] = 1
+        vertices[weight_fields(vertices)[0]] = 255
+        write_ply(path, vertices, np.array([[0, 1, 2], [0, 2, 3]]))
+        self.manifest["tiles"] = [tile]
+        texture = os.path.join(self.tmp.name, "displacement.png")
+        Image.new("L", (2, 2), 255).save(texture)
+        values = np.full((2, 2), 32768, dtype=np.uint16)
+        data, _ = gputex.encode_scalar(values, gputex.MIME_DDS, "R16", mipmaps=True)
+        primary = PreparedImage(data, gputex.MIME_DDS, hashlib.sha256(data).hexdigest(), 2, 2, "primary")
+        fallback = _png_scalar_image(np.full((2, 2), 65535, dtype=np.uint16), "fallback")
+        prepared = PreparedTexture(primary, fallback)
+        self.material.displacement = MaterialDisplacementSettings(
+            enabled=True, path=texture, reference_height=32768 / 65535,
+            scale_meters=0.2, max_displacement_meters=0.2, subdivision_level=2)
+        prepare = prepare_adm_texture
+        def prepare_override(path, *args):
+            return prepared if path == texture else prepare(path, *args)
+        with patch("awt.adm_export.prepare_adm_texture", side_effect=prepare_override):
+            with self.assertRaisesRegex(ValueError, r"LOD 0, displacement fallback image mip 0: .*internal edge"):
+                export_tiles(self.manifest, self.material, self.settings, "selected", [tile["id"]])
+        payload = (gputex.encode_scalar_level(values, "R16")
+                   + gputex.encode_scalar_level(np.full((1, 1), 65535, dtype=np.uint16), "R16"))
+        mip_data = gputex._write_dds_data(payload, 2, 2, 2, "R16", False)
+        mip_primary = PreparedImage(mip_data, gputex.MIME_DDS, hashlib.sha256(mip_data).hexdigest(),
+                                    2, 2, "mips")
+        prepared = PreparedTexture(mip_primary, _png_scalar_image(values, "fallback"))
+        with patch("awt.adm_export.prepare_adm_texture", side_effect=prepare_override):
+            with self.assertRaisesRegex(ValueError, r"LOD 0, displacement primary image mip 1: .*internal edge"):
+                export_tiles(self.manifest, self.material, self.settings, "selected", [tile["id"]])
+        self.assertFalse(list(Path(self.settings.out_dir).rglob("*.adm")))
+        self.assertFalse(list(Path(self.settings.out_dir).rglob("*.dds")))
+
+    def test_displacement_rejects_unverified_runtime_mip_seams(self):
+        from awt.adm_export import PreparedTexture, _png_image
+
+        tile = self.manifest["tiles"][0]
+        path = os.path.join(self.manifest["_dir"], tile["lods"][0]["file"])
+        original, _faces = read_ply(path)
+        vertices = np.zeros(4, dtype=original.dtype)
+        width, height = tile["size_m"]
+        vertices["x"] = [0, width, width, 0]
+        vertices["y"] = [0, 0, height, height]
+        vertices["z"] = [0, 0, 0, 1]
+        vertices["s"] = 0.125
+        vertices["t"] = 0.875
+        vertices["nz"] = 1
+        vertices[weight_fields(vertices)[0]] = 255
+        write_ply(path, vertices, np.array([[0, 1, 2], [0, 2, 3]]))
+        tile["lods"][0]["used_surfaces"] = [0]
+        tile["lods"] = tile["lods"][:1]
+        self.manifest["tiles"] = [tile]
+        texture = os.path.join(self.tmp.name, "runtime-mip.png")
+        pixels = np.zeros((4, 4, 4), dtype=np.uint8)
+        pixels[..., 3] = 255
+        pixels[3, 3, 0] = 255
+        image = _png_image(pixels, "runtime-mip")
+        Path(texture).write_bytes(image.data)
+        self.material.displacement = MaterialDisplacementSettings(
+            enabled=True, path=texture, channel=0, reference_height=0,
+            scale_meters=0.2, max_displacement_meters=0.2, subdivision_level=2)
+        prepared = PreparedTexture(image, None)
+        prepare = prepare_adm_texture
+        def prepare_override(path, *args):
+            return prepared if path == texture else prepare(path, *args)
+        with patch("awt.adm_export.prepare_adm_texture", side_effect=prepare_override):
+            with self.assertRaisesRegex(ValueError, "runtime mip preflight: .*possible runtime-generated mip"):
+                export_tiles(self.manifest, self.material, self.settings, "selected", [tile["id"]])
+        self.assertFalse(list(Path(self.settings.out_dir).rglob("*.adm")))
+        self.assertFalse(list(Path(self.settings.out_dir).rglob("*.png")))
+        vertices["z"] = 0
+        write_ply(path, vertices, np.array([[0, 1, 2], [0, 2, 3]]))
+        with patch("awt.adm_export.prepare_adm_texture", side_effect=prepare_override):
+            result = export_tiles(self.manifest, self.material, self.settings, "selected", [tile["id"]])
+        self.assertEqual(result["written"], [tile["id"]])
+        vertices["s"][0] = np.nan
+        write_ply(path, vertices, np.array([[0, 1, 2], [0, 2, 3]]))
+        invalid_settings = ExportSettings(out_dir=os.path.join(self.tmp.name, "invalid-uv"),
+                                          palette_conflict_policy="APPROXIMATE")
+        with patch("awt.adm_export.prepare_adm_texture", side_effect=prepare_override):
+            with self.assertRaisesRegex(ValueError, "texture coordinates must be finite"):
+                export_tiles(self.manifest, self.material, invalid_settings, "selected", [tile["id"]])
+        self.assertFalse(list(Path(invalid_settings.out_dir).rglob("*.adm")))
+        self.assertFalse(list(Path(invalid_settings.out_dir).rglob("*.png")))
+
+    def test_displacement_preflight_cancellation_writes_no_sidecars(self):
+        from awt.adm_export import Cancelled, _displacement_image_samples
+
+        np.save(self.src, np.zeros((49, 65), dtype=np.float32))
+        build(self.params, self.material)
+        manifest = load_manifest(self.params.out_dir)
+        texture = os.path.join(self.tmp.name, "cancel-disp.png")
+        Image.new("L", (2, 2), 255).save(texture)
+        self.material.displacement = MaterialDisplacementSettings(enabled=True, path=texture)
+        cancelled = False
+
+        def decode_and_cancel(*args):
+            nonlocal cancelled
+            samples = _displacement_image_samples(*args)
+            cancelled = True
+            return samples
+
+        with patch("awt.adm_export._displacement_image_samples", side_effect=decode_and_cancel):
+            with self.assertRaises(Cancelled):
+                export_tiles(manifest, self.material, self.settings, "all", cancelled=lambda: cancelled)
+        self.assertFalse(list(Path(self.settings.out_dir).rglob("*.adm")))
+        self.assertFalse(list(Path(self.settings.out_dir).rglob("*.dds")))
+
+    def test_displacement_export_uses_selected_channel_and_inversion_on_uneven_tile(self):
+        tile = self.manifest["tiles"][0]
+        path = os.path.join(self.manifest["_dir"], tile["lods"][0]["file"])
+        original, _faces = read_ply(path)
+        vertices = np.zeros(4, dtype=original.dtype)
+        width, height = tile["size_m"]
+        vertices["x"] = [0, width, width, 0]
+        vertices["y"] = [0, 0, height, height]
+        vertices["z"] = [0, 0, 0, 1]
+        vertices["s"] = vertices["x"] / width
+        vertices["t"] = vertices["y"] / height
+        vertices["nz"] = 1
+        vertices[weight_fields(vertices)[0]] = 255
+        write_ply(path, vertices, np.array([[0, 1, 2], [0, 2, 3]]))
+        tile["lods"][0]["used_surfaces"] = [0]
+        self.manifest["tiles"] = [tile]
+        texture = os.path.join(self.tmp.name, "channels.png")
+        Image.new("RGBA", (2, 2), (0, 255, 0, 255)).save(texture)
+        self.material.displacement = MaterialDisplacementSettings(
+            enabled=True, path=texture, channel=1, invert=True, reference_height=0,
+            scale_meters=0.2, max_displacement_meters=0.2)
+        settings = ExportSettings(out_dir=os.path.join(self.tmp.name, "safe-uneven"), gpu_encoding="RGBA8",
+                                  palette_conflict_policy="APPROXIMATE")
+        export_tiles(self.manifest, self.material, settings, "selected", [tile["id"]])
+        doc, _chunks = _read_adm(os.path.join(settings.out_dir, tile["id"] + ".adm"))
+        extension = doc["materials"][0]["extensions"]["ADM_material_displacement_v1"]
+        self.assertEqual(extension["channel"], "G")
+        self.assertTrue(extension["invert"])
+        self.material.displacement.invert = False
+        rejected = ExportSettings(out_dir=os.path.join(self.tmp.name, "unsafe-uneven"), gpu_encoding="RGBA8",
+                                  palette_conflict_policy="APPROXIMATE")
+        with self.assertRaisesRegex(ValueError, "displacement primary image mip 0: .*internal edge"):
+            export_tiles(self.manifest, self.material, rejected, "selected", [tile["id"]])
+        self.assertFalse(list(Path(rejected.out_dir).rglob("*.dds")))
+
+    def test_displacement_preserves_png16_grayscale_transparency(self):
+        from awt.adm_export import _displacement_image_samples
+
+        _core()
+        tile = self.manifest["tiles"][0]
+        path = os.path.join(self.manifest["_dir"], tile["lods"][0]["file"])
+        original, _faces = read_ply(path)
+        vertices = np.zeros(4, dtype=original.dtype)
+        width, height = tile["size_m"]
+        vertices["x"] = [0, width, width, 0]
+        vertices["y"] = [0, 0, height, height]
+        vertices["z"] = [0, 0, 0, 1]
+        vertices["s"] = vertices["x"] / width
+        vertices["t"] = vertices["y"] / height
+        vertices["nz"] = 1
+        vertices[weight_fields(vertices)[0]] = 255
+        write_ply(path, vertices, np.array([[0, 1, 2], [0, 2, 3]]))
+        tile["lods"][0]["used_surfaces"] = [0]
+        self.manifest["tiles"] = [tile]
+        texture = os.path.join(self.tmp.name, "transparent16.png")
+        Image.fromarray(np.full((2, 2), 12345, dtype=np.uint16)).save(texture, transparency=12345)
+        source = Path(texture).read_bytes()
+        self.material.displacement = MaterialDisplacementSettings(
+            enabled=True, path=texture, channel=3, reference_height=0,
+            scale_meters=0.2, max_displacement_meters=0.2)
+        for encoding in ("AUTO", "RGBA8"):
+            with self.subTest(encoding=encoding):
+                prepared = prepare_adm_texture(texture, "data", gpu_encoding=encoding)
+                self.assertEqual(prepared.primary.data, source)
+                self.assertIsNone(prepared.fallback)
+                np.testing.assert_array_equal(_displacement_image_samples(prepared.primary, 3)[0], 0)
+                settings = ExportSettings(out_dir=os.path.join(self.tmp.name, f"alpha-{encoding}"),
+                                          gpu_encoding=encoding, palette_conflict_policy="APPROXIMATE")
+                export_tiles(self.manifest, self.material, settings, "selected", [tile["id"]])
+                doc, _ = _read_adm(os.path.join(settings.out_dir, tile["id"] + ".adm"))
+                extension = doc["materials"][0]["extensions"]["ADM_material_displacement_v1"]
+                self.assertEqual(extension["channel"], "A")
+                image = doc["images"][doc["textures"][extension["displacementTexture"]["index"]]["source"]]
+                self.assertEqual(Path(settings.out_dir, image["uri"]).read_bytes(), source)
+        scalar = prepare_adm_texture(texture, "data", gpu_encoding="R16", selected_channel=3)
+        self.assertEqual(scalar.primary.data, source)
+        self.assertFalse(scalar.channel_remapped)
+        mixed = os.path.join(self.tmp.name, "transparent16-mixed.png")
+        Image.fromarray(np.array([[12345, 60000]], dtype=np.uint16)).save(mixed, transparency=12345)
+        mixed_image = prepare_adm_texture(mixed, "data").primary
+        np.testing.assert_array_equal(_displacement_image_samples(mixed_image, 3)[0], [[0, 1]])
+        np.testing.assert_allclose(_displacement_image_samples(mixed_image, 1)[0],
+                                   [[12345 / 65535, 60000 / 65535]], atol=1e-12)
+
+    def test_displacement_export_checks_adjacent_tile_normals_and_shared_uvs(self):
+        source = os.path.join(self.tmp.name, "adjacent.npy")
+        height = np.zeros((33, 65), dtype=np.float32)
+        height[:, 33:] = np.arange(1, 33, dtype=np.float32) * 0.1
+        np.save(source, height)
+        params = BuildParams(input_path=source, out_dir=os.path.join(self.tmp.name, "adjacent-build"),
+                             tile_cells=32, max_errors_m=[0.1], spacing_m=1.0)
+        material = TerrainMaterial()
+        build(params, material)
+        manifest = load_manifest(params.out_dir)
+        texture = os.path.join(self.tmp.name, "displacement.png")
+        Image.new("L", (2, 2), 255).save(texture)
+        material.displacement = MaterialDisplacementSettings(enabled=True, path=texture)
+        settings = ExportSettings(out_dir=os.path.join(self.tmp.name, "adjacent-adm"),
+                                  palette_conflict_policy="APPROXIMATE")
+        with self.assertRaisesRegex(ValueError, "displacement boundaries differ"):
+            export_tiles(manifest, material, settings, "all")
+        self.assertFalse(any(name.endswith(".adm") for name in os.listdir(settings.out_dir)))
+
+        zero_texture = os.path.join(self.tmp.name, "zero-displacement.png")
+        Image.new("L", (2, 2), 0).save(zero_texture)
+        material.displacement.path = zero_texture
+        material.displacement.reference_height = 0
+        settings.gpu_encoding = "RGBA8"
+        result = export_tiles(manifest, material, settings, "all")
+        self.assertEqual(len(result["written"]), 2)
+
+        from awt.adm_export import PreparedTexture, _png_image
+        prepared = prepare_adm_texture(zero_texture, "data", gpu_encoding="RGBA8")
+        fallback = _png_image(np.full((2, 2, 4), 255, dtype=np.uint8), "unsafe")
+        unsafe_fallback = PreparedTexture(prepared.primary, fallback)
+        prepare = prepare_adm_texture
+        def prepare_override(path, *args):
+            return unsafe_fallback if path == zero_texture else prepare(path, *args)
+        safe_out_dir = settings.out_dir
+        settings.out_dir = os.path.join(self.tmp.name, "unsafe-fallback-boundary")
+        with patch("awt.adm_export.prepare_adm_texture", side_effect=prepare_override):
+            with self.assertRaisesRegex(ValueError, "displacement boundaries differ"):
+                export_tiles(manifest, material, settings, "all")
+        self.assertFalse(list(Path(settings.out_dir).rglob("*.adm")))
+        settings.out_dir = safe_out_dir
+        material.displacement.path = texture
+        material.displacement.invert = True
+        result = export_tiles(manifest, material, settings, "all")
+        self.assertEqual(len(result["written"]), 2)
+        material.displacement.invert = False
+        material.displacement.path = zero_texture
+
+        np.save(source, np.zeros_like(height))
+        build(params, material)
+        manifest = load_manifest(params.out_dir)
+        export_tiles(manifest, material, settings, "all")
+        for tile in manifest["tiles"]:
+            doc, chunks = _read_adm(os.path.join(settings.out_dir, tile["id"] + ".adm"))
+            for primitive, attrs, _faces in self._primitives(doc, chunks):
+                np.testing.assert_allclose(
+                    attrs["TEXCOORD_1"],
+                    attrs["TEXCOORD_0"] + [tile["ix"], -tile["iy"]])
+                self.assertEqual(
+                    doc["materials"][primitive["material"]]["extensions"]
+                    ["ADM_material_displacement_v1"]["displacementTexture"]["texCoord"], 1)
+        first_id = manifest["tiles"][0]["id"]
+        first_path = Path(settings.out_dir) / (first_id + ".adm")
+        previous = first_path.read_bytes()
+        material.displacement.scale_meters = 0.2
+        with self.assertRaisesRegex(ValueError, "changed adjacent tiles"):
+            export_tiles(manifest, material, settings, "selected", [first_id])
+        self.assertEqual(first_path.read_bytes(), previous)
+
+    def test_material_displacement_export_baked_validation_and_invalidation(self):
+        _buffers, constants, _container, validate = _core()
+        np.save(self.src, np.zeros((49, 65), dtype=np.float32))
+        build(self.params, self.material)
+        self.manifest = load_manifest(self.params.out_dir)
+        tile_id = self.manifest["tiles"][0]["id"]
+        disp_path = os.path.join(self.tmp.name, "disp.png")
+        Image.new("L", (8, 8), 180).save(disp_path)
+        material = TerrainMaterial.from_dict(self.material.to_dict(None), None)
+        material.displacement = MaterialDisplacementSettings(
+            enabled=True, path=disp_path, channel=0, invert=True,
+            scale_meters=0.25, reference_height=0.5, max_displacement_meters=0.15,
+            direction="GEOMETRIC_NORMAL", geometry_state="BASE",
+            subdivision_level=2, lod_policy="RECOMPUTE_EACH_LOD",
+        )
+        out_dir = os.path.join(self.tmp.name, "adm-disp-enabled")
+        settings = ExportSettings(out_dir=out_dir, palette_conflict_policy="APPROXIMATE")
+        result = export_tiles(self.manifest, material, settings, "selected", [tile_id])
+        self.assertTrue(any("runtime-generated mip levels is not verified" in warning for warning in result["warnings"]))
+        self.assertTrue(any("different mip levels even when their edge UVs match" in warning
+                            for warning in result["warnings"]))
+        doc = self._assert_adm_valid_allowing(
+            os.path.join(out_dir, tile_id + ".adm"), {constants.MATERIAL_DISPLACEMENT_EXT},
+        )
+        self.assertIn(constants.MATERIAL_DISPLACEMENT_EXT, doc["extensionsUsed"])
+        self.assertIn(constants.MATERIAL_DISPLACEMENT_EXT, doc["extensionsRequired"])
+        for mat in doc["materials"]:
+            ext = mat["extensions"][constants.MATERIAL_DISPLACEMENT_EXT]
+            self.assertEqual(ext["version"], "1.0.0")
+            self.assertTrue(ext["enabled"])
+            self.assertEqual(ext["displacementTexture"]["texCoord"], 1)
+            self.assertEqual(ext["channel"], "R")
+            self.assertTrue(ext["invert"])
+            self.assertEqual(ext["scaleMeters"], 0.25)
+            self.assertEqual(ext["referenceHeight"], 0.5)
+            self.assertEqual(ext["maxDisplacementMeters"], 0.15)
+            self.assertEqual(ext["direction"], "GEOMETRIC_NORMAL")
+            self.assertEqual(ext["geometryState"], "BASE")
+            self.assertEqual(ext["subdivisionLevel"], 2)
+            self.assertEqual(ext["lodPolicy"], "RECOMPUTE_EACH_LOD")
+        for mesh in doc["meshes"]:
+            for primitive in mesh["primitives"]:
+                self.assertIn("TEXCOORD_1", primitive["attributes"])
+        self.assertNotIn(tile_id, changed_tiles(self.manifest, material, settings))
+        material.displacement.scale_meters = 0.3
+        self.assertIn(tile_id, changed_tiles(self.manifest, material, settings))
+
+        # Baked displacement: enabled=False, in extensionsUsed ONLY (not extensionsRequired)
+        baked = TerrainMaterial.from_dict(self.material.to_dict(None), None)
+        baked.displacement = MaterialDisplacementSettings(
+            enabled=False, path=disp_path, geometry_state="DISPLACEMENT_BAKED",
+            scale_meters=0.2, max_displacement_meters=0.1,
+        )
+        baked_dir = os.path.join(self.tmp.name, "adm-disp-baked")
+        baked_settings = ExportSettings(out_dir=baked_dir, palette_conflict_policy="APPROXIMATE")
+        result = export_tiles(self.manifest, baked, baked_settings, "selected", [tile_id])
+        self.assertFalse(any("runtime-generated mip levels is not verified" in warning for warning in result["warnings"]))
+        baked_path = os.path.join(baked_dir, tile_id + ".adm")
+        report = validate.validate_adm_resolved(Path(baked_path).read_bytes(), baked_path)
+        self.assertTrue(report.ok, report.format())
+        self.assertIn(constants.MATERIAL_DISPLACEMENT_EXT, report.doc["extensionsUsed"])
+        self.assertNotIn(constants.MATERIAL_DISPLACEMENT_EXT, report.doc["extensionsRequired"])
+        self.assertFalse(report.doc["materials"][0]["extensions"][constants.MATERIAL_DISPLACEMENT_EXT]["enabled"])
+        self.assertEqual(
+            report.doc["materials"][0]["extensions"][constants.MATERIAL_DISPLACEMENT_EXT]["geometryState"],
+            "DISPLACEMENT_BAKED",
+        )
+
+        # Validation rejections
+        with self.assertRaises(ValueError):
+            MaterialDisplacementSettings(enabled=True, path=disp_path, geometry_state="DISPLACEMENT_BAKED").validate()
+        with self.assertRaises(ValueError):
+            MaterialDisplacementSettings(enabled=True, path=disp_path, scale_meters=0.1,
+                                         max_displacement_meters=0.2).validate()
+        with self.assertRaises(ValueError):
+            MaterialDisplacementSettings(enabled=True, path=disp_path, subdivision_level=9).validate()
+        with self.assertRaises(ValueError):
+            MaterialDisplacementSettings(enabled=True, path="").validate()
+
+    def test_material_distance_lod_export_advisory_validation_and_invalidation(self):
+        _buffers, constants, _container, _validate = _core()
+        tile_id = self.manifest["tiles"][0]["id"]
+        height_path = os.path.join(self.tmp.name, "dlod-height.png")
+        macro_path = os.path.join(self.tmp.name, "dlod-macro.png")
+        Image.new("L", (8, 8), 120).save(height_path)
+        Image.new("RGB", (8, 8), (120, 140, 100)).save(macro_path)
+        material = TerrainMaterial.from_dict(self.material.to_dict(None), None)
+        material.terrain_shader_version = "2.1.0"
+        material.parallax_mode = "PARALLAX_OCCLUSION"
+        for surface in material.surfaces:
+            surface.height_map = MapSlot(height_path, 0, False)
+            surface.parallax_scale = 0.04
+        material.macro_color = MacroColorSettings(path=macro_path)
+        material.parallax_self_shadow = ParallaxSelfShadowSettings(enabled=True)
+        material.distance_lod = MaterialDistanceLodSettings(
+            enabled=True,
+            bands=[
+                MaterialDistanceLodBand(0.0, 30.0, 5.0, ["POM", "SELF_SHADOW", "MACRO_COLOR"]),
+                MaterialDistanceLodBand(30.0, 120.0, 20.0, ["MACRO_COLOR"]),
+                MaterialDistanceLodBand(120.0, 1000.0, 0.0, ["NORMAL_MAPS"]),
+            ],
+        )
+        out_dir = os.path.join(self.tmp.name, "adm-dlod")
+        settings = ExportSettings(out_dir=out_dir, palette_conflict_policy="APPROXIMATE")
+        export_tiles(self.manifest, material, settings, "selected", [tile_id])
+        doc = self._assert_adm_valid_allowing(
+            os.path.join(out_dir, tile_id + ".adm"), {constants.PARALLAX_SELF_SHADOW_EXT},
+        )
+        self.assertIn(constants.MATERIAL_DISTANCE_LOD_EXT, doc["extensionsUsed"])
+        self.assertNotIn(constants.MATERIAL_DISTANCE_LOD_EXT, doc["extensionsRequired"])
+        for mat in doc["materials"]:
+            self.assertEqual(
+                mat["extensions"][constants.MATERIAL_DISTANCE_LOD_EXT],
+                {
+                    "version": "1.0.0",
+                    "bands": [
+                        {"startMeters": 0.0, "endMeters": 30.0, "transitionMeters": 5.0,
+                         "preferredFeatures": ["POM", "SELF_SHADOW", "MACRO_COLOR"]},
+                        {"startMeters": 30.0, "endMeters": 120.0, "transitionMeters": 20.0,
+                         "preferredFeatures": ["MACRO_COLOR"]},
+                        {"startMeters": 120.0, "endMeters": 1000.0, "transitionMeters": 0.0,
+                         "preferredFeatures": ["NORMAL_MAPS"]},
+                    ],
+                },
+            )
+        self.assertNotIn(tile_id, changed_tiles(self.manifest, material, settings))
+        material.distance_lod.bands[1].end_meters = 150.0
+        material.distance_lod.bands[2].start_meters = 150.0
+        self.assertIn(tile_id, changed_tiles(self.manifest, material, settings))
+
+        # Validation rejections
+        with self.assertRaises(ValueError):
+            MaterialDistanceLodSettings(enabled=True, bands=[
+                MaterialDistanceLodBand(5.0, 30.0, 5.0, ["NORMAL_MAPS"]),
+                MaterialDistanceLodBand(30.0, 100.0, 0.0, []),
+            ]).validate()
+        with self.assertRaises(ValueError):
+            MaterialDistanceLodSettings(enabled=True, bands=[
+                MaterialDistanceLodBand(0.0, 30.0, 5.0, ["NORMAL_MAPS"]),
+                MaterialDistanceLodBand(35.0, 100.0, 0.0, []),
+            ]).validate()
+        with self.assertRaises(ValueError):
+            MaterialDistanceLodSettings(enabled=True, bands=[
+                MaterialDistanceLodBand(0.0, 30.0, 0.0, ["NORMAL_MAPS"]),
+                MaterialDistanceLodBand(30.0, 100.0, 0.0, []),
+            ]).validate()
+        with self.assertRaises(ValueError):
+            MaterialDistanceLodSettings(enabled=True, bands=[
+                MaterialDistanceLodBand(0.0, 30.0, 5.0, ["UNKNOWN_FEATURE"]),
+                MaterialDistanceLodBand(30.0, 100.0, 0.0, []),
+            ]).validate()
+        bad = TerrainMaterial.from_dict(material.to_dict(None), None)
+        bad.distance_lod.bands[0].preferred_features = ["TRIPLANAR"]
+        with self.assertRaisesRegex(ValueError, "ADM_terrain_triplanar_v1"):
+            export_tiles(
+                self.manifest, bad,
+                ExportSettings(out_dir=os.path.join(self.tmp.name, "bad-dlod"), palette_conflict_policy="APPROXIMATE"),
+                "selected", [tile_id],
+            )
+
+    def test_advanced_material_extensions_preserve_physical_colliders(self):
+        _buffers, constants, _container, _validate = _core()
+        height_path = os.path.join(self.tmp.name, "coll-height.png")
+        disp_path = os.path.join(self.tmp.name, "coll-disp.png")
+        Image.new("L", (8, 8), 150).save(height_path)
+        Image.new("L", (8, 8), 110).save(disp_path)
+
+        base_material = TerrainMaterial()
+        phys_ground = PhysicalMaterial("Ground", 0.8, 0.1, "adm.phys.ground.v1")
+        phys_stone = PhysicalMaterial("Stone", 0.7, 0.2, "adm.phys.stone.v1")
+        base_material.physical_materials = [phys_ground, phys_stone]
+        for surface in base_material.surfaces:
+            surface.physical_material_id = phys_stone.id if surface.name == "rock" else phys_ground.id
+        planar_source = os.path.join(self.tmp.name, "planar-collision.npy")
+        xx, yy = np.meshgrid(np.arange(65, dtype=np.float32) / 128,
+                             np.arange(49, dtype=np.float32) / 256)
+        np.save(planar_source, (xx + yy).astype(np.float32))
+        col_params = BuildParams(
+            input_path=planar_source,
+            out_dir=os.path.join(self.tmp.name, "tiles-adv-coll"),
+            spacing_m=self.params.spacing_m,
+            height_min_m=self.params.height_min_m,
+            height_max_m=self.params.height_max_m,
+            tile_cells=self.params.tile_cells,
+            max_errors_m=list(self.params.max_errors_m),
+            threads=1,
+            collision_max_error_m=1.0,
+        )
+        build(col_params, base_material)
+        col_manifest = load_manifest(col_params.out_dir)
+        tile_id = col_manifest["tiles"][0]["id"]
+
+        baseline_dir = os.path.join(self.tmp.name, "adm-coll-base")
+        export_tiles(col_manifest, base_material,
+                     ExportSettings(out_dir=baseline_dir, palette_conflict_policy="APPROXIMATE"),
+                     "selected", [tile_id])
+        base_doc, base_chunks = _read_adm(os.path.join(baseline_dir, tile_id + ".adm"))
+
+        ext_material = TerrainMaterial.from_dict(base_material.to_dict(None), None)
+        ext_material.terrain_shader_version = "2.1.0"
+        ext_material.parallax_mode = "PARALLAX_OCCLUSION"
+        for surface in ext_material.surfaces:
+            surface.height_map = MapSlot(height_path, 0, False)
+            surface.parallax_scale = 0.05
+        ext_material.parallax_self_shadow = ParallaxSelfShadowSettings(enabled=True)
+        ext_material.displacement = MaterialDisplacementSettings(
+            enabled=True, path=disp_path, scale_meters=0.2, max_displacement_meters=0.1, subdivision_level=2,
+        )
+        ext_material.distance_lod = MaterialDistanceLodSettings(
+            enabled=True,
+            bands=[
+                MaterialDistanceLodBand(0.0, 40.0, 10.0, ["POM", "SELF_SHADOW"]),
+                MaterialDistanceLodBand(40.0, 200.0, 0.0, ["NORMAL_MAPS"]),
+            ],
+        )
+        ext_dir = os.path.join(self.tmp.name, "adm-coll-ext")
+        export_tiles(col_manifest, ext_material,
+                     ExportSettings(out_dir=ext_dir, palette_conflict_policy="APPROXIMATE"),
+                     "selected", [tile_id])
+        ext_path = os.path.join(ext_dir, tile_id + ".adm")
+        self._assert_adm_valid_allowing(
+            ext_path, {constants.PARALLAX_SELF_SHADOW_EXT, constants.MATERIAL_DISPLACEMENT_EXT},
+        )
+        ext_doc, ext_chunks = _read_adm(ext_path)
+
+        self.assertEqual(base_doc["colliders"], ext_doc["colliders"])
+        self.assertEqual(base_doc["physicalMaterials"], ext_doc["physicalMaterials"])
+        base_col_mesh = base_doc["meshes"][base_doc["colliders"][0]["mesh"]]
+        ext_col_mesh = ext_doc["meshes"][ext_doc["colliders"][0]["mesh"]]
+        self.assertEqual(len(base_col_mesh["primitives"]), len(ext_col_mesh["primitives"]))
+        for bp, ep in zip(base_col_mesh["primitives"], ext_col_mesh["primitives"]):
+            self.assertEqual(bp.get("extensions"), ep.get("extensions"))
+            np.testing.assert_array_equal(
+                _accessor(base_doc, base_chunks, bp["attributes"]["POSITION"]),
+                _accessor(ext_doc, ext_chunks, ep["attributes"]["POSITION"]),
+            )
+            np.testing.assert_array_equal(
+                _accessor(base_doc, base_chunks, bp["indices"]),
+                _accessor(ext_doc, ext_chunks, ep["indices"]),
+            )
+
+    def test_zstd_chunk_codec_export_round_trip_and_cli(self):
+        from awt.cli import main as cli_main
+
+        _buffers, constants, container, validate = _core()
+        self.assertTrue(container.has_zstd())
+        tile_id = self.manifest["tiles"][0]["id"]
+
+        raw_dir = os.path.join(self.tmp.name, "adm-raw")
+        raw_settings = ExportSettings(out_dir=raw_dir, palette_conflict_policy="APPROXIMATE", chunk_codec="RAW")
+        export_tiles(self.manifest, self.material, raw_settings, "selected", [tile_id])
+        raw_bytes = Path(os.path.join(raw_dir, tile_id + ".adm")).read_bytes()
+        raw_doc, raw_chunks = container.read_container(raw_bytes, constants.ADM_MAGIC)[:2]
+        self.assertTrue(all(entry.codec == container.CODEC_RAW for entry in raw_chunks.entries.values()))
+
+        # Switching codec to ZSTD invalidates changed_tiles
+        zstd_settings = ExportSettings(out_dir=raw_dir, palette_conflict_policy="APPROXIMATE", chunk_codec="ZSTD")
+        self.assertIn(tile_id, changed_tiles(self.manifest, self.material, zstd_settings))
+
+        zstd_dir = os.path.join(self.tmp.name, "adm-zstd")
+        zstd_out_settings = ExportSettings(out_dir=zstd_dir, palette_conflict_policy="APPROXIMATE", chunk_codec="ZSTD")
+        export_tiles(self.manifest, self.material, zstd_out_settings, "selected", [tile_id])
+        zstd_path = os.path.join(zstd_dir, tile_id + ".adm")
+        zstd_bytes = Path(zstd_path).read_bytes()
+        report = validate.validate_adm_resolved(zstd_bytes, zstd_path)
+        self.assertTrue(report.ok, report.format())
+        zstd_doc, zstd_chunks = container.read_container(zstd_bytes, constants.ADM_MAGIC)[:2]
+        self.assertTrue(all(entry.codec == container.CODEC_ZSTD for entry in zstd_chunks.entries.values()))
+        self.assertLess(len(zstd_bytes), len(raw_bytes))
+        self.assertEqual(raw_doc, zstd_doc)
+        self.assertEqual(set(raw_chunks.keys()), set(zstd_chunks.keys()))
+        for cid in raw_chunks:
+            self.assertEqual(raw_chunks[cid], zstd_chunks[cid])
+
+        # CLI --chunk-codec ZSTD option
+        project_path = os.path.join(self.tmp.name, "cli-zstd.awtp")
+        cli_out = os.path.join(self.tmp.name, "adm-cli-zstd")
+        project = Project(self.params, self.material,
+                          ExportSettings(out_dir=cli_out, palette_conflict_policy="APPROXIMATE"),
+                          path=project_path)
+        project.save()
+        rc = cli_main(["export", project_path, "--tiles", tile_id, "--chunk-codec", "ZSTD"])
+        self.assertEqual(rc, 0)
+        cli_bytes = Path(os.path.join(cli_out, tile_id + ".adm")).read_bytes()
+        cli_chunks = container.read_container(cli_bytes, constants.ADM_MAGIC)[1]
+        self.assertTrue(all(entry.codec == container.CODEC_ZSTD for entry in cli_chunks.entries.values()))
+
+    def test_project_v21_advanced_material_extensions_and_chunk_codec_round_trip(self):
+        project_dir = os.path.join(self.tmp.name, "proj-v21")
+        os.makedirs(project_dir, exist_ok=True)
+        disp_path = os.path.join(project_dir, "textures", "disp.png")
+        os.makedirs(os.path.dirname(disp_path), exist_ok=True)
+        Image.new("L", (8, 8), 128).save(disp_path)
+
+        project_path = os.path.join(project_dir, "world.awtp")
+        material = TerrainMaterial.from_dict(self.material.to_dict(None), None)
+        material.parallax_self_shadow = ParallaxSelfShadowSettings(
+            enabled=True, strength=0.65, bias=0.003, minimum_light_z=0.12, min_steps=4, max_steps=16,
+        )
+        material.displacement = MaterialDisplacementSettings(
+            enabled=True, path=disp_path, channel=1, invert=True,
+            scale_meters=0.3, reference_height=0.4, max_displacement_meters=0.2, subdivision_level=3,
+        )
+        material.distance_lod = MaterialDistanceLodSettings(
+            enabled=True,
+            bands=[
+                MaterialDistanceLodBand(0.0, 25.0, 5.0, ["POM", "SELF_SHADOW"]),
+                MaterialDistanceLodBand(25.0, 100.0, 0.0, ["NORMAL_MAPS"]),
+            ],
+        )
+        export = ExportSettings(out_dir=os.path.join(project_dir, "adm"), chunk_codec="ZSTD")
+        project = Project(self.params, material, export, path=project_path)
+        project.save()
+
+        with open(project_path, encoding="utf-8") as handle:
+            payload = json.load(handle)
+        self.assertEqual(payload["format_version"], PROJECT_VERSION)
+        self.assertEqual(payload["material"]["displacement"]["path"], "textures/disp.png")
+        self.assertEqual(payload["export"]["chunk_codec"], "ZSTD")
+
+        loaded = load_project(project_path)
+        self.assertEqual(loaded.material.parallax_self_shadow, material.parallax_self_shadow)
+        self.assertEqual(loaded.material.displacement, material.displacement)
+        self.assertEqual(loaded.material.distance_lod, material.distance_lod)
+        self.assertEqual(loaded.export.chunk_codec, "ZSTD")
+
+        # Existing v5 reference project loads cleanly with defaults
+        ref_path = os.path.join(
+            os.path.dirname(os.path.dirname(__file__)), "reference_project", "advanced_reference.awtp"
+        )
+        ref = load_project(ref_path)
+        self.assertEqual(ref.material.parallax_self_shadow, ParallaxSelfShadowSettings())
+        self.assertEqual(ref.material.displacement, MaterialDisplacementSettings())
+        self.assertEqual(ref.material.distance_lod, MaterialDistanceLodSettings())
+        self.assertEqual(ref.export.chunk_codec, "RAW")
 
 
 if __name__ == "__main__":

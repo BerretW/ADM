@@ -176,6 +176,49 @@ def _install_view_position(shader, asset_position=False, asset_position_attribut
         "//VTK::PositionVC::Impl", True, implementation, False)
 
 
+def _observe_self_shadow_shader(mapper, on_change=None):
+    from vtkmodules.util.misc import calldata_type
+    from vtkmodules.vtkCommonCore import VTK_OBJECT, vtkCommand
+
+    status = {"checked": False, "applied": False}
+
+    def begin(_caller, _event):
+        if status["checked"]:
+            status["checked"] = False
+            if on_change is not None:
+                on_change(status)
+
+    @calldata_type(VTK_OBJECT)
+    def check(_caller, _event, program=None):
+        fragment = program.GetFragmentShader() if program is not None else None
+        source = (fragment.GetSource() or "") if fragment is not None else ""
+        applied = bool(
+            program is not None and program.GetCompiled() and "Lo += admWeight" in source
+            and "Lo += radiance * (diffuse + specular) * NdV;" not in source
+            and "Lo += radiance * (diffuse + specular) * NdL;" not in source
+        )
+        changed = not status["checked"] or status["applied"] != applied
+        status.update(checked=True, applied=applied)
+        if changed and on_change is not None:
+            on_change(status)
+
+    mapper.AddObserver(vtkCommand.StartEvent, begin)
+    mapper.AddObserver(vtkCommand.UpdateShaderEvent, check)
+    return status
+
+
+def unsupported_material_preview_effects(material):
+    """Return enabled material effects that the VTK preview does not render."""
+    effects = []
+    if material.parallax_self_shadow.enabled:
+        effects.append("parallax self-shadow")
+    if material.displacement.enabled:
+        effects.append("material displacement")
+    if material.distance_lod.enabled:
+        effects.append("material distance LOD")
+    return effects
+
+
 def install_parallax(actor, pv, surface, material):
     """Apply a per-fragment, view-dependent parallax effect to a single PBR surface."""
     if material.parallax_mode == "NONE" or not surface.height_map.path or surface.parallax_scale == 0:
@@ -377,15 +420,15 @@ vec3 admScaleTangentNormal(vec3 normal, float strength) {
 
 
 _LAYER_FUNCTIONS = """
-vec2 admLayerOffset(sampler2D heightTex, vec2 uv, vec2 dx, vec2 dy,
-                    vec3 view, float scale, float heightScale, float heightBias,
-                    int mode, int minSteps, int maxSteps) {
-    if (mode == 0 || !gl_FrontFacing || view.z <= 0.0 || scale <= 0.0) return vec2(0.0);
+vec3 admLayerHit(sampler2D heightTex, vec2 uv, vec2 dx, vec2 dy,
+                 vec3 view, float scale, float heightScale, float heightBias,
+                 int mode, int minSteps, int maxSteps) {
+    if (mode == 0 || !gl_FrontFacing || view.z <= 0.0 || scale <= 0.0) return vec3(0.0, 0.0, -1.0);
     vec2 ray = -view.xy / max(view.z, 0.1) * scale;
     float h = clamp(textureGrad(heightTex, uv, dx, dy).r * heightScale + heightBias, 0.0, 1.0);
     if (mode == 1) {
         vec2 offset = ray * (h - 0.5);
-        return offset * min(1.0, scale / max(length(offset), 1e-12));
+        return vec3(offset * min(1.0, scale / max(length(offset), 1e-12)), -1.0);
     }
     ray *= min(1.0, scale / max(length(ray), 1e-12));
     int count = int(round(float(minSteps) + float(maxSteps - minSteps) * (1.0 - clamp(view.z, 0.0, 1.0))));
@@ -397,12 +440,36 @@ vec2 admLayerOffset(sampler2D heightTex, vec2 uv, vec2 dx, vec2 dy,
         h = clamp(textureGrad(heightTex, uv + ray * depth, dx, dy).r * heightScale + heightBias, 0.0, 1.0);
         float delta = depth - (1.0 - h);
         if (delta >= 0.0) {
-            return ray * mix(previousDepth, depth, clamp(-previousDelta / (delta - previousDelta), 0.0, 1.0));
+            float hitDepth = mix(previousDepth, depth, clamp(-previousDelta / (delta - previousDelta), 0.0, 1.0));
+            return vec3(ray * hitDepth, hitDepth);
         }
         previousDepth = depth;
         previousDelta = delta;
     }
-    return vec2(0.0);
+    return vec3(0.0, 0.0, -1.0);
+}
+vec2 admLayerOffset(sampler2D heightTex, vec2 uv, vec2 dx, vec2 dy,
+                    vec3 view, float scale, float heightScale, float heightBias,
+                    int mode, int minSteps, int maxSteps) {
+    return admLayerHit(heightTex, uv, dx, dy, view, scale, heightScale, heightBias,
+                       mode, minSteps, maxSteps).xy;
+}
+float admSelfShadow(sampler2D heightTex, vec2 uv, vec2 dx, vec2 dy, float hitDepth,
+                    vec3 light, float scale, float heightScale, float heightBias,
+                    float shadowStrength, float bias, float minimumLightZ,
+                    int minSteps, int maxSteps) {
+    if (hitDepth <= 0.0 || light.z <= 0.0 || scale <= 0.0 || shadowStrength <= 0.0) return 1.0;
+    int count = int(floor(float(minSteps) + float(maxSteps - minSteps) *
+                          (1.0 - min(light.z, 1.0)) + 0.5));
+    vec2 ray = light.xy / max(light.z, minimumLightZ) * scale;
+    ray *= min(1.0, scale / max(length(ray), 1e-12));
+    for (int i = 1; i <= 256; ++i) {
+        if (i > count) break;
+        float rise = hitDepth * float(i) / float(count);
+        float h = clamp(textureGrad(heightTex, uv + ray * rise, dx, dy).r * heightScale + heightBias, 0.0, 1.0);
+        if (hitDepth - rise > 1.0 - h + bias) return 1.0 - shadowStrength;
+    }
+    return 1.0;
 }
 """
 
@@ -479,7 +546,7 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
                             stochastic_seed=None, stochastic_cell_size=1.0,
                             stochastic_offset_strength=0.65, stochastic_blend_sharpness=2.0,
                             stochastic_variation_strength=1.0, stochastic_tile_size_m=None,
-                            triplanar_tile_size_m=None):
+                            triplanar_tile_size_m=None, shadow_status_changed=None):
     """Bind independent layer textures and evaluate the material at each fragment."""
     if material.parallax_mode not in ("NONE", "PARALLAX", "PARALLAX_OCCLUSION"):
         raise ValueError(f"Unsupported layered parallax mode: {material.parallax_mode}")
@@ -503,6 +570,10 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
     anti_tiling = anti_tiling_seed is not None
     stochastic = stochastic_seed is not None
     triplanar = material.triplanar.enabled
+    self_shadow = (material.parallax_self_shadow.enabled and material.parallax_mode == "PARALLAX_OCCLUSION"
+                   and not (anti_tiling or stochastic or triplanar) and diagnostic is None)
+    if self_shadow:
+        material.parallax_self_shadow.validate()
     if sum((anti_tiling, stochastic, triplanar)) > 1:
         raise ValueError(
             "Anti-tiling, stochastic sampling, and triplanar cannot be combined in the terrain preview")
@@ -801,6 +872,7 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
 
     total = sum(weights)
     mode = {"NONE": 0, "PARALLAX": 1, "PARALLAX_OCCLUSION": 2}[material.parallax_mode]
+    shadow_height_textures = []
     def triplanar_sample(name, component, index):
         samples = []
         for axis, channel in zip("XYZ", "xyz"):
@@ -870,6 +942,9 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
                       f"float admBaseWeight{i} = admWeight{i};",
                       f"vec2 admOffset{i} = vec2(0.0);"]
         scalar_bindings = scalar_maps(surface, i)
+        if self_shadow:
+            lines.append(f"float admShadowDepth{i} = -1.0;")
+            shadow_height_textures.append(scalar_bindings["Height"][0] if surface.height_map.path else None)
         anti_taps = None
         stochastic_taps = None
         if stochastic:
@@ -956,10 +1031,16 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
                             f"{tap}.uv += {offset};",
                         ]
             elif not triplanar:
-                lines.append(f"admOffset{i} = admLayerOffset({name}, admUV{i}, admDX{i}, admDY{i}, admView, "
+                arguments = (f"{name}, admUV{i}, admDX{i}, admDY{i}, admView, "
                              f"{number(surface.parallax_scale)}, {number(surface.height_scale)}, "
                              f"{number(surface.height_bias)}, {mode}, {material.parallax_min_steps}, "
-                             f"{material.parallax_max_steps});")
+                             f"{material.parallax_max_steps}")
+                if self_shadow:
+                    lines += [f"vec3 admShadowHit{i} = admLayerHit({arguments});",
+                              f"admOffset{i} = admShadowHit{i}.xy;",
+                              f"admShadowDepth{i} = admShadowHit{i}.z;"]
+                else:
+                    lines.append(f"admOffset{i} = admLayerOffset({arguments});")
             if not anti_tiling and not stochastic and not triplanar:
                 lines.append(f"admUV{i} += admOffset{i};")
             height_sample = (f"admStochasticSampleTaps({name}, {', '.join(stochastic_taps)}, "
@@ -1317,3 +1398,46 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
         expressions["emissiveTex"] = f"vec4({color}, 1.0)"
     for name, expr in expressions.items():
         shader.AddFragmentShaderReplacement(f"texture({name}, tcoordVCVSOutput)", False, expr, True)
+    if self_shadow:
+        shadow = material.parallax_self_shadow
+
+        def direct_light(light):
+            output = ["{", f"vec3 admLight = normalize({light});",
+                      "vec3 admLightTS = normalize(vec3(dot(admLight, admBaseT), "
+                      "dot(admLight, admBaseB), dot(admLight, admBaseN)));"]
+            for i, surface in enumerate(surfaces):
+                name = shadow_height_textures[i]
+                visibility = (f"admSelfShadow({name}, admUV{i}, admDX{i}, admDY{i}, admShadowDepth{i}, "
+                              f"admLightTS, {number(surface.parallax_scale)}, {number(surface.height_scale)}, "
+                              f"{number(surface.height_bias)}, {number(shadow.strength)}, {number(shadow.bias)}, "
+                              f"{number(shadow.minimum_light_z)}, {shadow.min_steps}, {shadow.max_steps})"
+                              if name else "1.0")
+                output += [
+                    "{",
+                    f"vec3 admN = normalize(admBaseT * admNormal{i}.x + admBaseB * admNormal{i}.y "
+                    f"+ admBaseN * admNormal{i}.z);",
+                    "vec3 admH = normalize(V + admLight);",
+                    "float admNV = clamp(dot(admN, V), 1e-5, 1.0);",
+                    "float admNL = clamp(dot(admN, admLight), 1e-5, 1.0);",
+                    "float admNH = clamp(dot(admN, admH), 1e-5, 1.0);",
+                    "float admHL = clamp(dot(admH, admLight), 1e-5, 1.0);",
+                    f"vec3 admColor = admAlbedo{i} * diffuseColor;",
+                    f"float admMetal = admMetallic{i} * metallicUniform;",
+                    f"float admRough = admRoughness{i} * roughnessUniform;",
+                    "vec3 admF0 = mix(vec3(baseF0Uniform), admColor, admMetal);",
+                    "float admF90Scalar = clamp(dot(admF0, vec3(50.0 * 0.33)), 0.0, 1.0);",
+                    "vec3 admF90 = mix(vec3(admF90Scalar), edgeTintUniform, admMetal);",
+                    "vec3 admF;",
+                    "vec3 admSpec = SpecularIsotropic(admNV, admNL, admNH, admHL, admRough, "
+                    "admF0, admF90, admF);",
+                    "vec3 admDiffuse = (1.0 - admMetal) * (1.0 - admF) * DiffuseLambert(admColor);",
+                    f"Lo += admWeight{i} * {visibility} * radiance * (admDiffuse + admSpec) * admNL;",
+                    "}",
+                ]
+            return "\n".join(output + ["}"])
+
+        shader.AddFragmentShaderReplacement(
+            "Lo += radiance * (diffuse + specular) * NdV;", False, direct_light("V"), True)
+        shader.AddFragmentShaderReplacement(
+            "Lo += radiance * (diffuse + specular) * NdL;", False, direct_light("L"), True)
+        return _observe_self_shadow_shader(actor.mapper, shadow_status_changed)

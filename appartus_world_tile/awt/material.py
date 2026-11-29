@@ -52,6 +52,10 @@ TERRAIN_SHADER_FIELDS = frozenset({
     "version", "height_blend_enabled", "height_blend_transition", "height_blend_strength",
     "parallax_mode", "parallax_min_steps", "parallax_max_steps",
 })
+MATERIAL_DISTANCE_LOD_FEATURES = (
+    "HEIGHT_BLEND", "NORMAL_MAPS", "PARALLAX", "POM", "SELF_SHADOW",
+    "DETAIL_MAPS", "MACRO_COLOR", "MACRO_NORMAL", "ANTI_TILING", "TRIPLANAR",
+)
 
 
 @dataclass
@@ -65,7 +69,7 @@ class MapSlot:
 
 @dataclass
 class TerrainAntiTilingSettings:
-    """Preview-only deterministic anti-tiling controls for layer texture maps."""
+    """Deterministic four-sample anti-tiling controls for layer texture maps."""
 
     enabled: bool = False
     seed: int = 0
@@ -98,7 +102,7 @@ class TerrainAntiTilingSettings:
 
 @dataclass
 class TerrainStochasticSettings:
-    """Preview-only stochastic texture sampling controls."""
+    """Deterministic four-tap stochastic texture sampling controls."""
 
     enabled: bool = False
     seed: int = 0
@@ -194,6 +198,267 @@ class TerrainTriplanarSettings:
             scale=data.get("scale", 1.0),
             blend_power=data.get("blend_power", 4),
             offset=data.get("offset", [0.0, 0.0]),
+        )
+        result.validate()
+        return result
+
+
+@dataclass
+class ParallaxSelfShadowSettings:
+    """Bounded height-field self-shadowing controls for POM materials (ADM_parallax_self_shadow_v1)."""
+
+    enabled: bool = False
+    strength: float = 0.75
+    bias: float = 0.002
+    minimum_light_z: float = 0.1
+    min_steps: int = 8
+    max_steps: int = 32
+
+    def validate(self) -> None:
+        if type(self.enabled) is not bool:
+            raise ValueError("Parallax self-shadow enabled must be a boolean")
+        if (isinstance(self.strength, bool) or not isinstance(self.strength, (int, float))
+                or not math.isfinite(self.strength) or not 0.0 <= self.strength <= 1.0):
+            raise ValueError("Parallax self-shadow strength must be finite and in [0,1]")
+        if (isinstance(self.bias, bool) or not isinstance(self.bias, (int, float))
+                or not math.isfinite(self.bias) or not 0.0 <= self.bias <= 0.1):
+            raise ValueError("Parallax self-shadow bias must be finite and in [0,0.1]")
+        if (isinstance(self.minimum_light_z, bool) or not isinstance(self.minimum_light_z, (int, float))
+                or not math.isfinite(self.minimum_light_z) or not 0.0 < self.minimum_light_z <= 1.0):
+            raise ValueError("Parallax self-shadow minimumLightZ must be finite and in (0,1]")
+        if (type(self.min_steps) is not int or type(self.max_steps) is not int
+                or not 1 <= self.min_steps <= self.max_steps <= 256):
+            raise ValueError("Parallax self-shadow steps must satisfy 1 <= min_steps <= max_steps <= 256")
+
+    def to_dict(self) -> dict:
+        return {
+            "enabled": self.enabled,
+            "strength": self.strength,
+            "bias": self.bias,
+            "minimum_light_z": self.minimum_light_z,
+            "min_steps": self.min_steps,
+            "max_steps": self.max_steps,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "ParallaxSelfShadowSettings":
+        if not isinstance(data, dict):
+            raise ValueError("Parallax self-shadow settings must be an object")
+        result = cls(
+            enabled=data.get("enabled", False),
+            strength=data.get("strength", 0.75),
+            bias=data.get("bias", 0.002),
+            minimum_light_z=data.get("minimum_light_z", 0.1),
+            min_steps=data.get("min_steps", 8),
+            max_steps=data.get("max_steps", 32),
+        )
+        result.validate()
+        return result
+
+
+@dataclass
+class MaterialDisplacementSettings:
+    """Bounded geometric displacement controls (ADM_material_displacement_v1)."""
+
+    enabled: bool = False
+    path: str = ""
+    channel: int = 0  # 0..3 = R, G, B, A
+    invert: bool = False
+    scale_meters: float = 0.1
+    reference_height: float = 0.5
+    max_displacement_meters: float = 0.1
+    direction: str = "GEOMETRIC_NORMAL"
+    geometry_state: str = "BASE"
+    subdivision_level: int = 0
+    lod_policy: str = "RECOMPUTE_EACH_LOD"
+
+    @property
+    def active(self) -> bool:
+        """True when ADM_material_displacement_v1 should be emitted on exported materials."""
+        return self.enabled or (self.geometry_state == "DISPLACEMENT_BAKED" and bool(self.path))
+
+    def validate_settings(self) -> None:
+        if type(self.enabled) is not bool:
+            raise ValueError("Material displacement enabled must be a boolean")
+        if not isinstance(self.path, str):
+            raise ValueError("Material displacement path must be a string")
+        if type(self.channel) is not int or self.channel not in (0, 1, 2, 3):
+            raise ValueError("Material displacement channel must be R, G, B or A (0..3)")
+        if type(self.invert) is not bool:
+            raise ValueError("Material displacement invert must be a boolean")
+        if (isinstance(self.scale_meters, bool) or not isinstance(self.scale_meters, (int, float))
+                or not math.isfinite(self.scale_meters) or not 0.0 <= self.scale_meters <= 1000.0):
+            raise ValueError("Material displacement scale_meters must be finite and in [0,1000]")
+        if (isinstance(self.reference_height, bool) or not isinstance(self.reference_height, (int, float))
+                or not math.isfinite(self.reference_height) or not 0.0 <= self.reference_height <= 1.0):
+            raise ValueError("Material displacement reference_height must be finite and in [0,1]")
+        if (isinstance(self.max_displacement_meters, bool)
+                or not isinstance(self.max_displacement_meters, (int, float))
+                or not math.isfinite(self.max_displacement_meters)
+                or not 0.0 <= self.max_displacement_meters <= 1000.0):
+            raise ValueError("Material displacement max_displacement_meters must be finite and in [0,1000]")
+        if self.max_displacement_meters > self.scale_meters:
+            raise ValueError("Material displacement max_displacement_meters must not exceed scale_meters")
+        if self.direction != "GEOMETRIC_NORMAL":
+            raise ValueError("Material displacement direction must be GEOMETRIC_NORMAL")
+        if self.geometry_state not in ("BASE", "DISPLACEMENT_BAKED"):
+            raise ValueError("Material displacement geometry_state must be BASE or DISPLACEMENT_BAKED")
+        if self.geometry_state == "DISPLACEMENT_BAKED" and self.enabled:
+            raise ValueError("Material displacement must be disabled when geometry_state is DISPLACEMENT_BAKED")
+        if type(self.subdivision_level) is not int or not 0 <= self.subdivision_level <= 8:
+            raise ValueError("Material displacement subdivision_level must be an integer in [0,8]")
+        if self.lod_policy != "RECOMPUTE_EACH_LOD":
+            raise ValueError("Material displacement lod_policy must be RECOMPUTE_EACH_LOD")
+
+    def validate(self) -> None:
+        self.validate_settings()
+        if self.enabled and not self.path:
+            raise ValueError("Material displacement requires a displacement texture path")
+        if self.path and not os.path.isfile(self.path):
+            raise ValueError(f"Material displacement texture not found: {self.path}")
+
+    def to_dict(self, base_dir: str | None) -> dict:
+        path = self.path
+        if path and base_dir is not None:
+            try:
+                path = os.path.relpath(path, base_dir).replace("\\", "/")
+            except ValueError:
+                pass
+        return {
+            "enabled": self.enabled,
+            "path": path,
+            "channel": self.channel,
+            "invert": self.invert,
+            "scale_meters": self.scale_meters,
+            "reference_height": self.reference_height,
+            "max_displacement_meters": self.max_displacement_meters,
+            "direction": self.direction,
+            "geometry_state": self.geometry_state,
+            "subdivision_level": self.subdivision_level,
+            "lod_policy": self.lod_policy,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict, base_dir: str | None) -> "MaterialDisplacementSettings":
+        if not isinstance(data, dict):
+            raise ValueError("Material displacement settings must be an object")
+        path = data.get("path", "")
+        if not isinstance(path, str):
+            raise ValueError("Material displacement path must be a string")
+        if path and base_dir is not None and not os.path.isabs(path):
+            path = os.path.normpath(os.path.join(base_dir, path))
+        result = cls(
+            enabled=data.get("enabled", False),
+            path=path,
+            channel=data.get("channel", 0),
+            invert=data.get("invert", False),
+            scale_meters=data.get("scale_meters", 0.1),
+            reference_height=data.get("reference_height", 0.5),
+            max_displacement_meters=data.get("max_displacement_meters", 0.1),
+            direction=data.get("direction", "GEOMETRIC_NORMAL"),
+            geometry_state=data.get("geometry_state", "BASE"),
+            subdivision_level=data.get("subdivision_level", 0),
+            lod_policy=data.get("lod_policy", "RECOMPUTE_EACH_LOD"),
+        )
+        result.validate_settings()
+        return result
+
+
+@dataclass
+class MaterialDistanceLodBand:
+    """One distance band of preferred material features (ADM_material_distance_lod_v1)."""
+
+    start_meters: float = 0.0
+    end_meters: float = 100.0
+    transition_meters: float = 0.0
+    preferred_features: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return {
+            "start_meters": self.start_meters,
+            "end_meters": self.end_meters,
+            "transition_meters": self.transition_meters,
+            "preferred_features": list(self.preferred_features),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "MaterialDistanceLodBand":
+        if not isinstance(data, dict):
+            raise ValueError("Material distance LOD band must be an object")
+        features = data.get("preferred_features", [])
+        if not isinstance(features, list):
+            raise ValueError("Material distance LOD preferred_features must be a list")
+        return cls(
+            start_meters=data.get("start_meters", 0.0),
+            end_meters=data.get("end_meters", 100.0),
+            transition_meters=data.get("transition_meters", 0.0),
+            preferred_features=list(features),
+        )
+
+
+@dataclass
+class MaterialDistanceLodSettings:
+    """Advisory distance-based material feature preferences (ADM_material_distance_lod_v1)."""
+
+    enabled: bool = False
+    bands: list[MaterialDistanceLodBand] = field(default_factory=list)
+
+    def validate(self) -> None:
+        if type(self.enabled) is not bool:
+            raise ValueError("Material distance LOD enabled must be a boolean")
+        if not self.enabled and not self.bands:
+            return
+        if not isinstance(self.bands, list) or not 2 <= len(self.bands) <= 8:
+            raise ValueError("Material distance LOD requires 2..8 ordered bands")
+        previous_end = None
+        for index, band in enumerate(self.bands):
+            if not isinstance(band, MaterialDistanceLodBand):
+                raise ValueError(f"Material distance LOD band {index} is invalid")
+            start, end, transition = band.start_meters, band.end_meters, band.transition_meters
+            if (isinstance(start, bool) or isinstance(end, bool) or isinstance(transition, bool)
+                    or not isinstance(start, (int, float)) or not isinstance(end, (int, float))
+                    or not isinstance(transition, (int, float))
+                    or not (math.isfinite(start) and math.isfinite(end) and math.isfinite(transition))
+                    or not (0.0 <= start < end <= 1e9)
+                    or not (0.0 <= transition <= end - start)):
+                raise ValueError(
+                    f"Material distance LOD band {index}: distances must be finite and ordered in [0,1e9] "
+                    "with transition within the band")
+            if index == 0 and start != 0.0:
+                raise ValueError("Material distance LOD: the first band must start at 0 meters")
+            if previous_end is not None and start != previous_end:
+                raise ValueError(f"Material distance LOD band {index}: bands must be contiguous")
+            previous_end = end
+            if index == len(self.bands) - 1 and transition != 0.0:
+                raise ValueError("Material distance LOD: the last band must have transition_meters == 0")
+            features = band.preferred_features
+            if (not isinstance(features, list)
+                    or any(not isinstance(f, str) or f not in MATERIAL_DISTANCE_LOD_FEATURES for f in features)
+                    or len(features) != len(set(features))):
+                raise ValueError(
+                    f"Material distance LOD band {index}: preferred_features must contain unique registered IDs")
+        for index, (left, right) in enumerate(zip(self.bands, self.bands[1:])):
+            if left.preferred_features != right.preferred_features and left.transition_meters == 0.0:
+                raise ValueError(
+                    f"Material distance LOD band {index}: transition_meters must be positive when adjacent "
+                    "preferred feature sets differ")
+
+    def to_dict(self) -> dict:
+        return {
+            "enabled": self.enabled,
+            "bands": [band.to_dict() for band in self.bands],
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "MaterialDistanceLodSettings":
+        if not isinstance(data, dict):
+            raise ValueError("Material distance LOD settings must be an object")
+        raw_bands = data.get("bands", [])
+        if not isinstance(raw_bands, list):
+            raise ValueError("Material distance LOD bands must be a list")
+        result = cls(
+            enabled=data.get("enabled", False),
+            bands=[MaterialDistanceLodBand.from_dict(item) for item in raw_bands],
         )
         result.validate()
         return result
@@ -713,6 +978,9 @@ class TerrainMaterial:
     anti_tiling: TerrainAntiTilingSettings = field(default_factory=TerrainAntiTilingSettings)
     stochastic: TerrainStochasticSettings = field(default_factory=TerrainStochasticSettings)
     triplanar: TerrainTriplanarSettings = field(default_factory=TerrainTriplanarSettings)
+    parallax_self_shadow: ParallaxSelfShadowSettings = field(default_factory=ParallaxSelfShadowSettings)
+    displacement: MaterialDisplacementSettings = field(default_factory=MaterialDisplacementSettings)
+    distance_lod: MaterialDistanceLodSettings = field(default_factory=MaterialDistanceLodSettings)
 
     # ------------------------------------------------------------ lookups
     def surface_names(self) -> list[str]:
@@ -740,6 +1008,8 @@ class TerrainMaterial:
             seen.append(self.macro_color.path)
         if self.macro_normal.path and self.macro_normal.path not in seen:
             seen.append(self.macro_normal.path)
+        if self.displacement.path and self.displacement.path not in seen:
+            seen.append(self.displacement.path)
         return seen
 
     # --------------------------------------------------------- editing
@@ -931,6 +1201,9 @@ class TerrainMaterial:
         self.anti_tiling.validate()
         self.stochastic.validate()
         self.triplanar.validate()
+        self.parallax_self_shadow.validate()
+        self.displacement.validate()
+        self.distance_lod.validate()
         if type(self.terrain_porosity_enabled) is not bool:
             raise ValueError("Terrain porosity enabled must be a boolean")
         for surface in self.surfaces:
@@ -1031,6 +1304,8 @@ class TerrainMaterial:
             paths.setdefault(self.macro_color.path, None)
         if self.macro_normal.path:
             paths.setdefault(self.macro_normal.path, None)
+        if self.displacement.active and self.displacement.path:
+            paths.setdefault(self.displacement.path, None)
         hashes = texture_hashes if texture_hashes is not None else {}
         for path in paths:
             if path not in hashes:
@@ -1049,7 +1324,8 @@ class TerrainMaterial:
         surface_data = [_surface_dict(s, None) for s in selected]
         for item in surface_data:
             item.pop("physical_material_id", None)
-            item.pop("triplanar_scale", None)
+            if not self.triplanar.enabled:
+                item.pop("triplanar_scale", None)
         data = {"surfaces": surface_data,
                 "uv_scale": self.uv_scale(tile_size_m, selected), "double_sided": self.double_sided,
                 "terrain_porosity_enabled": self.terrain_porosity_enabled,
@@ -1058,6 +1334,18 @@ class TerrainMaterial:
             data["macro_color"] = self.macro_color.to_dict(None)
         if self.macro_normal.path:
             data["macro_normal"] = self.macro_normal.to_dict(None)
+        if self.anti_tiling.enabled:
+            data["anti_tiling"] = self.anti_tiling.to_dict()
+        if self.stochastic.enabled:
+            data["stochastic"] = self.stochastic.to_dict()
+        if self.triplanar.enabled:
+            data["triplanar"] = self.triplanar.to_dict()
+        if self.parallax_self_shadow.enabled:
+            data["parallax_self_shadow"] = self.parallax_self_shadow.to_dict()
+        if self.displacement.active:
+            data["displacement"] = self.displacement.to_dict(None)
+        if self.distance_lod.enabled:
+            data["distance_lod"] = self.distance_lod.to_dict()
         if surfaces is not None or self.has_advanced_shader_features():
             data["terrain_shader"] = {
                     "version": self.terrain_shader_version,
@@ -1137,6 +1425,12 @@ class TerrainMaterial:
             data["stochastic"] = self.stochastic.to_dict()
         if self.triplanar != TerrainTriplanarSettings():
             data["triplanar"] = self.triplanar.to_dict()
+        if self.parallax_self_shadow != ParallaxSelfShadowSettings():
+            data["parallax_self_shadow"] = self.parallax_self_shadow.to_dict()
+        if self.displacement != MaterialDisplacementSettings():
+            data["displacement"] = self.displacement.to_dict(base_dir)
+        if self.distance_lod != MaterialDistanceLodSettings():
+            data["distance_lod"] = self.distance_lod.to_dict()
         return data
 
     @classmethod
@@ -1172,6 +1466,15 @@ class TerrainMaterial:
         raw_triplanar = data.get("triplanar")
         if raw_triplanar is not None:
             material.triplanar = TerrainTriplanarSettings.from_dict(raw_triplanar)
+        raw_parallax_self_shadow = data.get("parallax_self_shadow")
+        if raw_parallax_self_shadow is not None:
+            material.parallax_self_shadow = ParallaxSelfShadowSettings.from_dict(raw_parallax_self_shadow)
+        raw_displacement = data.get("displacement")
+        if raw_displacement is not None:
+            material.displacement = MaterialDisplacementSettings.from_dict(raw_displacement, base_dir)
+        raw_distance_lod = data.get("distance_lod")
+        if raw_distance_lod is not None:
+            material.distance_lod = MaterialDistanceLodSettings.from_dict(raw_distance_lod)
         raw_control_map = data.get("external_control_map")
         if raw_control_map is not None:
             if not isinstance(raw_control_map, dict):

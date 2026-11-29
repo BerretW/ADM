@@ -246,10 +246,14 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(restored.material.surface("grass").triplanar_scale, 1.75)
         self.assertFalse(TerrainMaterial.from_dict({"surfaces": []}, None).triplanar.enabled)
         export_fingerprint = project.material.fingerprint(64)
-        project.material.triplanar.enabled = False
-        project.material.triplanar.scale = 0.25
         project.material.surface("grass").triplanar_scale = 2.5
-        self.assertEqual(project.material.fingerprint(64), export_fingerprint)
+        self.assertNotEqual(project.material.fingerprint(64), export_fingerprint)
+        project.material.triplanar.enabled = False
+        disabled_fingerprint = project.material.fingerprint(64)
+        self.assertNotEqual(disabled_fingerprint, export_fingerprint)
+        project.material.triplanar.scale = 0.25
+        project.material.surface("grass").triplanar_scale = 3.5
+        self.assertEqual(project.material.fingerprint(64), disabled_fingerprint)
 
         invalid_settings = project.material.to_dict(None)
         invalid_settings["triplanar"]["blend_power"] = 0

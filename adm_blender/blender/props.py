@@ -710,6 +710,16 @@ class ADMTerrainDetailLayer(PropertyGroup):
                                       update=_preview_update)
 
 
+class ADMMaterialDistanceLodBand(bpy.types.PropertyGroup):
+    start_meters: FloatProperty(name="Start (m)", default=0.0, min=0.0, max=1e9, unit="LENGTH")
+    end_meters: FloatProperty(name="End (m)", default=100.0, min=1e-6, max=1e9, unit="LENGTH")
+    transition_meters: FloatProperty(name="Transition (m)", default=0.0, min=0.0, max=1e9, unit="LENGTH")
+    preferred_features: StringProperty(
+        name="Preferred Features", default="",
+        description="Comma-separated ordered feature IDs (highest priority first), e.g. POM, SELF_SHADOW, MACRO_COLOR",
+    )
+
+
 # --- materials -------------------------------------------------------------------------------------
 def _texture_pick_update(slot):
     attr = "pick_" + slot.lower()
@@ -814,9 +824,54 @@ def _terrain_layer_blend_softness_enabled_update(self, context):
     _preview_update(self, context)
 
 
+def _terrain_triplanar_enabled_update(self, context):
+    if self.terrain_triplanar_preview_enabled:
+        _ensure_terrain_surface_ids(self.id_data)
+    _preview_update(self, context)
+
+
+def _terrain_anti_tiling_enabled_update(self, context):
+    if self.terrain_anti_tiling_enabled:
+        _ensure_terrain_surface_ids(self.id_data)
+
+
+def _terrain_stochastic_sampling_enabled_update(self, context):
+    if self.terrain_stochastic_sampling_enabled:
+        _ensure_terrain_surface_ids(self.id_data)
+
+
 def _terrain_layer_porosity_enabled_update(self, context):
     if self.terrain_layer_porosity_enabled:
         _ensure_terrain_surface_ids(self.id_data)
+
+
+def _displacement_image_update(self, context):
+    if self.displacement_image is not None:
+        try:
+            self.displacement_image.colorspace_settings.name = "Non-Color"
+        except (AttributeError, TypeError, ValueError):
+            pass
+    _preview_update(self, context)
+
+
+def _displacement_geometry_state_update(self, context):
+    if self.displacement_geometry_state == "DISPLACEMENT_BAKED" and self.displacement_enabled:
+        self.displacement_enabled = False
+    _preview_update(self, context)
+
+
+def _distance_lod_enabled_update(self, context):
+    if self.distance_lod_enabled and len(self.distance_lod_bands) == 0:
+        first = self.distance_lod_bands.add()
+        first.start_meters = 0.0
+        first.end_meters = 100.0
+        first.transition_meters = 0.0
+        first.preferred_features = ""
+        second = self.distance_lod_bands.add()
+        second.start_meters = 100.0
+        second.end_meters = 1000.0
+        second.transition_meters = 0.0
+        second.preferred_features = ""
 
 
 class ADMMaterialProps(PropertyGroup):
@@ -859,8 +914,8 @@ class ADMMaterialProps(PropertyGroup):
         description="Use Control Map data in Blender's preview; imported extension data remains preserved on export",
     )
     terrain_triplanar_preview_enabled: BoolProperty(
-        name="Preview Triplanar", default=False, update=_preview_update,
-        description="Preview object-space triplanar sampling for terrain layer maps; not exported",
+        name="Terrain Triplanar", default=False, update=_terrain_triplanar_enabled_update,
+        description="Use object-space triplanar sampling for terrain layer maps and export ADM_terrain_triplanar_v1",
     )
     terrain_triplanar_preview_scale: FloatProperty(
         name="Scale", default=1.0, min=1e-6, max=1e6, update=_preview_update,
@@ -873,8 +928,45 @@ class ADMMaterialProps(PropertyGroup):
         min=1e-6, max=1e6, update=_preview_update,
     )
     terrain_triplanar_preview_offset: FloatVectorProperty(
-        name="Offset", size=2, default=(0.0, 0.0), min=-1e6, max=1e6,
+        name="Offset", size=2, default=(0.0, 0.0), min=-1e9, max=1e9,
         update=_preview_update,
+    )
+    terrain_anti_tiling_enabled: BoolProperty(
+        name="Terrain Anti-Tiling", default=False, update=_terrain_anti_tiling_enabled_update,
+        description="Author and export required ADM_terrain_anti_tiling_v1 data (Cycles SVM preview uses base UVs)",
+    )
+    terrain_anti_tiling_seed: StringProperty(
+        name="Seed", default="37",
+        description="Deterministic unsigned 32-bit integer seed (0..4294967295)",
+    )
+    terrain_anti_tiling_cell_size: FloatProperty(
+        name="Cell Size", default=1.0, min=1e-6, max=1e6,
+        description="Anti-tiling cell size in resolved layer UV units",
+    )
+    terrain_stochastic_sampling_enabled: BoolProperty(
+        name="Terrain Stochastic Sampling", default=False,
+        update=_terrain_stochastic_sampling_enabled_update,
+        description="Author and export required ADM_terrain_stochastic_sampling_v1 data (Cycles SVM preview uses base UVs)",
+    )
+    terrain_stochastic_sampling_seed: StringProperty(
+        name="Seed", default="73",
+        description="Deterministic unsigned 32-bit integer seed (0..4294967295)",
+    )
+    terrain_stochastic_sampling_cell_size: FloatProperty(
+        name="Cell Size", default=1.0, min=1e-6, max=1e6,
+        description="Stochastic sampling cell size in resolved layer UV units",
+    )
+    terrain_stochastic_sampling_offset_strength: FloatProperty(
+        name="Offset Strength", default=0.65, min=0.0, max=1.0,
+        description="Scale applied to hash-derived cell UV offsets in [0,1]",
+    )
+    terrain_stochastic_sampling_blend_sharpness: FloatProperty(
+        name="Blend Sharpness", default=2.0, min=1.0, max=8.0,
+        description="Cell transition sharpness exponent in [1,8]",
+    )
+    terrain_stochastic_sampling_variation_strength: FloatProperty(
+        name="Variation Strength", default=1.0, min=0.0, max=1.0,
+        description="Crossfade between untransformed and stochastic samples in [0,1]",
     )
     terrain_detail_preview_enabled: BoolProperty(
         name="Preview Terrain Detail Maps", update=_terrain_detail_enabled_update,
@@ -905,6 +997,91 @@ class ADMMaterialProps(PropertyGroup):
         name="Porosities", size=4, default=(0.0, 0.0, 0.0, 0.0),
         min=0.0, max=1.0,
     )
+    parallax_self_shadow_enabled: BoolProperty(
+        name="Parallax Self-Shadow", default=False,
+        description="Author and export required ADM_parallax_self_shadow_v1 data "
+                    "(direct-light POM self-shadowing is not previewed in Cycles)",
+    )
+    parallax_self_shadow_strength: FloatProperty(
+        name="Strength", default=0.75, min=0.0, max=1.0,
+        description="Direct-light shadow attenuation strength in [0,1]",
+    )
+    parallax_self_shadow_bias: FloatProperty(
+        name="Bias", default=0.002, min=0.0, max=0.1, precision=4,
+        description="Depth bias in [0,0.1] to avoid self-intersection",
+    )
+    parallax_self_shadow_min_light_z: FloatProperty(
+        name="Minimum Light Z", default=0.1, min=1e-4, max=1.0, precision=3,
+        description="Grazing-light tangent-space Z clamp in (0,1]",
+    )
+    parallax_self_shadow_min_steps: IntProperty(
+        name="Min Steps", default=8, min=1, max=256,
+        description="Minimum light-ray march steps in [1,256]",
+    )
+    parallax_self_shadow_max_steps: IntProperty(
+        name="Max Steps", default=32, min=1, max=256,
+        description="Maximum light-ray march steps in [1,256]",
+    )
+    displacement_authored: BoolProperty(
+        name="Material Displacement", default=False, update=_preview_update,
+        description="Author and export ADM_material_displacement_v1 on this material",
+    )
+    displacement_enabled: BoolProperty(
+        name="Enabled (Dynamic Displacement)", default=True, update=_preview_update,
+        description="Apply geometric displacement dynamically (must be False when geometryState is "
+                    "DISPLACEMENT_BAKED; lists extension in extensionsRequired when True)",
+    )
+    displacement_image: PointerProperty(
+        name="Displacement Texture", type=bpy.types.Image, update=_displacement_image_update,
+        description="Linear displacement/height map",
+    )
+    displacement_tex_coord: IntProperty(
+        name="UV Map", default=0, min=0, max=1, update=_preview_update,
+    )
+    displacement_channel: EnumProperty(
+        name="Channel", default="R", items=_CHANNEL_ITEMS, update=_preview_update,
+    )
+    displacement_invert: BoolProperty(
+        name="Invert", default=False, update=_preview_update,
+    )
+    displacement_scale_meters: FloatProperty(
+        name="Scale (m)", default=0.1, min=0.0, max=1000.0, unit="LENGTH", update=_preview_update,
+    )
+    displacement_reference_height: FloatProperty(
+        name="Reference Height", default=0.5, min=0.0, max=1.0, update=_preview_update,
+    )
+    displacement_max_meters: FloatProperty(
+        name="Max Displacement (m)", default=0.1, min=0.0, max=1000.0, unit="LENGTH", update=_preview_update,
+    )
+    displacement_direction: EnumProperty(
+        name="Direction", default="GEOMETRIC_NORMAL",
+        items=[("GEOMETRIC_NORMAL", "Geometric Normal",
+                "Displace along the base triangle's outward geometric normal")],
+    )
+    displacement_geometry_state: EnumProperty(
+        name="Geometry State", default="BASE",
+        items=[
+            ("BASE", "Base (Dynamic)",
+             "Geometry has not been displaced; apply displacement when enabled"),
+            ("DISPLACEMENT_BAKED", "Displacement Baked",
+             "Displacement is already baked into the mesh; enabled must be False"),
+        ],
+        update=_displacement_geometry_state_update,
+    )
+    displacement_subdivision_level: IntProperty(
+        name="Subdivision Level", default=2, min=0, max=8,
+    )
+    displacement_lod_policy: EnumProperty(
+        name="LOD Policy", default="RECOMPUTE_EACH_LOD",
+        items=[("RECOMPUTE_EACH_LOD", "Recompute Each LOD",
+                "Recompute displacement from each LOD's own base geometry")],
+    )
+    displacement_sampler_json: StringProperty(options={"HIDDEN"})
+    distance_lod_enabled: BoolProperty(
+        name="Material Distance LOD", default=False, update=_distance_lod_enabled_update,
+        description="Author and export advisory ADM_material_distance_lod_v1 distance bands",
+    )
+    distance_lod_bands: CollectionProperty(type=ADMMaterialDistanceLodBand)
     control_map_surface_0: StringProperty(name="Layer 1 Surface ID")
     control_map_surface_1: StringProperty(name="Layer 2 Surface ID")
     control_map_surface_2: StringProperty(name="Layer 3 Surface ID")
@@ -1194,7 +1371,7 @@ CLASSES = (
     ADMPhysicalMaterial, ADMModelComponent, ADMHitbox, ADMObjectProps,
     ADMBoneProps, ADMIKChain, ADMSkeletonProps,
     ADMShaderParamDef, ADMShaderDef, ADMShaderParamValue, ADMTintPaletteEntry, ADMLayerRecord,
-    ADMTerrainDetailLayer, ADMMaterialProps,
+    ADMTerrainDetailLayer, ADMMaterialDistanceLodBand, ADMMaterialProps,
     ADMAnimEvent, ADMAnimClip, ADMAnimLibrary, ADMSceneProps,
     ADMReportItem, ADMRoleName, ADMWindowProps, ADMHumanoidWizardState,
 )

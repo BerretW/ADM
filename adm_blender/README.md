@@ -4,13 +4,12 @@ Blender extension for **ADM 1.0 – Development / Experimental**
 (`adm-standard/ADM-1.0-SPEC.md`).
 The workflow and layout follow Sollumz: object types, create/convert tools, a sidebar tab,
 validation and import/export. This is a reference implementation; its tests do not constitute
-independent ADM conformance certification or proof of interoperability. ADM is an
-implementation-independent open standard. Incompatible changes are allowed during development;
-historical files may not be supported or migrated. A stable public version will be declared only
-by a separate decision.
+independent ADM conformance certification or proof of visual interoperability. ADM is an
+implementation-independent open standard. ADM 1.0 remains experimental; its requirements may change
+before a stable release. Historical development files may not be supported or migrated.
 
 The ADM edition, binary file-format, extensions, shader contracts and Blender add-on have
-independent version identifiers. See the [version policy](../adm-standard/ADM-1.0-SPEC.md#28-development-version-policy-extension-registry-and-governance)
+independent version identifiers. See the [version policy](../adm-standard/ADM-1.0-SPEC.md#28-version-policy-extension-registry-and-governance)
 and [development-change controls](../adm-standard/SPEC_GAPS.md#shader-development-change-control).
 
 ## Installation
@@ -490,7 +489,8 @@ exported, and `EXTRACT` is forbidden. You can import them without an armature (r
 - The core reader exposes metadata-only bootstrap and on-demand chunk retrieval with dependency closure.
   Manifest size, chunk sizes, nesting, dependencies, references, padding and hashes are checked.
   Blender's full import/validation reads the supported payloads it uses; it is not a streaming viewport.
-- **ZSTD is not implemented**: required/requested compressed chunks produce
+- **ZSTD (`ADM-CODEC-ZSTD-1`) is supported** when Python 3.14+ stdlib `compression.zstd` or the
+  `zstandard` package is available; if neither codec backend is present, compressed chunks produce
   `ADM_ERR_UNSUPPORTED_CODEC`. Unused optional chunks need not be decoded.
 - Every non-core material exports explicit `baseColorFactor`, `metallicFactor`, `roughnessFactor`,
   `emissiveFactor` and `alphaMode`. Missing fields are rejected as `ADM_ERR_MISSING_PBR_FALLBACK`.

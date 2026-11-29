@@ -1460,16 +1460,54 @@ def draw_material(lay, context, mat):
 
     if p.shader_key() in K.TERRAIN_CONTROL_MAP_PROFILES or p.terrain_triplanar_preview_enabled:
         triplanar = lay.box()
-        triplanar.label(text="Terrain Triplanar Preview", icon="MOD_UVPROJECT")
+        triplanar.label(text="Terrain Triplanar", icon="MOD_UVPROJECT")
         triplanar.prop(p, "terrain_triplanar_preview_enabled")
         if p.terrain_triplanar_preview_enabled:
             triplanar.prop(p, "terrain_triplanar_preview_scale")
             triplanar.prop(p, "terrain_triplanar_preview_blend_power")
             triplanar.prop(p, "terrain_triplanar_preview_layer_scale")
             triplanar.prop(p, "terrain_triplanar_preview_offset")
-            triplanar.label(text="Preview-only layer maps; POM and ADM export are unsupported", icon="INFO")
+            if p.shader_key() not in K.TERRAIN_CONTROL_MAP_PROFILES:
+                triplanar.label(text="The active shader profile cannot use Terrain Triplanar", icon="ERROR")
+            triplanar.label(text="Exports required ADM_terrain_triplanar_v1; per-axis POM is not previewed",
+                            icon="INFO")
             triplanar.label(text="Does not change Control Map weights or collider assignments",
                             icon="INFO")
+
+    if p.shader_key() in K.TERRAIN_CONTROL_MAP_PROFILES or p.terrain_anti_tiling_enabled:
+        anti_tiling = lay.box()
+        anti_tiling.label(text="Terrain Anti-Tiling", icon="MOD_ARRAY")
+        anti_tiling.prop(p, "terrain_anti_tiling_enabled")
+        if p.terrain_anti_tiling_enabled:
+            anti_tiling.prop(p, "terrain_anti_tiling_seed")
+            anti_tiling.prop(p, "terrain_anti_tiling_cell_size")
+            if p.shader_key() not in K.TERRAIN_CONTROL_MAP_PROFILES:
+                anti_tiling.label(text="The active shader profile cannot use Terrain Anti-Tiling", icon="ERROR")
+            if p.terrain_stochastic_sampling_enabled:
+                anti_tiling.label(text="Mutually exclusive with Terrain Stochastic Sampling", icon="ERROR")
+            anti_tiling.label(text="Preview limitation: Cycles SVM lacks uint32 XOR/shift hash; previews base UVs",
+                              icon="INFO")
+            anti_tiling.label(text="Exports required ADM_terrain_anti_tiling_v1; does not change colliders",
+                              icon="INFO")
+
+    if p.shader_key() in K.TERRAIN_CONTROL_MAP_PROFILES or p.terrain_stochastic_sampling_enabled:
+        stochastic = lay.box()
+        stochastic.label(text="Terrain Stochastic Sampling", icon="TEXTURE_DATA")
+        stochastic.prop(p, "terrain_stochastic_sampling_enabled")
+        if p.terrain_stochastic_sampling_enabled:
+            stochastic.prop(p, "terrain_stochastic_sampling_seed")
+            stochastic.prop(p, "terrain_stochastic_sampling_cell_size")
+            stochastic.prop(p, "terrain_stochastic_sampling_offset_strength")
+            stochastic.prop(p, "terrain_stochastic_sampling_blend_sharpness")
+            stochastic.prop(p, "terrain_stochastic_sampling_variation_strength")
+            if p.shader_key() not in K.TERRAIN_CONTROL_MAP_PROFILES:
+                stochastic.label(text="The active shader profile cannot use Stochastic Sampling", icon="ERROR")
+            if p.terrain_anti_tiling_enabled:
+                stochastic.label(text="Mutually exclusive with Terrain Anti-Tiling", icon="ERROR")
+            stochastic.label(text="Preview limitation: Cycles SVM lacks uint32 XOR/shift hash; previews base UVs",
+                             icon="INFO")
+            stochastic.label(text="Exports required ADM_terrain_stochastic_sampling_v1; does not change colliders",
+                             icon="INFO")
 
     if p.shader_key() in K.TERRAIN_MACRO_COLOR_PROFILES or p.macro_color_enabled:
         macro_color = lay.box()
@@ -1517,11 +1555,6 @@ def draw_material(lay, context, mat):
                 macro_normal.label(text=mat["_adm_macro_normal_preview_fallback"], icon="ERROR")
             if p.shader_key() not in K.TERRAIN_MACRO_NORMAL_PROFILES:
                 macro_normal.label(text="The active shader profile cannot preview Macro Normal", icon="ERROR")
-            else:
-                macro_normal.label(text="LOCAL_UV fallback differs near world X for degenerate UVs",
-                                   icon="INFO")
-                macro_normal.label(text="Required LOCAL_UV import remains disabled pending frame conformance",
-                                   icon="INFO")
             macro_normal.label(text="Changes normals only; terrain weights and collider assignments stay unchanged",
                                icon="INFO")
 
@@ -1629,6 +1662,91 @@ def draw_material(lay, context, mat):
                 text="Descriptive fraction only; no rendering, moisture response, or physics effect",
                 icon="INFO",
             )
+
+    from .materials import MATERIAL_HEIGHT_DATA
+    if MATERIAL_HEIGHT_DATA in mat or p.parallax_self_shadow_enabled:
+        pss = lay.box()
+        pss.label(text="Parallax Self-Shadow", icon="LIGHT_SUN")
+        pss.prop(p, "parallax_self_shadow_enabled")
+        if p.parallax_self_shadow_enabled:
+            pss.prop(p, "parallax_self_shadow_strength")
+            pss.prop(p, "parallax_self_shadow_bias")
+            pss.prop(p, "parallax_self_shadow_min_light_z")
+            pss.prop(p, "parallax_self_shadow_min_steps")
+            pss.prop(p, "parallax_self_shadow_max_steps")
+            has_pom = False
+            if MATERIAL_HEIGHT_DATA in mat:
+                try:
+                    import json as _json
+                    height_meta = _json.loads(mat[MATERIAL_HEIGHT_DATA])
+                    has_pom = isinstance(height_meta, dict) and height_meta.get("parallaxMode") == "PARALLAX_OCCLUSION"
+                except (TypeError, ValueError):
+                    has_pom = False
+            if not has_pom:
+                pss.label(text="Requires ADM_material_height_v1 with parallaxMode PARALLAX_OCCLUSION", icon="ERROR")
+            if p.parallax_self_shadow_min_steps > p.parallax_self_shadow_max_steps:
+                pss.label(text="Min Steps must be <= Max Steps", icon="ERROR")
+            pss.label(
+                text="Preview limitation: Cycles cannot evaluate direct-light POM self-shadowing",
+                icon="INFO",
+            )
+            pss.label(
+                text="Exports required ADM_parallax_self_shadow_v1; does not change colliders",
+                icon="INFO",
+            )
+
+    disp = lay.box()
+    disp.label(text="Material Displacement", icon="MOD_DISPLACE")
+    disp.prop(p, "displacement_authored")
+    if p.displacement_authored:
+        disp.prop(p, "displacement_geometry_state")
+        disp.prop(p, "displacement_enabled")
+        disp.template_ID(p, "displacement_image", new="image.new", open="image.open")
+        disp.prop(p, "displacement_tex_coord")
+        disp.prop(p, "displacement_channel")
+        disp.prop(p, "displacement_invert")
+        disp.prop(p, "displacement_scale_meters")
+        disp.prop(p, "displacement_reference_height")
+        disp.prop(p, "displacement_max_meters")
+        disp.prop(p, "displacement_direction")
+        disp.prop(p, "displacement_subdivision_level")
+        disp.prop(p, "displacement_lod_policy")
+        if p.displacement_image is None:
+            disp.label(text="Choose a linear displacement texture to export", icon="ERROR")
+        if p.displacement_geometry_state == "DISPLACEMENT_BAKED" and p.displacement_enabled:
+            disp.label(text="Enabled must be False when Geometry State is DISPLACEMENT_BAKED", icon="ERROR")
+        if p.displacement_max_meters > p.displacement_scale_meters:
+            disp.label(text="Max Displacement must not exceed Scale (m)", icon="ERROR")
+        if p.displacement_enabled and p.displacement_geometry_state == "BASE":
+            disp.label(
+                text="Cycles preview wires ShaderNodeDisplacement; exports required ADM_material_displacement_v1",
+                icon="INFO",
+            )
+        else:
+            disp.label(
+                text="Preview deformation skipped (baked or disabled); exported as optional extension",
+                icon="INFO",
+            )
+
+    dlod = lay.box()
+    dlod.label(text="Material Distance LOD (Advisory)", icon="DRIVER_DISTANCE")
+    dlod.prop(p, "distance_lod_enabled")
+    if p.distance_lod_enabled:
+        row = dlod.row(align=True)
+        row.operator("adm.material_distance_lod_band_add", icon="ADD")
+        row.operator("adm.material_distance_lod_band_remove", icon="REMOVE")
+        for index, band in enumerate(p.distance_lod_bands):
+            box = dlod.box()
+            box.label(text=f"Band {index + 1}")
+            row = box.row(align=True)
+            row.prop(band, "start_meters")
+            row.prop(band, "end_meters")
+            box.prop(band, "transition_meters")
+            box.prop(band, "preferred_features")
+        dlod.label(
+            text="Advisory only (never listed in extensionsRequired); does not change colliders",
+            icon="INFO",
+        )
 
     controls = lay.box()
     controls.label(text="ADM Vertex Control", icon="COLOR")

@@ -1,5 +1,6 @@
 import os
 import math
+import gc
 import tempfile
 import threading
 import unittest
@@ -42,6 +43,268 @@ class TerrainWizardTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+
+    @classmethod
+    def tearDownClass(cls):
+        # Release cyclic Qt/VTK preview objects on the thread that created them.
+        gc.collect()
+
+    def test_viewer_shutdown_ignores_late_worker_results(self):
+        from awt.gui.viewer3d import Viewer3D, _Loader
+
+        viewer = Viewer3D()
+        loader = _Loader({}, [], 0, False, parent=viewer)
+        viewer._loader = loader
+        loader.loaded.connect(viewer._on_loaded)
+        loader.failed.connect(viewer._on_load_failed)
+        loader.finished.connect(viewer._on_finished)
+        with patch("awt.gui.viewer3d.load_tiles", return_value={"faces": [], "points": []}), \
+                patch.object(viewer, "_redraw") as redraw, patch.object(viewer, "_reload") as reload_tiles:
+            loader.start()
+            viewer.shutdown()
+            self.app.processEvents()
+            viewer._pending = True
+            viewer._on_loaded({"faces": [], "points": []})
+            viewer._on_finished()
+            viewer._on_baked(viewer._bake_generation, tuple(viewer._tiles), object())
+            redraw.assert_not_called()
+            reload_tiles.assert_not_called()
+        self.assertIsNone(viewer._loader)
+        self.assertEqual(viewer._data, {})
+        self.assertIsNone(viewer._baked)
+        viewer.shutdown()
+
+    def test_viewer_releases_completed_loaders_between_reloads(self):
+        import time
+        from PySide6.QtCore import QCoreApplication, QEvent
+        from awt.gui.viewer3d import Viewer3D, _Loader
+
+        viewer = Viewer3D()
+        viewer.lod.addItem("0")
+        viewer._manifest = {"tiles": [{"ix": 0, "iy": 0, "lods": [{"triangles": 1}]}]}
+        viewer._tiles = [(0, 0)]
+        try:
+            with patch("awt.gui.viewer3d.load_tiles", return_value={}), \
+                    patch.object(viewer, "_redraw"):
+                for _ in range(3):
+                    viewer._reload()
+                    deadline = time.monotonic() + 5
+                    while viewer._loader is not None and viewer._loader.isRunning():
+                        self.assertLess(time.monotonic(), deadline, "Tile loader did not finish")
+                        QTest.qWait(10)
+                    self.app.processEvents()
+                    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+                    self.assertEqual(viewer.findChildren(_Loader), [])
+        finally:
+            viewer.shutdown()
+
+    def test_viewer_ignores_a_replaced_loaders_queued_result(self):
+        from PySide6.QtCore import QCoreApplication, QEvent
+        from awt.gui.viewer3d import Viewer3D, _Loader
+
+        viewer = Viewer3D()
+        viewer.lod.addItem("0")
+        viewer._manifest = {"tiles": [{"ix": 0, "iy": 0, "lods": [{"triangles": 1}]}]}
+        viewer._tiles = [(0, 0)]
+        displayed = []
+        results = [{"faces": [], "points": [], "marker": "old"},
+                   {"faces": [], "points": [], "marker": "new"}]
+        try:
+            with patch("awt.gui.viewer3d.load_tiles", side_effect=results), \
+                    patch.object(viewer, "_redraw", side_effect=lambda: displayed.append(viewer._data["marker"])), \
+                    patch.object(viewer, "_reset_camera"):
+                viewer._reload()
+                self.assertTrue(viewer._loader.wait(5000))
+                viewer._reload()
+                self.assertTrue(viewer._loader.wait(5000))
+                self.app.processEvents()
+                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            self.assertEqual(displayed, ["new"])
+            self.assertEqual(viewer.findChildren(_Loader), [])
+        finally:
+            viewer.shutdown()
+
+    def test_viewer_ignores_a_replaced_loaders_queued_failure(self):
+        from PySide6.QtCore import QCoreApplication, QEvent
+        from awt.gui.viewer3d import Viewer3D
+
+        viewer = Viewer3D()
+        viewer.lod.addItem("0")
+        viewer._manifest = {"tiles": [{"ix": 0, "iy": 0, "lods": [{"triangles": 1}]}]}
+        viewer._tiles = [(0, 0)]
+        try:
+            with patch("awt.gui.viewer3d.load_tiles", side_effect=[ValueError("old failure"), {}]), \
+                    patch.object(viewer, "_redraw"), patch.object(viewer, "_reset_camera"):
+                viewer._reload()
+                self.assertTrue(viewer._loader.wait(5000))
+                viewer._reload()
+                self.assertTrue(viewer._loader.wait(5000))
+                self.app.processEvents()
+                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            self.assertNotIn("old failure", viewer.status.text())
+        finally:
+            viewer.shutdown()
+
+    def test_viewer_ignores_load_failure_from_old_manifest(self):
+        from PySide6.QtCore import QCoreApplication, QEvent
+        from awt.gui.viewer3d import Viewer3D
+
+        viewer = Viewer3D()
+        viewer.lod.addItem("0")
+        viewer._manifest = {"tiles": [{"ix": 0, "iy": 0, "lods": [{"triangles": 1}]}]}
+        viewer._tiles = [(0, 0)]
+        try:
+            with patch("awt.gui.viewer3d.load_tiles", side_effect=ValueError("old failure")):
+                viewer._reload()
+                self.assertTrue(viewer._loader.wait(5000))
+                viewer.set_manifest(None)
+                self.app.processEvents()
+                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            self.assertNotIn("old failure", viewer.status.text())
+        finally:
+            viewer.shutdown()
+
+    def test_viewer_releases_completed_material_bakers(self):
+        from PySide6.QtCore import QCoreApplication, QEvent
+        from awt.gui.viewer3d import Viewer3D, _Baker
+
+        viewer = Viewer3D()
+        viewer._manifest = {}
+        viewer._material = object()
+        viewer._tiles = [(0, 0)]
+        try:
+            with patch("awt.bake.bake", return_value=(np.zeros((1, 1, 3)), (0, 0, 1, 1))):
+                for _ in range(3):
+                    viewer._baked_key = None
+                    self.assertFalse(viewer._material_ready())
+                    self.assertTrue(viewer._baker.wait(5000))
+                    self.app.processEvents()
+                    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+                    self.assertIsNone(viewer._baker)
+                    self.assertEqual(viewer.findChildren(_Baker), [])
+                    self.assertIsNotNone(viewer._baked)
+        finally:
+            viewer.shutdown()
+
+    def test_viewer_discards_cached_bake_when_manifest_changes(self):
+        from awt.gui.viewer3d import Viewer3D
+
+        viewer = Viewer3D()
+        manifest = {"lods": [{"index": 0, "max_error_m": 1}]}
+        viewer._tiles = [(0, 0)]
+        viewer._baked = (np.zeros((1, 1, 3)), (0, 0, 1, 1))
+        viewer._baked_key = (tuple(viewer._tiles), viewer._bake_generation)
+        generation = viewer._bake_generation
+        try:
+            viewer.set_manifest(manifest)
+            self.assertGreater(viewer._bake_generation, generation)
+            self.assertIsNone(viewer._baked)
+            self.assertIsNone(viewer._baked_key)
+        finally:
+            viewer.shutdown()
+
+    def test_viewer_ignores_old_manifest_bake_results_and_failures(self):
+        from PySide6.QtCore import QCoreApplication, QEvent
+        from awt.gui.viewer3d import Viewer3D
+
+        for result in ((np.zeros((1, 1, 3)), (0, 0, 1, 1)), ValueError("old failure")):
+            with self.subTest(result=result):
+                viewer = Viewer3D()
+                viewer._manifest = {"lods": [{"index": 0, "max_error_m": 1}]}
+                viewer._material = object()
+                viewer._tiles = [(0, 0)]
+                try:
+                    with patch("awt.bake.bake", side_effect=[result]):
+                        self.assertFalse(viewer._material_ready())
+                        self.assertTrue(viewer._baker.wait(5000))
+                        viewer.set_manifest({"lods": [{"index": 0, "max_error_m": 1}]})
+                        viewer._tiles = [(0, 0)]
+                        self.app.processEvents()
+                        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+                    self.assertIsNone(viewer._baked)
+                    self.assertIsNone(viewer._baked_key)
+                    self.assertNotIn("old failure", viewer.status.text())
+                finally:
+                    viewer.shutdown()
+
+    def test_viewer_ignores_a_replaced_bakers_queued_failure(self):
+        from PySide6.QtCore import QCoreApplication, QEvent
+        from awt.gui.viewer3d import Viewer3D
+
+        viewer = Viewer3D()
+        viewer._manifest = {}
+        viewer._material = object()
+        viewer._tiles = [(0, 0)]
+        result = (np.zeros((1, 1, 3)), (0, 0, 1, 1))
+        try:
+            with patch("awt.bake.bake", side_effect=[ValueError("old failure"), result]):
+                self.assertFalse(viewer._material_ready())
+                self.assertTrue(viewer._baker.wait(5000))
+                self.assertFalse(viewer._material_ready())
+                self.assertTrue(viewer._baker.wait(5000))
+                self.app.processEvents()
+                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            self.assertNotIn("old failure", viewer.status.text())
+            self.assertIs(viewer._baked, result)
+        finally:
+            viewer.shutdown()
+
+    def test_viewer_ignores_a_replaced_bakers_queued_result(self):
+        from PySide6.QtCore import QCoreApplication, QEvent
+        from awt.gui.viewer3d import MATERIAL_MODE, Viewer3D
+
+        viewer = Viewer3D()
+        viewer._manifest = {}
+        viewer._material = object()
+        viewer._tiles = [(0, 0)]
+        viewer.color.blockSignals(True)
+        viewer.color.setCurrentIndex(MATERIAL_MODE)
+        viewer.color.blockSignals(False)
+        old = (np.zeros((1, 1, 3)), (0, 0, 1, 1))
+        new = (np.ones((1, 1, 3)), (0, 0, 1, 1))
+        displayed = []
+        try:
+            with patch("awt.bake.bake", side_effect=[old, new]), \
+                    patch.object(viewer, "_redraw", side_effect=lambda: displayed.append(viewer._baked)), \
+                    patch.object(viewer, "_unsupported_material_message", return_value=""):
+                self.assertFalse(viewer._material_ready())
+                self.assertTrue(viewer._baker.wait(5000))
+                self.assertFalse(viewer._material_ready())
+                self.assertTrue(viewer._baker.wait(5000))
+                self.app.processEvents()
+                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            self.assertEqual(len(displayed), 1)
+            self.assertIs(displayed[0], new)
+        finally:
+            viewer.shutdown()
+
+    def test_viewer_shutdown_releases_replaced_workers_with_queued_signals(self):
+        from PySide6.QtCore import QCoreApplication, QEvent
+        from awt.gui.viewer3d import Viewer3D, _Baker, _Loader
+
+        viewer = Viewer3D()
+        viewer.lod.addItem("0")
+        viewer._manifest = {"tiles": [{"ix": 0, "iy": 0, "lods": [{"triangles": 1}]}]}
+        viewer._material = object()
+        viewer._tiles = [(0, 0)]
+        result = (np.zeros((1, 1, 3)), (0, 0, 1, 1))
+        try:
+            with patch("awt.gui.viewer3d.load_tiles", return_value={}), \
+                    patch("awt.bake.bake", return_value=result):
+                for _ in range(2):
+                    viewer._reload()
+                    self.assertTrue(viewer._loader.wait(5000))
+                    self.assertFalse(viewer._material_ready())
+                    self.assertTrue(viewer._baker.wait(5000))
+                viewer.shutdown()
+                self.app.processEvents()
+                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            self.assertEqual(viewer.findChildren(_Loader), [])
+            self.assertEqual(viewer.findChildren(_Baker), [])
+            self.assertEqual(viewer._data, {})
+            self.assertIsNone(viewer._baked)
+        finally:
+            viewer.shutdown()
 
     def test_close_waits_for_change_checker_without_blocking_qt(self):
         import subprocess
@@ -88,6 +351,104 @@ raise SystemExit(app.exec())
 """
         result = subprocess.run([sys.executable, "-c", script], cwd=root,
                                 capture_output=True, text=True, timeout=45)
+        self.assertEqual(result.returncode, 0, f"{result.stdout}\n{result.stderr}")
+
+    def test_repeated_window_close_during_preview_workers(self):
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[2]
+        script = r"""
+import gc
+import os
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from PySide6.QtCore import QCoreApplication, QEvent
+from PySide6.QtWidgets import QApplication
+import awt.bake
+import awt.gui.viewer3d as viewer3d
+from awt.adm_export import export_tiles
+from awt.gui.main_window import MainWindow
+sys.path.insert(0, os.path.join(os.getcwd(), "appartus_world_tile"))
+from tests.test_export import ExportTest
+
+app = QApplication([])
+fixture = ExportTest("test_independent_collision_exports_as_a_mesh_collider")
+fixture.setUp()
+real_load = viewer3d.load_tiles
+real_bake = awt.bake.bake
+for iteration in range(3):
+    release = threading.Event()
+    load_started, bake_started = threading.Event(), threading.Event()
+    load_finished, bake_finished = threading.Event(), threading.Event()
+    export_started, export_release = threading.Event(), threading.Event()
+    def load(*args):
+        load_started.set()
+        release.wait(5)
+        result = real_load(*args)
+        load_finished.set()
+        return result
+    def bake(*args):
+        bake_started.set()
+        release.wait(5)
+        result = real_bake(*args)
+        bake_finished.set()
+        return result
+    viewer3d.load_tiles = real_load
+    awt.bake.bake = real_bake
+    window = MainWindow()
+    window.show()
+    viewer = window.viewer
+    viewer.lod.addItem("0")
+    viewer._manifest = fixture.manifest
+    viewer._tiles = [(tile["ix"], tile["iy"]) for tile in fixture.manifest["tiles"][:2]]
+    viewer._material = fixture.material
+    viewer._reload()
+    deadline = time.monotonic() + 10
+    while (not viewer._data or viewer._loader is not None) and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+    assert viewer._data and viewer._actor is not None and viewer._loader is None
+    viewer3d.load_tiles = load
+    awt.bake.bake = bake
+    viewer._reload()
+    viewer._material_ready()
+    assert load_started.wait(5) and bake_started.wait(5)
+    def progress(_fraction, message):
+        if message == "Hashing material":
+            export_started.set()
+            if not export_release.wait(10):
+                raise RuntimeError("Export was not released")
+    settings = replace(fixture.settings, out_dir=os.path.join(fixture.tmp.name, f"stress-{iteration}"),
+                       threads=4)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        export = pool.submit(export_tiles, fixture.manifest, fixture.material, settings,
+                             mode="all", progress=progress)
+        assert export_started.wait(10)
+        def resume_work():
+            release.set()
+            export_release.set()
+        timer = threading.Timer(0.1, resume_work)
+        timer.start()
+        assert window.close()
+        timer.join()
+        assert load_finished.is_set() and bake_finished.is_set()
+        app.processEvents()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        viewer = None
+        window = None
+        collector = threading.Thread(target=gc.collect)
+        collector.start()
+        collector.join()
+        assert len(export.result(timeout=30)["written"]) >= 2
+fixture.doCleanups()
+"""
+        result = subprocess.run([sys.executable, "-c", script], cwd=root,
+                                capture_output=True, text=True, timeout=90)
         self.assertEqual(result.returncode, 0, f"{result.stdout}\n{result.stderr}")
 
     def test_external_control_map_channels_persist_through_project_widgets(self):
@@ -641,6 +1002,479 @@ raise SystemExit(app.exec())
         self.assertEqual(panel.material().terrain_shader_version, "2.1.0")
         panel.material().validate()
 
+    def test_surface_preview_reports_unrendered_material_effects(self):
+        preview = MaterialPreview()
+        self.addCleanup(preview.shutdown)
+        self.addCleanup(preview.close)
+        material = TerrainMaterial()
+        preview.set_surface(material.surfaces[0])
+        preview.set_material(material)
+        self.assertNotIn("Preview does not render", preview.status.text())
+
+        material.parallax_self_shadow.enabled = True
+        material.displacement.enabled = True
+        material.distance_lod.enabled = True
+        preview.set_material(material)
+        self.assertIn("parallax self-shadow", preview.status.text())
+        self.assertIn("material displacement", preview.status.text())
+        self.assertIn("material distance LOD", preview.status.text())
+
+        material.parallax_self_shadow.enabled = False
+        material.displacement.enabled = False
+        material.distance_lod.enabled = False
+        preview.set_material(material)
+        self.assertNotIn("Preview does not render", preview.status.text())
+
+    def test_displacement_subdivides_and_preserves_base_mesh(self):
+        from awt.displacement import displace_mesh
+        from awt.material import MaterialDisplacementSettings
+
+        points = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float32)
+        faces = np.array([[0, 1, 2]], dtype=np.int64)
+        uv = points[:, :2].copy()
+        weights = np.array([[1, 0], [0, 1], [1, 0]], dtype=np.float32)
+        before = points.copy()
+        settings = MaterialDisplacementSettings(
+            enabled=True, scale_meters=2, reference_height=0.5,
+            max_displacement_meters=0.25, subdivision_level=2)
+        positions, triangles, mapped_uv, mapped_weights, _base, _displacement_uv = displace_mesh(
+            points, faces, uv, weights, settings, np.ones((2, 2), np.float32), 100)
+        self.assertEqual(len(triangles), 16)
+        np.testing.assert_array_equal(points, before)
+        np.testing.assert_allclose(positions[:, 2], 0.25)
+        np.testing.assert_allclose(mapped_uv, positions[:, :2])
+        np.testing.assert_allclose(mapped_weights[:, 1], positions[:, 0])
+        for triangle in positions[triangles]:
+            self.assertGreater(np.cross(triangle[1] - triangle[0], triangle[2] - triangle[0])[2], 0)
+        with self.assertRaisesRegex(ValueError, "above the"):
+            displace_mesh(points, faces, uv, weights, settings, np.ones((1, 1)), 15)
+
+    def test_displacement_samples_linear_repeat_and_negative_offsets(self):
+        from awt.displacement import _sample_level_zero, _sample_repeat_linear, displace_mesh
+        from awt.material import MaterialDisplacementSettings
+
+        image = np.array([[0.0, 1.0], [0.5, 0.75]])
+        uv = np.array([[0.25, 0.25], [0.5, 0.25], [1.25, -0.75]])
+        np.testing.assert_allclose(_sample_repeat_linear(image, uv), [0, 0.5, 0])
+        samples = np.array([[0, 0.25], [0.5, 0.25], [1, 0.25], [-0.25, 0.75]])
+        np.testing.assert_allclose(_sample_level_zero(image, samples, "REPEAT", "REPEAT", "LINEAR"),
+                                   [0.5, 0.5, 0.5, 0.75])
+        np.testing.assert_allclose(_sample_level_zero(image, samples, "CLAMP_TO_EDGE", "REPEAT", "LINEAR"),
+                                   [0, 0.5, 1, 0.5])
+        np.testing.assert_allclose(_sample_level_zero(image, samples, "MIRRORED_REPEAT", "REPEAT", "LINEAR"),
+                                   [0, 0.5, 1, 0.5])
+        np.testing.assert_allclose(_sample_level_zero(image, samples, "MIRRORED_REPEAT", "REPEAT", "NEAREST"),
+                                   [0, 1, 1, 0.5])
+        v_samples = np.array([[0.25, 1.25], [0.25, -0.25]])
+        np.testing.assert_allclose(_sample_level_zero(image, v_samples, "REPEAT", "REPEAT", "NEAREST"),
+                                   [0, 0.5])
+        np.testing.assert_allclose(_sample_level_zero(image, v_samples, "REPEAT", "MIRRORED_REPEAT", "NEAREST"),
+                                   [0.5, 0])
+        np.testing.assert_allclose(_sample_level_zero(image, v_samples, "REPEAT", "CLAMP_TO_EDGE", "NEAREST"),
+                                   [0.5, 0])
+        self.assertTrue(np.isfinite(_sample_level_zero(
+            image, np.array([[1e300, -1e300]]), "REPEAT", "MIRRORED_REPEAT", "LINEAR")).all())
+        with self.assertRaisesRegex(ValueError, "addressing mode"):
+            _sample_level_zero(image, uv, "INVALID", "REPEAT", "LINEAR")
+        points = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float32)
+        settings = MaterialDisplacementSettings(
+            enabled=True, scale_meters=2, reference_height=1, max_displacement_meters=0.4)
+        result = displace_mesh(points, np.array([[0, 1, 2]]), uv, np.ones((3, 1)),
+                               settings, image, 1)
+        np.testing.assert_allclose(result[0][:, 2], -0.4)
+        settings.invert = True
+        result = displace_mesh(points, np.array([[0, 1, 2]]), uv, np.ones((3, 1)),
+                               settings, image, 1)
+        np.testing.assert_allclose(result[0][:, 2], [0, 0, -0.4])
+        uv[0, 0] = np.nan
+        with self.assertRaisesRegex(ValueError, "texture coordinates must be finite"):
+            displace_mesh(points, np.array([[0, 1, 2]]), uv, np.ones((3, 1)), settings, image, 1)
+        uv[0, 0] = 0.25
+        points[0, 2] = np.nan
+        with self.assertRaisesRegex(ValueError, "base positions must be finite"):
+            displace_mesh(points, np.array([[0, 1, 2]]), uv, np.ones((3, 1)), settings, image, 1)
+        huge = np.array([[1e300, 0, 0], [0, 1e300, 0], [0, 0, 1e300]])
+        with self.assertRaisesRegex(ValueError, "non-finite base triangle"):
+            displace_mesh(huge, np.array([[0, 1, 2]]), np.zeros((3, 2)),
+                          np.ones((3, 1)), settings, image, 1)
+        points[0, 2] = 0
+        bad_uv = uv.copy()
+        bad_uv[0, 0] = np.nan
+        with self.assertRaisesRegex(ValueError, "texture coordinates must be finite"):
+            displace_mesh(points, np.array([[0, 1, 2]]), bad_uv, np.ones((3, 1)), settings,
+                          image, 1, displacement_uv=uv)
+        bad_weights = np.ones((3, 1))
+        bad_weights[0] = np.nan
+        with self.assertRaisesRegex(ValueError, "vertex weights must contain finite"):
+            displace_mesh(points, np.array([[0, 1, 2]]), uv, bad_weights, settings, image, 1)
+        with self.assertRaisesRegex(ValueError, "valid triangle indices"):
+            displace_mesh(points, np.array([[0, 1, -1]]), uv, np.ones((3, 1)), settings, image, 1)
+        with self.assertRaisesRegex(ValueError, "output contains non-finite"):
+            displace_mesh(points, np.array([[0, 1, 2]]), np.full((3, 2), 1e100),
+                          np.ones((3, 1)), settings, image, 1, displacement_uv=uv)
+        with self.assertRaisesRegex(ValueError, "texture must contain finite"):
+            displace_mesh(points, np.array([[0, 1, 2]]), uv, np.ones((3, 1)),
+                          settings, np.array([[-0.1]]), 1)
+
+    def test_experimental_interpolated_displacement_preserves_shared_edge(self):
+        from awt.displacement import displace_interpolated_mesh, displace_mesh
+        from awt.material import MaterialDisplacementSettings
+
+        points = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 1]], dtype=np.float64)
+        faces = np.array([[0, 1, 2], [1, 3, 2]], dtype=np.int64)
+        normals = np.array([[0, 0, 2], [0, 0, 2], [0, 3, 0], [0, 0, 2]], dtype=np.float64)
+        original_normals = normals.copy()
+        uv = points[:, :2].copy()
+        settings = MaterialDisplacementSettings(enabled=True, scale_meters=0.2, reference_height=0,
+                                                max_displacement_meters=0.2, subdivision_level=1)
+        args = (points, faces, uv, np.ones((4, 1)))
+        result = displace_interpolated_mesh(*args, normals, settings, np.ones((1, 1)), 8)
+        expected = (0.5, 0.5 + 0.2 / np.sqrt(2.0), 0.2 / np.sqrt(2.0))
+        midpoint = np.all(result[4] == (0.5, 0.5, 0), axis=1)
+        self.assertEqual(np.count_nonzero(midpoint), 2)
+        np.testing.assert_allclose(result[0][midpoint], np.broadcast_to(expected, (2, 3)), atol=1e-7)
+        np.testing.assert_array_equal(normals, original_normals)
+        old = displace_mesh(*args, settings, np.ones((1, 1)), 8)
+        self.assertGreater(np.linalg.norm(old[0][midpoint][0] - old[0][midpoint][1]), 0.01)
+
+        large_points = np.array([[1e8, 0, 0], [1e8 + 1, 0, 0], [1e8, 1, 0]])
+        large = displace_interpolated_mesh(
+            large_points, faces[:1], uv[:3], np.ones((3, 1)), np.tile([1, 0, 0], (3, 1)),
+            settings, np.ones((1, 1)), 4)
+        self.assertEqual(large[0].dtype, np.dtype("float64"))
+        np.testing.assert_allclose(large[0][:, 0] - large[4][:, 0], 0.2, atol=1e-8, rtol=0)
+
+        normals[2] = -normals[1]
+        with self.assertRaisesRegex(ValueError, "Interpolated displacement normal"):
+            displace_interpolated_mesh(*args, normals, settings, np.ones((1, 1)), 8)
+        normals[2] = 0
+        with self.assertRaisesRegex(ValueError, "corner normals"):
+            displace_interpolated_mesh(*args, normals, settings, np.ones((1, 1)), 8)
+
+    def test_experimental_displacement_matches_tile_and_lod_edges(self):
+        from awt.displacement import displace_interpolated_mesh
+        from awt.material import MaterialDisplacementSettings
+
+        left = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0.2], [1, 1, 0.4], [0.5, 0.5, 0.5]])
+        right = np.array([[1, 0, 0], [2, 0, 0.1], [1, 1, 0.4], [2, 1, -0.2], [1.5, 0.5, 0.1]])
+        left_normals = np.array([[0, 0, 1], [0, 0, 1], [0, 0, 1], [0, 1, 1], [0, 0, 1]])
+        right_normals = np.array([[0, 0, 1], [0, 0, 1], [0, 1, 1], [0, 0, 1], [0, 0, 1]])
+        low_faces = np.array([[0, 1, 3], [0, 3, 2]])
+        high_faces = np.array([[0, 1, 4], [1, 3, 4], [3, 2, 4], [2, 0, 4]])
+        settings = MaterialDisplacementSettings(enabled=True, scale_meters=0.2, reference_height=0,
+                                                max_displacement_meters=0.2, subdivision_level=1)
+
+        def edge(points, faces, normals):
+            output = displace_interpolated_mesh(points, faces, points[:, :2], np.ones((5, 1)),
+                                               normals, settings, np.ones((1, 1)), 64)
+            return np.unique(output[0][output[4][:, 0] == 1], axis=0)
+
+        for left_faces in (low_faces, high_faces):
+            for right_faces in (low_faces, high_faces):
+                np.testing.assert_allclose(edge(left, left_faces, left_normals),
+                                           edge(right, right_faces, right_normals), atol=1e-7)
+        sharp = right_normals.copy()
+        sharp[2] = (1, 0, 0)
+        self.assertFalse(np.allclose(edge(left, low_faces, left_normals), edge(right, low_faces, sharp)))
+        settings.subdivision_level = 2
+        finer = edge(right, low_faces, right_normals)
+        settings.subdivision_level = 1
+        self.assertNotEqual(len(edge(left, low_faces, left_normals)), len(finer))
+
+    def test_displacement_rejects_mismatched_tile_boundaries(self):
+        from awt.displacement import verify_tile_boundaries
+
+        left = np.array([[0, 0, 0, 0, 0, 0, 0, 0],
+                         [1, 0, 0, 1, 0, 1, 0, 0]], dtype=np.float32)
+        right = np.array([[1, 0, 0, 1, 0, 1, 0, 0],
+                          [2, 0, 0, 2, 0, 2, 0, 0]], dtype=np.float32)
+        verify_tile_boundaries({(0, 0): [left], (1, 0): [right]})
+        right[0, 3] = 0
+        with self.assertRaisesRegex(ValueError, "mismatched"):
+            verify_tile_boundaries({(0, 0): [left], (1, 0): [right]})
+
+    def test_displacement_checks_internal_seams_across_palette_parts(self):
+        from awt.displacement import displace_mesh, verify_internal_continuity
+        from awt.material import MaterialDisplacementSettings
+
+        points = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 1]], dtype=np.float32)
+        uv = points[:, :2]
+        faces = np.array([[0, 1, 2], [1, 3, 2]], dtype=np.int64)
+        settings = MaterialDisplacementSettings(
+            enabled=True, scale_meters=1, reference_height=0.5,
+            max_displacement_meters=0.5, subdivision_level=2)
+
+        def part(face, height):
+            displaced, _, _, _, base, coords = displace_mesh(
+                points, face[None, :], uv, np.ones((4, 1)), settings,
+                np.full((2, 2), height), 16)
+            return np.column_stack((base, coords, displaced))
+
+        with self.assertRaisesRegex(ValueError, "separates adjacent base triangles"):
+            verify_internal_continuity([part(faces[0], 1), part(faces[1], 1)])
+        verify_internal_continuity([part(faces[0], 0.5), part(faces[1], 0.5)])
+        points[3, 2] = 0
+        verify_internal_continuity([part(faces[0], 1), part(faces[1], 1)])
+
+    def test_detailed_preview_displaces_render_mesh_without_changing_built_tiles(self):
+        import pyvista as pv
+        from PIL import Image
+        from types import SimpleNamespace
+        from awt.gui.viewer3d import Viewer3D, load_tiles
+        from awt.pipeline import BuildParams, build, load_manifest
+
+        with tempfile.TemporaryDirectory() as directory:
+            height_path = os.path.join(directory, "height.npy")
+            texture_path = os.path.join(directory, "displacement.png")
+            np.save(height_path, np.zeros((33, 33), dtype=np.float32))
+            Image.fromarray(np.full((2, 2), 255, dtype=np.uint8)).save(texture_path)
+            material = TerrainMaterial()
+            settings = material.displacement
+            settings.enabled = True
+            settings.path = texture_path
+            settings.scale_meters = 0.4
+            settings.reference_height = 0.5
+            settings.max_displacement_meters = 0.2
+            settings.subdivision_level = 1
+            params = BuildParams(input_path=height_path, out_dir=os.path.join(directory, "build"),
+                                 tile_cells=32, max_errors_m=[0.1], spacing_m=1.0)
+            build(params, material)
+            manifest = load_manifest(params.out_dir)
+            data = load_tiles(manifest, [(0, 0)], 0, detailed=True)
+            base_points = data["material_tiles"][0]["points"].copy()
+            plotter = pv.Plotter(off_screen=True, window_size=(128, 128))
+            self.addCleanup(plotter.close)
+            plotter.set_background("black")
+            preview = SimpleNamespace(
+                _manifest=manifest, _material=material, _control_map_resolution=0,
+                _data=data, plotter=plotter, wire=SimpleNamespace(isChecked=lambda: False),
+                weight_channel=SimpleNamespace(currentIndex=lambda: 0))
+            actors, _conflicts = Viewer3D._draw_detailed(preview, pv)
+            self.assertTrue(actors)
+            for actor in actors:
+                mesh = pv.wrap(actor.mapper.GetInput())
+                np.testing.assert_allclose(mesh.points[:, 2], 0.2, atol=1e-6)
+                self.assertEqual(mesh.n_cells % 4, 0)
+                self.assertIn("Normals", mesh.point_data)
+                self.assertIn("Tangents", mesh.point_data)
+            np.testing.assert_array_equal(data["material_tiles"][0]["points"], base_points)
+            plotter.camera_position = "xy"
+            plotter.reset_camera()
+            plotter.show(auto_close=False)
+            self.assertGreater(np.count_nonzero(plotter.screenshot()), 100)
+            for actor in actors:
+                plotter.remove_actor(actor, render=False)
+            settings.invert = True
+            actors, _conflicts = Viewer3D._draw_detailed(preview, pv)
+            for actor in actors:
+                np.testing.assert_allclose(pv.wrap(actor.mapper.GetInput()).points[:, 2], -0.2, atol=1e-6)
+                plotter.remove_actor(actor, render=False)
+            settings.invert = False
+            data["material_tiles"][0]["points"][0, 2] += 1
+            with self.assertRaisesRegex(ValueError, "separates adjacent base triangles"):
+                Viewer3D._draw_detailed(preview, pv)
+            self.assertEqual(len(plotter.actors), 0)
+
+    def test_detailed_displacement_checks_shared_tile_boundaries(self):
+        import pyvista as pv
+        from PIL import Image
+        from types import SimpleNamespace
+        from awt.gui.viewer3d import Viewer3D, load_tiles
+        from awt.pipeline import BuildParams, build, load_manifest
+
+        with tempfile.TemporaryDirectory() as directory:
+            height_path = os.path.join(directory, "height.npy")
+            texture_path = os.path.join(directory, "displacement.png")
+            np.save(height_path, np.zeros((33, 65), dtype=np.float32))
+            Image.fromarray(np.full((2, 2), 255, dtype=np.uint8)).save(texture_path)
+            material = TerrainMaterial()
+            material.displacement.enabled = True
+            material.displacement.path = texture_path
+            params = BuildParams(input_path=height_path, out_dir=os.path.join(directory, "build"),
+                                 tile_cells=32, max_errors_m=[0.1], spacing_m=1.0)
+            build(params, material)
+            manifest = load_manifest(params.out_dir)
+            data = load_tiles(manifest, [(0, 0), (1, 0)], 0, detailed=True)
+            plotter = pv.Plotter(off_screen=True, window_size=(128, 128))
+            self.addCleanup(plotter.close)
+            preview = SimpleNamespace(
+                _manifest=manifest, _material=material, _control_map_resolution=0,
+                _data=data, plotter=plotter, wire=SimpleNamespace(isChecked=lambda: False),
+                weight_channel=SimpleNamespace(currentIndex=lambda: 0))
+            actors, _conflicts = Viewer3D._draw_detailed(preview, pv)
+            self.assertGreaterEqual(len(actors), 2)
+            for actor in actors:
+                plotter.remove_actor(actor, render=False)
+            right = next(tile for tile in data["material_tiles"] if tile["ix"] == 1)
+            right["uv"][:, 0] += 0.1
+            with self.assertRaisesRegex(ValueError, "mismatched"):
+                Viewer3D._draw_detailed(preview, pv)
+            self.assertEqual(len(plotter.actors), 0)
+
+    def test_self_shadow_controls_update_and_restore_project_settings(self):
+        from awt.material import ParallaxSelfShadowSettings
+
+        panel = MaterialPanel()
+        self.addCleanup(panel.close)
+        material = TerrainMaterial()
+        material.parallax_self_shadow.strength = 0.123456
+        emitted = []
+        panel.changed.connect(lambda: emitted.append(True))
+        panel.set_material(material)
+        self.assertEqual(material.parallax_self_shadow.strength, 0.123456)
+        self.assertEqual(emitted, [])
+        panel.self_shadow_enabled.setChecked(True)
+        panel.self_shadow_strength.setValue(0.625)
+        panel.self_shadow_bias.setValue(0.003)
+        panel.self_shadow_minimum_light_z.setValue(0.2)
+        panel.self_shadow_min_steps.setValue(12)
+        panel.self_shadow_max_steps.setValue(40)
+        self.assertEqual(len(emitted), 6)
+        restored = ParallaxSelfShadowSettings.from_dict(material.parallax_self_shadow.to_dict())
+        self.assertEqual(restored, material.parallax_self_shadow)
+        self.assertEqual((restored.enabled, restored.strength, restored.bias, restored.minimum_light_z,
+                          restored.min_steps, restored.max_steps), (True, 0.625, 0.003, 0.2, 12, 40))
+
+        panel.set_material(TerrainMaterial())
+        self.assertFalse(panel.self_shadow_enabled.isChecked())
+        panel.set_material(material)
+        self.assertTrue(panel.self_shadow_enabled.isChecked())
+        self.assertAlmostEqual(panel.self_shadow_strength.value(), 0.625)
+        self.assertEqual(panel.self_shadow_max_steps.value(), 40)
+        panel.self_shadow_min_steps.setValue(41)
+        with self.assertRaisesRegex(ValueError, "steps must satisfy"):
+            material.parallax_self_shadow.validate()
+
+    def test_displacement_controls_author_and_restore_settings(self):
+        from awt.material import MaterialDisplacementSettings
+
+        panel = MaterialPanel()
+        self.addCleanup(panel.close)
+        self.assertIn("gaps within uneven terrain", panel.displacement_note.text())
+        material = TerrainMaterial()
+        material.displacement.reference_height = 0.123456
+        emitted = []
+        panel.changed.connect(lambda: emitted.append(True))
+        panel.set_material(material)
+        self.assertEqual(material.displacement.reference_height, 0.123456)
+        self.assertEqual(emitted, [])
+        panel.displacement_texture._set("missing.png")
+        panel.displacement_channel.setCurrentIndex(2)
+        panel.displacement_invert.setChecked(True)
+        panel.displacement_scale.setValue(0.5)
+        panel.displacement_reference.setValue(0.4)
+        panel.displacement_maximum.setValue(0.2)
+        panel.displacement_subdivision.setValue(2)
+        panel.displacement_enabled.setChecked(True)
+        self.assertEqual(len(emitted), 8)
+        saved = material.displacement.to_dict(None)
+        self.assertEqual(MaterialDisplacementSettings.from_dict(saved, None), material.displacement)
+        panel.set_material(TerrainMaterial())
+        panel.set_material(material)
+        self.assertTrue(panel.displacement_enabled.isChecked())
+        self.assertEqual(panel.displacement_texture.path(), "missing.png")
+        self.assertEqual(panel.displacement_channel.currentIndex(), 2)
+        self.assertTrue(panel.displacement_invert.isChecked())
+        self.assertEqual(panel.displacement_subdivision.value(), 2)
+        panel.displacement_geometry_state.setCurrentIndex(1)
+        with self.assertRaisesRegex(ValueError, "disabled"):
+            material.displacement.validate_settings()
+
+    def test_distance_lod_dialog_validates_without_mutating_original(self):
+        from awt.gui.material_panel import DistanceLodDialog
+        from awt.material import MaterialDistanceLodBand, MaterialDistanceLodSettings
+
+        original = MaterialDistanceLodSettings(True, [
+            MaterialDistanceLodBand(0.0, 100.123456789, 0.0, ["NORMAL_MAPS"]),
+            MaterialDistanceLodBand(100.123456789, 1000.0, 0.0, ["NORMAL_MAPS"]),
+        ])
+        dialog = DistanceLodDialog(original)
+        self.addCleanup(dialog.close)
+        dialog.accept()
+        self.assertEqual(dialog.result_settings, original)
+        self.assertIsNot(dialog.result_settings, original)
+        self.assertIsNot(dialog.result_settings.bands[0], original.bands[0])
+
+        dialog = DistanceLodDialog(original)
+        self.addCleanup(dialog.close)
+        dialog.bands.item(1, 0).setText("101")
+        dialog.accept()
+        self.assertIn("contiguous", dialog.error.text())
+        self.assertIsNone(dialog.result_settings)
+        self.assertEqual(original.bands[1].start_meters, 100.123456789)
+        dialog.bands.item(1, 0).setText("100.123456789")
+        dialog.bands.item(1, 3).setText("POM, UNKNOWN")
+        dialog.accept()
+        self.assertIn("registered IDs", dialog.error.text())
+        dialog.bands.item(1, 3).setText("POM")
+        dialog.accept()
+        self.assertIn("must be positive", dialog.error.text())
+        dialog.bands.item(0, 2).setText("5")
+        dialog._add_band()
+        dialog.accept()
+        self.assertTrue(dialog.result_settings.enabled)
+        self.assertEqual(dialog.result_settings.bands[0].transition_meters, 5)
+        self.assertEqual(dialog.result_settings.bands[2].preferred_features, ["POM"])
+        self.assertEqual(len(original.bands), 2)
+
+    def test_distance_lod_panel_authors_and_restores_settings(self):
+        from awt.gui.material_panel import DistanceLodDialog
+
+        panel = MaterialPanel()
+        self.addCleanup(panel.close)
+        material = TerrainMaterial()
+        panel.set_material(material)
+        emitted = []
+        panel.changed.connect(lambda: emitted.append(True))
+
+        dialog = DistanceLodDialog(material.distance_lod, panel)
+
+        def edit():
+            dialog.enabled.setChecked(True)
+            dialog.accept()
+            return dialog.result()
+
+        with patch("awt.gui.material_panel.DistanceLodDialog", return_value=dialog), \
+                patch.object(dialog, "exec", side_effect=edit):
+            panel.distance_lod_edit.click()
+        self.assertEqual(len(emitted), 1)
+        self.assertTrue(material.distance_lod.enabled)
+        self.assertEqual(len(material.distance_lod.bands), 2)
+        restored = TerrainMaterial.from_dict(material.to_dict(None), None)
+        panel.set_material(TerrainMaterial())
+        panel.set_material(restored)
+        self.assertIn("Enabled (2 bands)", panel.distance_lod_status.text())
+        self.assertIn("does not apply", panel.distance_lod_status.text())
+        with patch.object(DistanceLodDialog, "exec", return_value=QDialog.DialogCode.Rejected):
+            panel.distance_lod_edit.click()
+        self.assertEqual(len(emitted), 1)
+        self.assertEqual(restored.distance_lod, material.distance_lod)
+
+    def test_viewer_reports_unrendered_material_effects(self):
+        from awt.gui.viewer3d import Viewer3D
+
+        class ViewerState:
+            _material = TerrainMaterial()
+
+        state = ViewerState()
+        self.assertEqual(Viewer3D._unsupported_material_message(state), "")
+        state._material.displacement.enabled = True
+        self.assertIn("material displacement", Viewer3D._unsupported_material_message(state))
+        state._material.distance_lod.enabled = True
+        self.assertIn("material distance LOD", Viewer3D._unsupported_material_message(state))
+        state._material.parallax_self_shadow.enabled = True
+        self.assertIn("parallax self-shadow", Viewer3D._unsupported_material_message(state))
+        state._material.parallax_mode = "PARALLAX_OCCLUSION"
+        detailed = Viewer3D._unsupported_material_message(state, detailed=True)
+        self.assertNotIn("parallax self-shadow", detailed)
+        self.assertIn("even at zero strength", detailed)
+        self.assertNotIn("material displacement", detailed)
+        self.assertIn("material distance LOD", detailed)
+        state._detailed_missing_shadow_heights = True
+        self.assertIn("layers without height maps", Viewer3D._unsupported_material_message(state, detailed=True))
+        state._material.triplanar.enabled = True
+        self.assertIn("parallax self-shadow", Viewer3D._unsupported_material_message(state, detailed=True))
+
     def test_unsupported_shader_selections_survive_unrelated_edits(self):
         panel = MaterialPanel()
         self.addCleanup(panel.close)
@@ -756,6 +1590,37 @@ raise SystemExit(app.exec())
             actual = _height_samples(MapSlot(path, channel=1))
             np.testing.assert_allclose(actual, values[..., 1].astype(np.float32) / 65535.0, atol=1e-7)
             self.assertGreater(float(actual[0, 1] - actual[0, 0]), 0.0)
+
+    def test_interlaced_rgb16_height_preview_preserves_transparency(self):
+        import struct
+        import zlib
+        from awt.adm_export import _core
+        from awt.gui.preview_shader import _height_samples
+
+        _core()
+        from adm_blender.core.png import _chunk
+        values = (np.arange(9 * 11 * 3, dtype=np.uint16) * 211).reshape(9, 11, 3)
+        transparent = tuple(int(value) for value in values[3, 5])
+        layouts = [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4),
+                   (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)]
+        rows = []
+        for x, y, dx, dy in layouts:
+            pixels = values[y::dy, x::dx]
+            if pixels.shape[0] and pixels.shape[1]:
+                rows.extend(b"\x00" + row.astype(">u2").tobytes() for row in pixels)
+        png = (b"\x89PNG\r\n\x1a\n"
+               + _chunk(b"IHDR", struct.pack(">IIBBBBB", 11, 9, 16, 2, 0, 0, 1))
+               + _chunk(b"tRNS", struct.pack(">HHH", *transparent))
+               + _chunk(b"IDAT", zlib.compress(b"".join(rows))) + _chunk(b"IEND", b""))
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "height.png")
+            with open(path, "wb") as stream:
+                stream.write(png)
+            np.testing.assert_allclose(_height_samples(MapSlot(path, channel=1)),
+                                       values[..., 1].astype(np.float32) / 65535, atol=1e-7)
+            expected_alpha = np.ones((9, 11), dtype=np.float32)
+            expected_alpha[3, 5] = 0
+            np.testing.assert_array_equal(_height_samples(MapSlot(path, channel=3)), expected_alpha)
 
     def test_r16_gpu_height_preview_checks_pixel_limit_before_decoding(self):
         from awt.adm_export import _core
@@ -2910,6 +3775,260 @@ raise SystemExit(app.exec())
             pom = actor_for(0.15, units)
             self.assertGreater(np.count_nonzero(baseline), 1000)
             self.assertGreater(np.count_nonzero(np.abs(pom.astype(int) - baseline.astype(int)) > 5), 100)
+
+    def test_self_shadow_modulates_direct_lighting_in_detailed_shader(self):
+        import pyvista as pv
+        from PIL import Image
+        from vtkmodules.vtkCommonCore import vtkCommand
+        from vtkmodules.vtkRenderingCore import vtkPolyDataMapper
+        from awt.gui.preview_shader import install_layered_preview
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "height.png")
+            heights = np.zeros((128, 128), dtype=np.uint8)
+            heights[:, 64:] = 255
+            Image.fromarray(heights).save(path)
+            surface = Surface("test", color=[210, 210, 210], repeat_m=15.0,
+                              height_map=MapSlot(path), parallax_scale=0.35)
+            material = TerrainMaterial(parallax_mode="PARALLAX_OCCLUSION")
+            material.parallax_self_shadow.enabled = True
+            material.parallax_self_shadow.min_steps = 32
+            material.parallax_self_shadow.max_steps = 64
+            plotter = pv.Plotter(off_screen=True, window_size=(200, 200))
+            self.addCleanup(plotter.close)
+            plotter.set_background("black")
+            plotter.remove_all_lights()
+            plotter.add_light(pv.Light(position=(10, 0, 5), focal_point=(0, 0, 0)))
+            plotter.enable_parallel_projection()
+            plotter.camera_position = [(0, 0, 30), (0, 0, 0), (0, 1, 0)]
+            plotter.camera.parallel_scale = 8
+            plotter.show(auto_close=False)
+            units = plotter.render_window.GetTextureUnitManager().GetNumberOfTextureUnits()
+
+            def render(strength):
+                material.parallax_self_shadow.strength = strength
+                mesh = pv.Plane(i_size=15, j_size=15, i_resolution=16, j_resolution=16)
+                white = pv.numpy_to_texture(np.full((2, 2, 3), 255, dtype=np.uint8))
+                white.SetUseSRGBColorSpace(True)
+                orm = pv.numpy_to_texture(np.full((2, 2, 3), 255, dtype=np.uint8))
+                actor = plotter.add_mesh(mesh, texture=white, pbr=True, metallic=1, roughness=1,
+                                         render=False)
+                mapper = vtkPolyDataMapper()
+                mapper.SetInputData(mesh)
+                mapper.ScalarVisibilityOff()
+                actor.SetMapper(mapper)
+                actor.prop.SetTexture("albedoTex", white)
+                actor.prop.SetORMTexture(orm)
+                check = install_layered_preview(actor, pv, [surface], [1], material, height_blend=False,
+                                                transition=0.2, strength=1.0, texture_units=units)
+                plotter.render()
+                self.assertEqual(check, {"checked": True, "applied": True})
+                mapper.InvokeEvent(vtkCommand.StartEvent)
+                self.assertFalse(check["checked"])
+                plotter.render()
+                self.assertEqual(check, {"checked": True, "applied": True})
+                mapper.InvokeEvent(vtkCommand.UpdateShaderEvent)
+                self.assertEqual(check, {"checked": True, "applied": False})
+                plotter.render()
+                self.assertEqual(check, {"checked": True, "applied": True})
+                image = plotter.screenshot(return_img=True).astype(np.int16)
+                plotter.remove_all_lights()
+                plotter.add_light(pv.Light(position=(0, 0, 2), focal_point=(0, 0, 0),
+                                           positional=True))
+                check["checked"] = False
+                plotter.render()
+                self.assertEqual(check, {"checked": True, "applied": True})
+                plotter.remove_actor(actor, render=False)
+                plotter.remove_all_lights()
+                plotter.add_light(pv.Light(position=(10, 0, 5), focal_point=(0, 0, 0)))
+                return image
+
+            unshadowed = render(0.0)
+            shadowed = render(1.0)
+            self.assertGreater(np.count_nonzero(unshadowed), 1000)
+            self.assertGreater(np.count_nonzero(unshadowed - shadowed > 3), 100)
+            self.assertLessEqual(np.max(shadowed - unshadowed), 2)
+
+    def test_self_shadow_diagnostic_detects_missing_replacement(self):
+        import pyvista as pv
+        from vtkmodules.vtkCommonCore import vtkCommand
+        from vtkmodules.vtkRenderingCore import vtkPolyDataMapper
+        from awt.gui.preview_shader import _observe_self_shadow_shader
+
+        plotter = pv.Plotter(off_screen=True)
+        self.addCleanup(plotter.close)
+        mesh = pv.Plane()
+        actor = plotter.add_mesh(mesh, pbr=True, render=False)
+        mapper = vtkPolyDataMapper()
+        mapper.SetInputData(mesh)
+        actor.SetMapper(mapper)
+        check = _observe_self_shadow_shader(mapper)
+        plotter.show(auto_close=False)
+        self.assertEqual(check, {"checked": True, "applied": False})
+        mapper.InvokeEvent(vtkCommand.UpdateShaderEvent)
+        self.assertEqual(check, {"checked": True, "applied": False})
+
+    def test_detailed_preview_reports_unverified_self_shadow(self):
+        from awt.gui.viewer3d import Viewer3D
+
+        viewer = Viewer3D()
+        self.addCleanup(viewer.close)
+        self.addCleanup(viewer.shutdown)
+        material = TerrainMaterial(parallax_mode="PARALLAX_OCCLUSION")
+        material.parallax_self_shadow.enabled = True
+        viewer._material = material
+        viewer._detailed_shadow_checks = [{"checked": True, "applied": True}]
+        self.assertNotIn("could not be verified", viewer._unsupported_material_message(detailed=True))
+        viewer._detailed_shadow_checks[0]["applied"] = False
+        self.assertIn("could not be verified", viewer._unsupported_material_message(detailed=True))
+        viewer._detailed_shadow_checks[0]["checked"] = False
+        self.assertIn("could not be verified", viewer._unsupported_material_message(detailed=True))
+
+    def test_detailed_preview_reports_self_shadow_observation(self):
+        from PIL import Image
+        from awt.gui.viewer3d import DETAILED_MATERIAL_MODE, Viewer3D, load_tiles
+        from awt.pipeline import BuildParams, build, load_manifest
+
+        with tempfile.TemporaryDirectory() as directory:
+            height_path = os.path.join(directory, "height.npy")
+            texture_path = os.path.join(directory, "surface.png")
+            np.save(height_path, np.zeros((33, 33), dtype=np.float32))
+            Image.fromarray(np.full((8, 8), 128, dtype=np.uint8)).save(texture_path)
+            material = TerrainMaterial(parallax_mode="PARALLAX_OCCLUSION")
+            material.parallax_self_shadow.enabled = True
+            for surface in material.surfaces:
+                surface.height_map.path = texture_path
+            params = BuildParams(input_path=height_path, out_dir=os.path.join(directory, "build"),
+                                 tile_cells=32, max_errors_m=[0.1], spacing_m=1.0)
+            build(params, material)
+            manifest = load_manifest(params.out_dir)
+            viewer = Viewer3D()
+            self.addCleanup(viewer.shutdown)
+            viewer.resize(400, 400)
+            viewer.show()
+            self.app.processEvents()
+            viewer.set_manifest(manifest)
+            viewer._tiles = [(0, 0)]
+            viewer.color.blockSignals(True)
+            viewer.color.setCurrentIndex(DETAILED_MATERIAL_MODE)
+            viewer.color.blockSignals(False)
+            viewer._data = load_tiles(manifest, viewer._tiles, 0, detailed=True)
+            viewer.set_material(material)
+            viewer.plotter.reset_camera()
+            viewer.plotter.render_window.Render()
+            self.assertTrue(viewer._detailed_shadow_checks)
+            self.app.processEvents()
+            verified = all(check["checked"] and check["applied"]
+                           for check in viewer._detailed_shadow_checks)
+            self.assertEqual("could not be verified" not in viewer.status.text(), verified)
+
+    def test_self_shadow_leaves_other_lights_and_emission_unchanged(self):
+        import pyvista as pv
+        from PIL import Image
+        from awt.gui.preview_shader import install_layered_preview
+
+        with tempfile.TemporaryDirectory() as directory:
+            height_path = os.path.join(directory, "height.png")
+            emission_path = os.path.join(directory, "emission.png")
+            heights = np.zeros((128, 128), dtype=np.uint8)
+            heights[:, 64:] = 255
+            Image.fromarray(heights).save(height_path)
+            Image.new("RGB", (4, 4), (0, 0, 96)).save(emission_path)
+            surface = Surface("test", color=[210, 210, 210], repeat_m=15.0,
+                              height_map=MapSlot(height_path), parallax_scale=0.35,
+                              emission=emission_path)
+            material = TerrainMaterial(parallax_mode="PARALLAX_OCCLUSION")
+            material.parallax_self_shadow.enabled = True
+            plotter = pv.Plotter(off_screen=True, window_size=(200, 200))
+            self.addCleanup(plotter.close)
+            plotter.set_background("black")
+            plotter.remove_all_lights()
+            plotter.add_light(pv.Light(position=(10, 0, 5), focal_point=(0, 0, 0), color="red"))
+            plotter.add_light(pv.Light(position=(0, 0, 10), focal_point=(0, 0, 0), color="green"))
+            plotter.enable_parallel_projection()
+            plotter.camera_position = [(0, 0, 30), (0, 0, 0), (0, 1, 0)]
+            plotter.camera.parallel_scale = 8
+            plotter.show(auto_close=False)
+            units = plotter.render_window.GetTextureUnitManager().GetNumberOfTextureUnits()
+
+            def render(strength):
+                material.parallax_self_shadow.strength = strength
+                mesh = pv.Plane(i_size=15, j_size=15, i_resolution=16, j_resolution=16)
+                white = pv.numpy_to_texture(np.full((2, 2, 3), 255, dtype=np.uint8))
+                white.SetUseSRGBColorSpace(True)
+                orm = pv.numpy_to_texture(np.full((2, 2, 3), 255, dtype=np.uint8))
+                actor = plotter.add_mesh(mesh, texture=white, pbr=True, metallic=1, roughness=1,
+                                         render=False)
+                actor.prop.SetTexture("albedoTex", white)
+                actor.prop.SetORMTexture(orm)
+                actor.prop.SetEmissiveTexture(white)
+                actor.prop.SetEmissiveFactor(1, 1, 1)
+                install_layered_preview(actor, pv, [surface], [1], material, height_blend=False,
+                                        transition=0.2, strength=1.0, texture_units=units)
+                plotter.render()
+                image = plotter.screenshot(return_img=True).astype(np.int16)
+                plotter.remove_actor(actor, render=False)
+                return image
+
+            unshadowed = render(0.0)
+            shadowed = render(1.0)
+            delta = unshadowed - shadowed
+            self.assertGreater(np.count_nonzero(delta[..., 0] > 3), 100)
+            self.assertGreater(np.count_nonzero(unshadowed[..., 1]), 1000)
+            self.assertGreater(np.count_nonzero(unshadowed[..., 2]), 1000)
+            self.assertLessEqual(np.abs(delta[..., 1:]).max(), 1)
+
+    def test_self_shadow_is_applied_before_layer_direct_terms_are_mixed(self):
+        import pyvista as pv
+        from PIL import Image
+        from awt.gui.preview_shader import install_layered_preview
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "height.png")
+            heights = np.zeros((128, 128), dtype=np.uint8)
+            heights[:, 64:] = 255
+            Image.fromarray(heights).save(path)
+            surfaces = [
+                Surface("red", color=[255, 0, 0], metallic=1, repeat_m=15.0,
+                        height_map=MapSlot(path), parallax_scale=0.35),
+                Surface("green", color=[0, 255, 0], metallic=1, repeat_m=15.0),
+            ]
+            material = TerrainMaterial(parallax_mode="PARALLAX_OCCLUSION")
+            material.parallax_self_shadow.enabled = True
+            plotter = pv.Plotter(off_screen=True, window_size=(200, 200))
+            self.addCleanup(plotter.close)
+            plotter.set_background("black")
+            plotter.remove_all_lights()
+            plotter.add_light(pv.Light(position=(10, 0, 5), focal_point=(0, 0, 0)))
+            plotter.enable_parallel_projection()
+            plotter.camera_position = [(0, 0, 30), (0, 0, 0), (0, 1, 0)]
+            plotter.camera.parallel_scale = 8
+            plotter.show(auto_close=False)
+            units = plotter.render_window.GetTextureUnitManager().GetNumberOfTextureUnits()
+
+            def render(strength):
+                material.parallax_self_shadow.strength = strength
+                mesh = pv.Plane(i_size=15, j_size=15, i_resolution=16, j_resolution=16)
+                white = pv.numpy_to_texture(np.full((2, 2, 3), 255, dtype=np.uint8))
+                white.SetUseSRGBColorSpace(True)
+                orm = pv.numpy_to_texture(np.full((2, 2, 3), 255, dtype=np.uint8))
+                actor = plotter.add_mesh(mesh, texture=white, pbr=True, metallic=1, roughness=1,
+                                         render=False)
+                actor.prop.SetTexture("albedoTex", white)
+                actor.prop.SetORMTexture(orm)
+                install_layered_preview(actor, pv, surfaces, [1, 1], material, height_blend=False,
+                                        transition=0.2, strength=1.0, texture_units=units)
+                plotter.render()
+                image = plotter.screenshot(return_img=True).astype(np.int16)
+                plotter.remove_actor(actor, render=False)
+                return image
+
+            unshadowed = render(0.0)
+            shadowed = render(1.0)
+            delta = unshadowed - shadowed
+            self.assertGreater(np.count_nonzero(delta[..., 0] > 3), 100)
+            self.assertGreater(np.count_nonzero(unshadowed[..., 1]), 1000)
+            self.assertLessEqual(np.abs(delta[..., 1]).max(), 1)
 
     def test_pom_render_matches_across_permuted_mixed_lod_tile_edge(self):
         import pyvista as pv

@@ -16,6 +16,7 @@ For extension-by-extension status across the advanced terrain material mission, 
 | World Tile 3D fast material mode | Fallback | Unsupported | Unsupported | Unsupported | Unsupported | Partial | Not applicable |
 | World Tile ADM export | Partial | Partial | Partial | Partial | Partial | Partial | Partial |
 | ADM validators | Partial | Partial | Partial | Partial | Partial | Partial | Not applicable |
+| ADM Studio (TypeScript) | Partial | Partial | Partial | Partial | Partial | Partial | Partial |
 | Shared ADM GPU codec | Not applicable | Partial | Not applicable | Not applicable | Not applicable | Partial | Partial |
 | World Tile CLI | Partial | Partial | Partial | Partial | Partial | Partial | Partial |
 | Independent container CLI | Not applicable | Not applicable | Not applicable | Not applicable | Not applicable | Not applicable | Not applicable |
@@ -114,10 +115,26 @@ For extension-by-extension status across the advanced terrain material mission, 
   renders parallax and POM with embedded PNG fallbacks. It rejects layouts
   outside its limited assumptions and is not an independent renderer or a
   general ADM viewer.
-- No separate web editor, standalone ADM editor, general-purpose viewer, or
-  independent runtime renderer was found in the repository. Blender's custom
-  shader editor uses the PBR fallback; its custom ENUM definitions and values
-  are preserved. Imports reject incompatible parameter names, types, ENUM
-  values, numeric, boolean or texture defaults, and metadata for an existing
-  definition.
-- Independent implementation certification requires separate render/reference comparisons.
+- ZSTD chunk compression (`ADM-CODEC-ZSTD-1`, `codec = 1`) is supported across
+  Python (stdlib 3.14+ `compression.zstd` or the `zstandard` package in
+  `adm-standard/tools/container.py` and `adm_blender/core/container.py`) and
+  Node.js (`node:zlib` in `adm-studio/src/adm/container.ts`). When no ZSTD
+  backend is available in a Python environment, decoding compressed chunks
+  reports `ADM_ERR_UNSUPPORTED_CODEC`.
+- All 24 registered ADM 1.0 extensions are supported across World Tile, Blender,
+  and ADM Studio for authoring/export/import and validation. Cycles SVM preview
+  for `ADM_terrain_anti_tiling_v1` and `ADM_terrain_stochastic_sampling_v1`
+  remains limited because Blender's shader graph has no exact unsigned 32-bit
+  hash path, and Cycles preview for `ADM_parallax_self_shadow_v1` remains
+  limited because Blender's shader graph has no direct-light-direction node path.
+- `adm-studio` provides an independent TypeScript/React ADM 1.0 studio,
+  container parser/writer (RAW and ZSTD), semantic validator across all 24
+  registered extensions, and interactive 3D viewer. Its conformance suite
+  (`adm-studio/src/adm/__tests__/conformance.test.ts`) is verified on all 32
+  conformance fixtures via `adm-standard/tools/verify_conformance_report.py`.
+  Blender's custom shader editor uses the PBR fallback; its custom ENUM
+  definitions and values are preserved. Imports reject incompatible parameter
+  names, types, ENUM values, numeric, boolean or texture defaults, and metadata
+  for an existing definition.
+- Independent visual/renderer interoperability certification still requires
+  separate golden-image and cross-renderer comparisons (`interoperabilityClaim: false`).

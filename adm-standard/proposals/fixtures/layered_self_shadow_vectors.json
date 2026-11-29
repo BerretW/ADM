@@ -1,0 +1,30 @@
+{
+  "status": "non-normative proposal",
+  "visibilityTolerance": 1e-12,
+  "vectors": [
+    {
+      "name": "zero strength preserves baseline",
+      "weights": [0.25, 0.75],
+      "visibilities": [1, 1],
+      "expectedVisibility": 1
+    },
+    {
+      "name": "first light",
+      "weights": [0.25, 0.75],
+      "visibilities": [0.2, 1],
+      "expectedVisibility": 0.8
+    },
+    {
+      "name": "second light",
+      "weights": [0.25, 0.75],
+      "visibilities": [1, 0.4],
+      "expectedVisibility": 0.55
+    },
+    {
+      "name": "inactive layer",
+      "weights": [0, 1],
+      "visibilities": [0, 1],
+      "expectedVisibility": 1
+    }
+  ]
+}

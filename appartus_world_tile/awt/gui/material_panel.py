@@ -9,16 +9,17 @@ import os
 import numpy as np
 from PySide6.QtCore import QSettings, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QImage, QPixmap
-from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDialog, QDoubleSpinBox, QFileDialog,
+from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog,
                                QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QInputDialog, QLabel,
-                               QListWidget, QMessageBox, QPushButton, QSlider, QSpinBox, QToolButton,
+                               QListWidget, QMessageBox, QPushButton, QSlider, QSpinBox, QTableWidget,
+                               QTableWidgetItem, QToolButton,
                                QVBoxLayout, QWidget)
 
 from ..bake import _linear_to_srgb, _srgb_to_linear
-from ..material import (CHANNELS, IMAGE_FILTER, MAX_BIOMES, MAX_SURFACES, MAX_TEXTURE_BYTES, MAX_TEXTURE_PIXELS,
-                        SURFACES_PER_BIOME, Band, Biome,
-                        BiomeSurface, MapSlot, Surface, TerrainMaterial, _eight_bit, normal_preview_array,
-                        prepare_texture)
+from ..material import (CHANNELS, IMAGE_FILTER, MATERIAL_DISTANCE_LOD_FEATURES, MAX_BIOMES, MAX_SURFACES,
+                        MAX_TEXTURE_BYTES, MAX_TEXTURE_PIXELS, SURFACES_PER_BIOME, Band, Biome,
+                        BiomeSurface, MapSlot, MaterialDistanceLodBand, MaterialDistanceLodSettings, Surface,
+                        TerrainMaterial, _eight_bit, normal_preview_array, prepare_texture)
 from ..material_set_import import apply_material_sets
 from .material_set_import import MaterialSetImportDialog
 
@@ -164,7 +165,9 @@ class MaterialPreview(QWidget):
         self._redraw(reset=self._actor is None)
 
     def set_material(self, material: TerrainMaterial) -> None:
-        settings = (material.parallax_mode, material.parallax_min_steps, material.parallax_max_steps)
+        settings = (material.parallax_mode, material.parallax_min_steps, material.parallax_max_steps,
+                    material.parallax_self_shadow.enabled, material.displacement.enabled,
+                    material.distance_lod.enabled)
         changed = settings != self._parallax_settings
         self._material = material
         self._parallax_settings = settings
@@ -346,10 +349,17 @@ class MaterialPreview(QWidget):
                 parallax = install_parallax(self._actor, self._pv, surface, self._material)
             except (OSError, ValueError) as exc:
                 error = f"Could not configure parallax preview: {exc}"
-        self.status.setText(error or "Drag to rotate, middle-drag to pan, wheel to zoom. "
+        message = error or ("Drag to rotate, middle-drag to pan, wheel to zoom. "
                             "Material mode applies supported maps; Height is a diagnostic view. "
                             + ("Parallax is configured. " if parallax else "Parallax is inactive. ")
                             + "Layer blending is not rendered in this view.")
+        if map_mode == "material" and self._material is not None:
+            from .preview_shader import unsupported_material_preview_effects
+
+            unsupported = unsupported_material_preview_effects(self._material)
+            if unsupported:
+                message += " Preview does not render: " + ", ".join(unsupported) + "."
+        self.status.setText(message)
         if reset:
             self.plotter.camera_position = "iso"
             self.plotter.reset_camera()
@@ -1086,6 +1096,113 @@ class BiomeEditor(QGroupBox):
         self._noise_hint(biome)
 
 
+class DistanceLodDialog(QDialog):
+    """Edit advisory distance bands without changing the material until accepted."""
+
+    def __init__(self, settings: MaterialDistanceLodSettings, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Material distance LOD")
+        self.resize(800, 360)
+        self.result_settings = None
+        layout = QVBoxLayout(self)
+        self.enabled = QCheckBox("Export material distance LOD preferences")
+        self.enabled.setChecked(settings.enabled)
+        layout.addWidget(self.enabled)
+        note = QLabel("Bands must be contiguous. Features are ordered, comma-separated IDs; "
+                      "an empty list requests no optional features. "
+                      "The AWT preview does not apply distance LOD.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        supported = QLabel("Feature IDs: " + ", ".join(MATERIAL_DISTANCE_LOD_FEATURES))
+        supported.setWordWrap(True)
+        layout.addWidget(supported)
+        self.bands = QTableWidget(0, 4)
+        self.bands.setHorizontalHeaderLabels(("Start (m)", "End (m)", "Transition (m)", "Preferred features"))
+        self.bands.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(self.bands)
+        for band in settings.bands:
+            self._append_band(band)
+        row = QHBoxLayout()
+        add = QPushButton("Add band")
+        remove = QPushButton("Remove last band")
+        row.addWidget(add)
+        row.addWidget(remove)
+        row.addStretch(1)
+        layout.addLayout(row)
+        self.error = QLabel()
+        self.error.setWordWrap(True)
+        layout.addWidget(self.error)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        add.clicked.connect(self._add_band)
+        remove.clicked.connect(self._remove_band)
+        self.enabled.toggled.connect(self._enabled_changed)
+        if settings.enabled and not settings.bands:
+            self._enabled_changed(True)
+
+    def _append_band(self, band: MaterialDistanceLodBand) -> None:
+        row = self.bands.rowCount()
+        self.bands.insertRow(row)
+        values = (repr(band.start_meters), repr(band.end_meters), repr(band.transition_meters),
+                  ", ".join(band.preferred_features))
+        for col, value in enumerate(values):
+            self.bands.setItem(row, col, QTableWidgetItem(value))
+
+    def _enabled_changed(self, enabled: bool) -> None:
+        if enabled and self.bands.rowCount() == 0:
+            self._append_band(MaterialDistanceLodBand(0.0, 100.0, 0.0, []))
+            self._append_band(MaterialDistanceLodBand(100.0, 1000.0, 0.0, []))
+
+    def _add_band(self) -> None:
+        count = self.bands.rowCount()
+        if count >= 8:
+            self.error.setText("Distance LOD supports at most eight bands.")
+            return
+        if not count:
+            self._enabled_changed(True)
+            return
+        try:
+            end = float(self.bands.item(count - 1, 1).text())
+        except ValueError:
+            self.error.setText("Enter a valid last-band end before adding a band.")
+            return
+        if not math.isfinite(end) or not 0 <= end < 1e9:
+            self.error.setText("The last-band end must be finite and below 1,000,000,000 m.")
+            return
+        features = [item.strip() for item in self.bands.item(count - 1, 3).text().split(",")]
+        self._append_band(MaterialDistanceLodBand(
+            end, min(1e9, max(end * 2, end + 100)), 0.0, features if features != [""] else []))
+        self.error.clear()
+
+    def _remove_band(self) -> None:
+        count = self.bands.rowCount()
+        if count <= 2:
+            self.error.setText("Distance LOD requires at least two bands.")
+            return
+        self.bands.removeRow(count - 1)
+        self.bands.item(count - 2, 2).setText("0.0")
+        self.error.clear()
+
+    def accept(self) -> None:
+        try:
+            bands = []
+            for row in range(self.bands.rowCount()):
+                features_text = self.bands.item(row, 3).text().strip()
+                features = [item.strip() for item in features_text.split(",")] if features_text else []
+                bands.append(MaterialDistanceLodBand(
+                    float(self.bands.item(row, 0).text()), float(self.bands.item(row, 1).text()),
+                    float(self.bands.item(row, 2).text()), features))
+            candidate = MaterialDistanceLodSettings(self.enabled.isChecked(), bands)
+            candidate.validate()
+        except ValueError as exc:
+            self.error.setText(str(exc))
+            return
+        self.result_settings = candidate
+        super().accept()
+
+
 class MaterialPanel(QWidget):
     """Edits a :class:`TerrainMaterial` in place; ``changed`` fires after every edit."""
 
@@ -1234,6 +1351,81 @@ class MaterialPanel(QWidget):
         effects_form.addRow("POM minimum steps", self.parallax_min_steps)
         effects_form.addRow("POM maximum steps", self.parallax_max_steps)
 
+        self_shadow = QGroupBox("Parallax self-shadow")
+        self_shadow_form = QFormLayout(self_shadow)
+        self.self_shadow_enabled = QCheckBox("Export self-shadow settings")
+        self.self_shadow_strength = QDoubleSpinBox()
+        self.self_shadow_strength.setRange(0.0, 1.0)
+        self.self_shadow_strength.setDecimals(3)
+        self.self_shadow_bias = QDoubleSpinBox()
+        self.self_shadow_bias.setRange(0.0, 0.1)
+        self.self_shadow_bias.setDecimals(5)
+        self.self_shadow_minimum_light_z = QDoubleSpinBox()
+        self.self_shadow_minimum_light_z.setDecimals(6)
+        self.self_shadow_minimum_light_z.setRange(0.000001, 1.0)
+        self.self_shadow_min_steps = QSpinBox()
+        self.self_shadow_min_steps.setRange(1, 256)
+        self.self_shadow_max_steps = QSpinBox()
+        self.self_shadow_max_steps.setRange(1, 256)
+        self_shadow_note = QLabel(
+            "Requires parallax occlusion. Detailed preview renders self-shadow without anti-tiling, "
+            "stochastic sampling, or triplanar projection.")
+        self_shadow_note.setWordWrap(True)
+        self_shadow_form.addRow(self.self_shadow_enabled)
+        self_shadow_form.addRow("Strength", self.self_shadow_strength)
+        self_shadow_form.addRow("Bias", self.self_shadow_bias)
+        self_shadow_form.addRow("Minimum light Z", self.self_shadow_minimum_light_z)
+        self_shadow_form.addRow("Minimum steps", self.self_shadow_min_steps)
+        self_shadow_form.addRow("Maximum steps", self.self_shadow_max_steps)
+        self_shadow_form.addRow(self_shadow_note)
+
+        displacement = QGroupBox("Material displacement")
+        displacement_form = QFormLayout(displacement)
+        self.displacement_enabled = QCheckBox("Enable geometric displacement")
+        self.displacement_texture = TexturePicker("Choose displacement texture", allow_scalar=True,
+                                                  allow_color=False)
+        self.displacement_texture.encoding.hide()
+        self.displacement_channel = QComboBox()
+        self.displacement_channel.addItems(["R", "G", "B", "A"])
+        self.displacement_invert = QCheckBox("Invert selected channel")
+        self.displacement_scale = QDoubleSpinBox()
+        self.displacement_scale.setDecimals(5)
+        self.displacement_scale.setRange(0.0, 1000.0)
+        self.displacement_reference = QDoubleSpinBox()
+        self.displacement_reference.setDecimals(5)
+        self.displacement_reference.setRange(0.0, 1.0)
+        self.displacement_maximum = QDoubleSpinBox()
+        self.displacement_maximum.setDecimals(5)
+        self.displacement_maximum.setRange(0.0, 1000.0)
+        self.displacement_subdivision = QSpinBox()
+        self.displacement_subdivision.setRange(0, 8)
+        self.displacement_geometry_state = QComboBox()
+        self.displacement_geometry_state.addItem("Base geometry", "BASE")
+        self.displacement_geometry_state.addItem("Already baked", "DISPLACEMENT_BAKED")
+        self.displacement_note = QLabel(
+            "Detailed preview checks selected tile boundaries and has a triangle budget. "
+            "Displacement follows each base triangle's normal and may open gaps within uneven terrain. "
+            "Collision geometry is not changed. Disable displacement for already baked geometry.")
+        self.displacement_note.setWordWrap(True)
+        displacement_form.addRow(self.displacement_enabled)
+        displacement_form.addRow("Texture", self.displacement_texture)
+        displacement_form.addRow("Channel", self.displacement_channel)
+        displacement_form.addRow(self.displacement_invert)
+        displacement_form.addRow("Scale (m)", self.displacement_scale)
+        displacement_form.addRow("Reference height", self.displacement_reference)
+        displacement_form.addRow("Maximum displacement (m)", self.displacement_maximum)
+        displacement_form.addRow("Subdivision level", self.displacement_subdivision)
+        displacement_form.addRow("Geometry state", self.displacement_geometry_state)
+        displacement_form.addRow(self.displacement_note)
+
+        distance_lod = QGroupBox("Material distance LOD")
+        distance_layout = QVBoxLayout(distance_lod)
+        self.distance_lod_status = QLabel()
+        self.distance_lod_status.setWordWrap(True)
+        self.distance_lod_edit = QPushButton("Configure distance bands...")
+        distance_layout.addWidget(self.distance_lod_status)
+        distance_layout.addWidget(self.distance_lod_edit)
+
         layout = QVBoxLayout(self)
         layout.addWidget(intro)
         layout.addWidget(self.warnings)
@@ -1242,6 +1434,9 @@ class MaterialPanel(QWidget):
         layout.addWidget(metadata)
         layout.addWidget(blending)
         layout.addWidget(effects)
+        layout.addWidget(self_shadow)
+        layout.addWidget(displacement)
+        layout.addWidget(distance_lod)
         layout.addStretch(1)
 
         self.surface_list.currentRowChanged.connect(self._show_surface)
@@ -1271,6 +1466,19 @@ class MaterialPanel(QWidget):
                      self.parallax_min_steps, self.parallax_max_steps):
             spin.valueChanged.connect(self._global_edited)
         self.parallax_mode.currentIndexChanged.connect(self._global_edited)
+        self.self_shadow_enabled.toggled.connect(self._self_shadow_edited)
+        for spin in (self.self_shadow_strength, self.self_shadow_bias, self.self_shadow_minimum_light_z,
+                     self.self_shadow_min_steps, self.self_shadow_max_steps):
+            spin.valueChanged.connect(self._self_shadow_edited)
+        self.displacement_enabled.toggled.connect(self._displacement_edited)
+        self.displacement_texture.changed.connect(self._displacement_edited)
+        self.displacement_channel.currentIndexChanged.connect(self._displacement_edited)
+        self.displacement_invert.toggled.connect(self._displacement_edited)
+        for spin in (self.displacement_scale, self.displacement_reference, self.displacement_maximum,
+                     self.displacement_subdivision):
+            spin.valueChanged.connect(self._displacement_edited)
+        self.displacement_geometry_state.currentIndexChanged.connect(self._displacement_edited)
+        self.distance_lod_edit.clicked.connect(self._edit_distance_lod)
         self.fit.clicked.connect(self.fit_requested)
         self.terrain_setup.clicked.connect(self.terrain_setup_requested)
         self.save_preset.clicked.connect(self.save_preset_requested)
@@ -1313,6 +1521,25 @@ class MaterialPanel(QWidget):
         self.parallax_mode.setCurrentIndex(mode_index)
         self.parallax_min_steps.setValue(material.parallax_min_steps)
         self.parallax_max_steps.setValue(material.parallax_max_steps)
+        shadow = material.parallax_self_shadow
+        self.self_shadow_enabled.setChecked(shadow.enabled)
+        self.self_shadow_strength.setValue(shadow.strength)
+        self.self_shadow_bias.setValue(shadow.bias)
+        self.self_shadow_minimum_light_z.setValue(shadow.minimum_light_z)
+        self.self_shadow_min_steps.setValue(shadow.min_steps)
+        self.self_shadow_max_steps.setValue(shadow.max_steps)
+        displacement = material.displacement
+        self.displacement_enabled.setChecked(displacement.enabled)
+        self.displacement_texture.set_path(displacement.path)
+        self.displacement_channel.setCurrentIndex(displacement.channel)
+        self.displacement_invert.setChecked(displacement.invert)
+        self.displacement_scale.setValue(displacement.scale_meters)
+        self.displacement_reference.setValue(displacement.reference_height)
+        self.displacement_maximum.setValue(displacement.max_displacement_meters)
+        self.displacement_subdivision.setValue(displacement.subdivision_level)
+        self.displacement_geometry_state.setCurrentIndex(
+            self.displacement_geometry_state.findData(displacement.geometry_state))
+        self._update_distance_lod_status()
         self._loading = False
         self._refresh_lists(0, 0)
 
@@ -1330,7 +1557,21 @@ class MaterialPanel(QWidget):
     def refresh(self) -> None:
         """Reload after the material was changed elsewhere (fit, paint)."""
         self.surface_editor.set_physical_materials(self._material.physical_materials)
+        self._update_distance_lod_status()
         self._refresh_lists(self.surface_list.currentRow(), self.biome_list.currentRow())
+
+    def _update_distance_lod_status(self) -> None:
+        settings = self._material.distance_lod
+        state = f"Enabled ({len(settings.bands)} bands)" if settings.enabled else "Disabled"
+        self.distance_lod_status.setText(f"{state}. The AWT preview does not apply distance LOD.")
+
+    def _edit_distance_lod(self) -> None:
+        dialog = DistanceLodDialog(self._material.distance_lod, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            assert dialog.result_settings is not None
+            self._material.distance_lod = dialog.result_settings
+            self._update_distance_lod_status()
+            self.changed.emit()
 
     # ------------------------------------------------------------ lists
     def _refresh_lists(self, surface_row: int, biome_row: int) -> None:
@@ -1427,6 +1668,39 @@ class MaterialPanel(QWidget):
         if name == "terrain_shader_version" and value() == "2.0.0" and self.auto_upgrade_shader.isChecked():
             self.auto_upgrade_shader.setChecked(False)
             self.shader_upgrade_status.setText("Automatic upgrade disabled because you selected the legacy profile.")
+        self._emit()
+
+    def _self_shadow_edited(self) -> None:
+        if self._loading:
+            return
+        controls = {
+            self.self_shadow_enabled: ("enabled", self.self_shadow_enabled.isChecked),
+            self.self_shadow_strength: ("strength", self.self_shadow_strength.value),
+            self.self_shadow_bias: ("bias", self.self_shadow_bias.value),
+            self.self_shadow_minimum_light_z: ("minimum_light_z", self.self_shadow_minimum_light_z.value),
+            self.self_shadow_min_steps: ("min_steps", self.self_shadow_min_steps.value),
+            self.self_shadow_max_steps: ("max_steps", self.self_shadow_max_steps.value),
+        }
+        name, value = controls[self.sender()]
+        setattr(self._material.parallax_self_shadow, name, value())
+        self._emit()
+
+    def _displacement_edited(self) -> None:
+        if self._loading:
+            return
+        controls = {
+            self.displacement_enabled: ("enabled", self.displacement_enabled.isChecked),
+            self.displacement_texture: ("path", self.displacement_texture.path),
+            self.displacement_channel: ("channel", self.displacement_channel.currentIndex),
+            self.displacement_invert: ("invert", self.displacement_invert.isChecked),
+            self.displacement_scale: ("scale_meters", self.displacement_scale.value),
+            self.displacement_reference: ("reference_height", self.displacement_reference.value),
+            self.displacement_maximum: ("max_displacement_meters", self.displacement_maximum.value),
+            self.displacement_subdivision: ("subdivision_level", self.displacement_subdivision.value),
+            self.displacement_geometry_state: ("geometry_state", self.displacement_geometry_state.currentData),
+        }
+        name, value = controls[self.sender()]
+        setattr(self._material.displacement, name, value())
         self._emit()
 
     def _auto_upgrade_toggled(self, enabled: bool) -> None:

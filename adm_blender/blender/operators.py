@@ -2594,6 +2594,48 @@ class ADM_OT_material_set_map_factor(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class ADM_OT_material_distance_lod_band_add(bpy.types.Operator):
+    """Add a contiguous distance band to ADM_material_distance_lod_v1"""
+    bl_idname = "adm.material_distance_lod_band_add"
+    bl_label = "Add Distance Band"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        mat = _active_material(context)
+        if mat is None:
+            return {"CANCELLED"}
+        bands = mat.adm.distance_lod_bands
+        if len(bands) >= 8:
+            self.report({"ERROR"}, "Material Distance LOD supports at most 8 bands")
+            return {"CANCELLED"}
+        prev_end = bands[-1].end_meters if len(bands) > 0 else 0.0
+        band = bands.add()
+        band.start_meters = prev_end
+        band.end_meters = min(1e9, prev_end + 100.0)
+        band.transition_meters = 0.0
+        band.preferred_features = ""
+        return {"FINISHED"}
+
+
+class ADM_OT_material_distance_lod_band_remove(bpy.types.Operator):
+    """Remove the last distance band from ADM_material_distance_lod_v1"""
+    bl_idname = "adm.material_distance_lod_band_remove"
+    bl_label = "Remove Distance Band"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        mat = _active_material(context)
+        if mat is None:
+            return {"CANCELLED"}
+        bands = mat.adm.distance_lod_bands
+        if len(bands) <= 2:
+            self.report({"ERROR"}, "Material Distance LOD requires at least 2 bands")
+            return {"CANCELLED"}
+        bands.remove(len(bands) - 1)
+        bands[-1].transition_meters = 0.0
+        return {"FINISHED"}
+
+
 # --------------------------------------------------------------------------------------------------
 # validation
 # --------------------------------------------------------------------------------------------------
@@ -2693,6 +2735,7 @@ CLASSES = (
     ADM_OT_material_texture_uv,
     ADM_OT_material_texture_alpha,
     ADM_OT_material_link_clip, ADM_OT_material_key_param, ADM_OT_material_set_map_factor,
+    ADM_OT_material_distance_lod_band_add, ADM_OT_material_distance_lod_band_remove,
     ADM_OT_create_terrain_heightmap, ADM_OT_terrain_preview_fixed_grid,
     ADM_OT_terrain_apply_tiling, ADM_OT_terrain_sync_borders,
     ADM_OT_terrain_cancel_preview, ADM_OT_terrain_guide,

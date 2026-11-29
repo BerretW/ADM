@@ -11,12 +11,12 @@ import os
 from dataclasses import asdict, dataclass, field
 
 from . import __version__
-from .adm_export import ExportSettings
+from .adm_export import CHUNK_CODECS, ExportSettings
 from .material import TerrainMaterial
 from .pipeline import BuildParams
 
 PROJECT_FORMAT = "apparatus-world-tile-project"
-PROJECT_VERSION = 20
+PROJECT_VERSION = 21
 PROJECT_EXTENSION = ".awtp"
 PROJECT_FILTER = "Apparatus World Tile project (*.awtp)"
 
@@ -54,6 +54,8 @@ class Project:
             export.pop("gpu_container")
             export.pop("gpu_encoding")
             export.pop("convert_gpu_sources")
+        if self.export.chunk_codec == "RAW":
+            export.pop("chunk_codec", None)
         return {
             "format": PROJECT_FORMAT,
             "format_version": PROJECT_VERSION,
@@ -91,6 +93,8 @@ class Project:
             if key in ExportSettings.__dataclass_fields__ and key != "out_dir":
                 if key == "convert_gpu_sources" and not isinstance(value, bool):
                     raise ValueError("GPU source conversion setting must be true or false")
+                if key == "chunk_codec" and (not isinstance(value, str) or value not in CHUNK_CODECS):
+                    raise ValueError("Unsupported chunk codec; choose RAW or ZSTD")
                 setattr(export, key, type(getattr(export, key))(value))
         if version < 7 and "palette_conflict_policy" not in export_data:
             export.palette_conflict_policy = "APPROXIMATE"
