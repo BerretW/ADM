@@ -522,8 +522,6 @@ export async function convert3DVehicleToAdm(
       componentType: 'F32',
       type: 'VEC3',
       count: vCount,
-      min: part.bboxMin,
-      max: part.bboxMax,
     });
     const normAcc = accessors.length;
     accessors.push({ bufferView: normBv, componentType: 'F32', type: 'VEC3', count: vCount });

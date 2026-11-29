@@ -261,6 +261,25 @@ export interface AdmTerrainMacroNormalExt {
   layerInfluence?: [number, number, number, number] | number[];
 }
 
+export interface AdmTerrainDetailMapsExt {
+  version: string;
+  surfaceIds: string[];
+  layerMaps: Array<{
+    surfaceId: string;
+    albedo?: { texture: AdmTextureRef; [key: string]: unknown };
+    normal?: { texture: AdmTextureRef; [key: string]: unknown };
+    roughness?: { texture: AdmTextureRef; [key: string]: unknown };
+    [key: string]: unknown;
+  }>;
+}
+
+export interface AdmMaterialDisplacementExt {
+  version: string;
+  displacementTexture: AdmTextureRef;
+  channel: string;
+  [key: string]: unknown;
+}
+
 export interface AdmMaterial {
   name?: string;
   animationId?: string;
@@ -289,6 +308,8 @@ export interface AdmMaterial {
     ADM_terrain_control_map_v1?: AdmTerrainControlMapExt;
     ADM_terrain_macro_color_v1?: AdmTerrainMacroColorExt;
     ADM_terrain_macro_normal_v1?: AdmTerrainMacroNormalExt;
+    ADM_terrain_detail_maps_v1?: AdmTerrainDetailMapsExt;
+    ADM_material_displacement_v1?: AdmMaterialDisplacementExt;
     [key: string]: any;
   };
 }

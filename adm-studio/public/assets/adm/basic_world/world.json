@@ -1,0 +1,14 @@
+{
+  "format": "apparatus-world-tile-export",
+  "format_version": 10,
+  "generator": "Apparatus World Tile 0.7.17 (ADM 1.0)",
+  "tile_size_m": 64,
+  "tiles_x": 2,
+  "tiles_y": 2,
+  "tiles": {
+    "x000_y000": { "file": "x000_y000.adm", "origin_m": [0, 0, 0], "size_m": [64, 32] },
+    "x001_y000": { "file": "x001_y000.adm", "origin_m": [64, 0, 0], "size_m": [64, 32] },
+    "x000_y001": { "file": "x000_y001.adm", "origin_m": [0, 32, 0], "size_m": [64, 64] },
+    "x001_y001": { "file": "x001_y001.adm", "origin_m": [64, 32, 0], "size_m": [64, 64] }
+  }
+}

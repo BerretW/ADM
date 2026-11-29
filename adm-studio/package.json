@@ -10,7 +10,8 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "test": "node --import tsx --test src/adm/__tests__/humanoidGenerator.test.ts src/adm/__tests__/conformance.test.ts",
-    "test:renderer": "node --import tsx --test src/adm/__tests__/renderer.test.ts"
+    "test:renderer": "node --import tsx --test src/adm/__tests__/renderer.test.ts",
+    "test:interop": "node --import tsx --test src/adm/__tests__/blenderInterop.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

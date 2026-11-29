@@ -10,6 +10,8 @@ import {
   decodeAccessorFlat,
   invertMat4ColumnMajor,
   mulMat4ColumnMajor,
+  encodePngRgba,
+  readBufferViewBytes,
   sha256Bytes,
   writeAdmContainerBytes,
 } from '../container';
@@ -96,6 +98,50 @@ import {
 } from '../arenaCollision';
 
 describe('ADM 1.0 Normative Humanoid Generator & Skinning Test Suite (§2, §10, §11)', () => {
+  it('rejects non-normative fields that Blender cannot import', () => {
+    const generated = generateHumanoidAdm({ mode: 'skinned', includeLods: true, includeSocketsAndHitboxes: true });
+    const parsed = parseAndValidateAdm(generated.admBytes, 'source.adm');
+    const doc = structuredClone(generated.doc);
+    Object.assign(doc.accessors[0], { min: [0, 0, 0] });
+    Object.assign(doc.skins![0], { skeleton: 0 });
+    Object.assign(doc.colliders![0], { id: 'legacy' });
+    Object.assign(doc.physicalMaterials![0], { density: 1 });
+    Object.assign(doc.hitboxes![0], { damageMultiplier: 2 });
+    Object.assign(doc.attachments![0], { offset: [0, 0, 0] });
+    Object.assign(doc.lodGroups![0], { id: 'legacy' });
+    Object.assign(doc.lodGroups![0].levels[0], { screenCoverage: 1 });
+    Object.assign(doc.materials![1].extensions!.ADM_material_layers_v1!.base, { baseColorTexture: { index: 0 } });
+    const bytes = writeAdmContainerBytes('ADM0', doc, parsed.chunks.map((chunk) => ({
+      chunkId: chunk.chunkId, chunkType: chunk.chunkType, payload: chunk.payload, required: chunk.required,
+    })));
+    const result = parseAndValidateAdm(bytes, 'invalid-fields.adm');
+    for (const expected of [
+      'accessors[0].min', 'skins[0].skeleton', 'colliders[0].id',
+      'physicalMaterials[0].density', 'hitboxes[0].damageMultiplier', 'attachments[0].offset',
+      'lodGroups[0].id', 'lodGroups[0].levels[0].screenCoverage',
+      'materials[1].extensions.ADM_material_layers_v1.base.baseColorTexture',
+    ]) {
+      assert.ok(result.issues.some((issue) => issue.code === 'OBJECT_UNKNOWN_FIELD' && issue.path === expected), expected);
+    }
+  });
+
+  it('rejects UV selectors on shared-world macro textures', () => {
+    const source = parseAndValidateAdm(new Uint8Array(fs.readFileSync(
+      path.resolve(process.cwd(), 'public/assets/adm/reference_world/x000_y000.adm'),
+    )), 'tile.adm') as ParsedAdmContainer<AdmModelDocument>;
+    assert.equal(source.ok, true);
+    const doc = structuredClone(source.doc!);
+    const ext = doc.materials![0].extensions!;
+    ext.ADM_terrain_macro_color_v1!.texture.texCoord = 0;
+    ext.ADM_terrain_macro_normal_v1!.texture.texCoord = 1;
+    const bytes = writeAdmContainerBytes('ADM0', doc, source.chunks.map((chunk) => ({
+      chunkId: chunk.chunkId, chunkType: chunk.chunkType, payload: chunk.payload, required: chunk.required,
+    })));
+    const result = parseAndValidateAdm(bytes, 'invalid-macro-uv.adm');
+    assert.ok(result.issues.some((issue) => issue.code === 'TERRAIN_MACRO_COLOR_TEXCOORD'));
+    assert.ok(result.issues.some((issue) => issue.code === 'TERRAIN_MACRO_NORMAL_TEXCOORD'));
+  });
+
   // 1. Structural validity via reference ADM validator + negative catches
   it('1. passes structural & semantic ADM 1.0 validation for Skinned, Rigid, and .adm_anim outputs (and rejects malformed §10 skins)', () => {
     const skinned = generateHumanoidAdm({
@@ -136,10 +182,10 @@ describe('ADM 1.0 Normative Humanoid Generator & Skinning Test Suite (§2, §10,
       assert.equal(Buffer.compare(diskBytes, expectedBytes), 0, `${relFile} differs from deterministic generator`);
     }
 
-    // Verify Rigid mode explicitly has 19 joints, 17 meshes, NO skin, NO JOINTS_0/WEIGHTS_0
+    // Rigid meshes are unskinned, but the skeleton profile still requires a skin.
     assert.equal(rigid.summary.jointCount, 19);
     assert.equal(rigid.summary.meshCount, 17);
-    assert.equal(rigid.doc.skins, undefined);
+    assert.equal(rigid.doc.skins?.length, 1);
     assert.equal(
       rigid.doc.nodes.some((n) => n.skin !== undefined),
       false
@@ -1592,6 +1638,18 @@ describe('ADM 1.0 Normative Humanoid Generator & Skinning Test Suite (§2, §10,
     assert.equal(assembledAll.doc?.physicalMaterials?.length, 4); // deduplicated across all 4 tiles!
     assert.equal(assembledAll.doc?.materials?.length, 1); // deduplicated shared terrain material across all 4 tiles!
 
+    const compliantColliderWorld = {
+      ...loadedWorld,
+      tiles: loadedTiles.map((tile) => {
+        const doc = structuredClone(tile.container.doc) as AdmModelDocument;
+        for (const collider of doc.colliders ?? []) delete collider.id;
+        return { ...tile, container: { ...tile.container, doc } };
+      }),
+    };
+    const compliantColliders = assembleAdmWorldContainer(compliantColliderWorld, 'ALL');
+    assert.equal(compliantColliders.ok, true, JSON.stringify(compliantColliders.issues));
+    assert.ok(compliantColliders.doc!.colliders!.every((collider) => !('id' in collider)));
+
     // Single tile selection returns that tile's container
     const singleTile = assembleAdmWorldContainer(loadedWorld, 'x001_y000');
     assert.equal(singleTile.fileName, 'x001_y000.adm');
@@ -1723,6 +1781,147 @@ describe('ADM 1.0 Normative Humanoid Generator & Skinning Test Suite (§2, §10,
     const distinctImages = assembleAdmWorldContainer(distinctImagesWorld, 'ALL');
     assert.equal(distinctImages.ok, true);
     assert.equal(distinctImages.doc?.images?.filter((image) => image.name === 'dedupe-probe').length, 2);
+
+    const roleSource = loadedTiles[1].container as ParsedAdmContainer<AdmModelDocument>;
+    const roleDoc = structuredClone(roleSource.doc!);
+    const roleTexture = roleDoc.textures!.find((texture) => texture.source === 35)!;
+    roleDoc.images!.unshift(structuredClone(roleDoc.images![0]));
+    for (const texture of roleDoc.textures!) {
+      texture.source++;
+      if (texture.fallbackSource !== undefined) texture.fallbackSource++;
+    }
+    roleTexture.extensions = {
+      ADM_texture_role_fallback_v1: {
+        version: '1.0.0',
+        fallbacks: [{ role: 'CORE_PBR_NORMAL', source: 37 }],
+      },
+    };
+    roleDoc.materials![0].normalTexture = { index: roleDoc.textures!.indexOf(roleTexture) };
+    roleDoc.extensionsUsed!.push('ADM_texture_role_fallback_v1');
+    roleDoc.extensionsRequired!.push('ADM_texture_role_fallback_v1');
+    const roleBytes = writeAdmContainerBytes('ADM0', roleDoc, roleSource.chunks.map((chunk) => ({
+      chunkId: chunk.chunkId, chunkType: chunk.chunkType, payload: chunk.payload, required: chunk.required,
+    })));
+    const roleTile = parseAndValidateAdm(roleBytes, 'role-fallback.adm') as ParsedAdmContainer<AdmModelDocument>;
+    assert.equal(roleTile.ok, true, JSON.stringify(roleTile.issues));
+    const roleWorld = {
+      ...loadedWorld,
+      tiles: [loadedTiles[0], { ...loadedTiles[1], container: roleTile }],
+    };
+    const assembledRole = assembleAdmWorldContainer(roleWorld, 'ALL');
+    assert.equal(assembledRole.ok, true, JSON.stringify(assembledRole.issues));
+    const roleMaterial = assembledRole.doc!.materials!.find((material) =>
+      material.normalTexture &&
+      assembledRole.doc!.textures![material.normalTexture.index].extensions?.ADM_texture_role_fallback_v1);
+    assert.ok(roleMaterial?.normalTexture);
+    const mergedRoleTexture = assembledRole.doc!.textures![roleMaterial.normalTexture.index];
+    const roleIndex = mergedRoleTexture.extensions!.ADM_texture_role_fallback_v1!.fallbacks[0].source;
+    const expectedImage = roleDoc.images![37];
+    const actualImage = assembledRole.doc!.images![roleIndex];
+    assert.equal(actualImage.mimeType, expectedImage.mimeType);
+    const expectedBytes = readBufferViewBytes(roleDoc, roleTile.chunks, expectedImage.bufferView!);
+    const actualBytes = readBufferViewBytes(assembledRole.doc!, assembledRole.chunks, actualImage.bufferView!);
+    assert.ok(expectedBytes && actualBytes);
+    assert.deepEqual(actualBytes.bytes, expectedBytes.bytes);
+    assert.ok(assembledRole.doc!.textures!.some((texture) =>
+      texture.source === mergedRoleTexture.source &&
+      texture.fallbackSource === mergedRoleTexture.fallbackSource &&
+      !texture.extensions?.ADM_texture_role_fallback_v1));
+
+    const extensionDoc = structuredClone(roleSource.doc!);
+    const extensionMaterial = extensionDoc.materials![0];
+    const surfaceIds = extensionMaterial.extensions!.ADM_terrain_surface_v1!.surfaceIds;
+    const albedoIndex = extensionDoc.textures!.length;
+    extensionDoc.textures!.push(structuredClone(extensionDoc.textures![0]));
+    const heightIndex = extensionDoc.textures!.length;
+    extensionDoc.textures!.push(structuredClone(extensionDoc.textures![4]));
+    extensionMaterial.extensions!.ADM_terrain_detail_maps_v1 = {
+      version: '1.0.0', surfaceIds,
+      layerMaps: surfaceIds.map((surfaceId, index) => ({
+        surfaceId, ...(index === 0 ? { albedo: { texture: { index: albedoIndex } } } : {}),
+      })),
+    };
+    extensionMaterial.extensions!.ADM_material_displacement_v1 = {
+      version: '1.0.0', enabled: false, displacementTexture: { index: heightIndex }, channel: 'R',
+      invert: false, scaleMeters: 0.1, referenceHeight: 0.5, maxDisplacementMeters: 0.1,
+      direction: 'GEOMETRIC_NORMAL', geometryState: 'BASE', subdivisionLevel: 0,
+      lodPolicy: 'RECOMPUTE_EACH_LOD',
+    };
+    extensionDoc.extensionsUsed!.push('ADM_terrain_detail_maps_v1', 'ADM_material_displacement_v1');
+    extensionDoc.extensionsRequired!.push('ADM_terrain_detail_maps_v1');
+    const extensionBytes = writeAdmContainerBytes('ADM0', extensionDoc, roleSource.chunks.map((chunk) => ({
+      chunkId: chunk.chunkId, chunkType: chunk.chunkType, payload: chunk.payload, required: chunk.required,
+    })));
+    const extensionTile = parseAndValidateAdm(extensionBytes, 'extension-textures.adm') as ParsedAdmContainer<AdmModelDocument>;
+    assert.equal(extensionTile.ok, true, JSON.stringify(extensionTile.issues));
+    const extensionWorld = {
+      ...loadedWorld,
+      tiles: [loadedTiles[0], { ...loadedTiles[1], container: extensionTile }],
+    };
+    const assembledExtensions = assembleAdmWorldContainer(extensionWorld, 'ALL');
+    assert.equal(assembledExtensions.ok, true, JSON.stringify(assembledExtensions.issues));
+    const mergedExtensionMaterial = assembledExtensions.doc!.materials!.find((material) =>
+      material.extensions?.ADM_terrain_detail_maps_v1);
+    assert.ok(mergedExtensionMaterial);
+    const mergedDetail = mergedExtensionMaterial.extensions!.ADM_terrain_detail_maps_v1!.layerMaps[0].albedo!.texture.index;
+    const mergedDisplacement = mergedExtensionMaterial.extensions!.ADM_material_displacement_v1!.displacementTexture.index;
+    assert.equal(assembledExtensions.doc!.textures![mergedDetail].source, assembledExtensions.doc!.textures![0].source);
+    assert.equal(assembledExtensions.doc!.textures![mergedDisplacement].source, assembledExtensions.doc!.textures![4].source);
+
+    const layeredFixture = parseAndValidateAdm(
+      new Uint8Array(fs.readFileSync(path.resolve(process.cwd(), 'public/assets/adm/shader_layered.adm'))),
+      'shader_layered.adm',
+    ) as ParsedAdmContainer<AdmModelDocument>;
+    assert.equal(layeredFixture.ok, true);
+    const layeredDoc = structuredClone(roleSource.doc!);
+    const pngSource = layeredDoc.textures![0].fallbackSource!;
+    const layerTexture = layeredDoc.textures!.length;
+    layeredDoc.textures!.push({ source: pngSource });
+    const paletteChunkId = Math.max(...roleSource.chunks.map((chunk) => chunk.chunkId)) + 1;
+    const paletteBytes = encodePngRgba(1, 1, new Uint8Array([128, 200, 80, 255]));
+    const paletteView = layeredDoc.bufferViews.length;
+    layeredDoc.bufferViews.push({ chunkId: paletteChunkId, byteOffset: 0, byteLength: paletteBytes.length });
+    const paletteImage = layeredDoc.images!.length;
+    layeredDoc.images!.push({ bufferView: paletteView, mimeType: 'image/png' });
+    const paletteSampler = layeredDoc.samplers!.length;
+    layeredDoc.samplers!.push({ magFilter: 'NEAREST', minFilter: 'NEAREST' });
+    const paletteTexture = layeredDoc.textures!.length;
+    layeredDoc.textures!.push({ source: paletteImage, sampler: paletteSampler });
+    layeredDoc.textures!.push({ source: paletteImage, sampler: paletteSampler });
+    const layeredMaterial = structuredClone(layeredFixture.doc!.materials![0]);
+    const layers = layeredMaterial.extensions!.ADM_material_layers_v1!;
+    layers.maskTexture = { index: layerTexture };
+    layeredMaterial.extensions!.ADM_vertex_control_v1 = { tintPalette: { index: paletteTexture + 1 } };
+    layeredDoc.materials!.push(layeredMaterial);
+    for (const name of ['ADM_material_layers_v1', 'ADM_vertex_control_v1']) {
+      if (!layeredDoc.extensionsUsed!.includes(name)) layeredDoc.extensionsUsed!.push(name);
+      if (!layeredDoc.extensionsRequired!.includes(name)) layeredDoc.extensionsRequired!.push(name);
+    }
+    const layeredBytes = writeAdmContainerBytes('ADM0', layeredDoc, [
+      ...roleSource.chunks.map((chunk) => ({
+        chunkId: chunk.chunkId, chunkType: chunk.chunkType, payload: chunk.payload, required: chunk.required,
+      })),
+      { chunkId: paletteChunkId, chunkType: 'IMAG', payload: paletteBytes, required: true },
+    ]);
+    const layeredTile = parseAndValidateAdm(layeredBytes, 'layered-textures.adm') as ParsedAdmContainer<AdmModelDocument>;
+    assert.equal(layeredTile.ok, true, JSON.stringify(layeredTile.issues));
+    const layeredWorld = { ...loadedWorld, tiles: [loadedTiles[0], { ...loadedTiles[1], container: layeredTile }] };
+    const assembledLayered = assembleAdmWorldContainer(layeredWorld, 'ALL');
+    assert.equal(assembledLayered.ok, true, JSON.stringify(assembledLayered.issues));
+    const mergedLayersMaterial = assembledLayered.doc!.materials!.find((material) => material.extensions?.ADM_material_layers_v1);
+    assert.ok(mergedLayersMaterial);
+    const mergedLayers = mergedLayersMaterial.extensions!.ADM_material_layers_v1!;
+    const maskTexture = assembledLayered.doc!.textures![mergedLayers.maskTexture!.index];
+    assert.equal(assembledLayered.doc!.images![maskTexture.source].mimeType, 'image/png');
+    const source = readBufferViewBytes(assembledLayered.doc!, assembledLayered.chunks, assembledLayered.doc!.images![maskTexture.source].bufferView!);
+    const expected = readBufferViewBytes(layeredDoc, layeredTile.chunks, layeredDoc.images![pngSource].bufferView!);
+    assert.ok(source && expected);
+    assert.deepEqual(source.bytes, expected.bytes);
+    const mergedPalette = mergedLayersMaterial.extensions!.ADM_vertex_control_v1!.tintPalette!.index;
+    const mergedPaletteImage = assembledLayered.doc!.images![assembledLayered.doc!.textures![mergedPalette].source];
+    const mergedPaletteBytes = readBufferViewBytes(assembledLayered.doc!, assembledLayered.chunks, mergedPaletteImage.bufferView!);
+    assert.ok(mergedPaletteBytes);
+    assert.deepEqual(mergedPaletteBytes.bytes, paletteBytes);
 
     singleDoc.images![0].uri = '../layer0_grass_albedo.ktx2';
     const invalidUriBytes = writeAdmContainerBytes(

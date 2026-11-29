@@ -77,6 +77,23 @@ export default function App() {
   const [showBvhGhostRig, setShowBvhGhostRig] = useState<boolean>(false);
   const [loadedWorld, setLoadedWorld] = useState<LoadedAdmWorld | null>(null);
   const [activeWorldTileId, setActiveWorldTileId] = useState<string | 'ALL'>('ALL');
+  const worldSize = useMemo(() => {
+    if (!loadedWorld?.tiles.length) return null;
+    if (loadedWorld.tiles.some((tile) =>
+      !Array.isArray(tile.origin_m) || !Array.isArray(tile.size_m) ||
+      [0, 1].some((axis) => !Number.isFinite(tile.origin_m[axis]) ||
+        !Number.isFinite(tile.size_m[axis]) || tile.size_m[axis] < 0))) return null;
+    return [0, 1].map((axis) => {
+      const bounds = loadedWorld.tiles.reduce(
+        ([start, end], tile) => [
+          Math.min(start, tile.origin_m[axis]),
+          Math.max(end, tile.origin_m[axis] + tile.size_m[axis]),
+        ],
+        [Infinity, -Infinity],
+      );
+      return Number((bounds[1] - bounds[0]).toFixed(2));
+    });
+  }, [loadedWorld]);
 
   // Playback state
   const [activeClipIndex, setActiveClipIndex] = useState<number>(0);
@@ -100,6 +117,17 @@ export default function App() {
     forceShaderFallback: false,
     activeLodIndex: -1,
   });
+  const worldLodCount = useMemo(() => {
+    const groups = modelContainer?.doc?.lodGroups;
+    return Array.isArray(groups)
+      ? groups.reduce((max, group) => Math.max(max, Array.isArray(group?.levels) ? group.levels.length : 0), 1)
+      : 1;
+  }, [modelContainer]);
+  useEffect(() => {
+    if (!loadedWorld || !modelContainer?.doc) return;
+    setVisibility((current) => current.activeLodIndex >= worldLodCount
+      ? { ...current, activeLodIndex: -1 } : current);
+  }, [loadedWorld, modelContainer, worldLodCount]);
 
   const [morphOverrides, setMorphOverrides] = useState<Record<string, number>>({});
   const [materialOverrides, setMaterialOverrides] = useState<
@@ -910,8 +938,8 @@ export default function App() {
                 <span aria-hidden="true">·</span>
                 <button
                   type="button"
-                  onClick={() => void handleSelectSample('awt_world_2x2')}
-                  title="Načíst referenční 2×2 ADM svět z dlaždic Apparatus World Tile (world.json + 4× .adm)"
+                  onClick={() => void handleSelectSample('awt_world_basic')}
+                  title="Načíst základní 2×2 ADM svět z dlaždic Apparatus World Tile"
                   className="inline-flex items-center gap-1 text-amber-300 hover:text-amber-200 whitespace-nowrap cursor-pointer"
                 >
                   <Globe className="w-3.5 h-3.5" />
@@ -964,9 +992,8 @@ export default function App() {
                       </span>
                     </span>
                     <span className="text-slate-500">
-                      ({loadedWorld.manifest.tile_size_m} m/dlaždice ·{' '}
-                      {loadedWorld.manifest.tiles_x * loadedWorld.manifest.tile_size_m}×
-                      {loadedWorld.manifest.tiles_y * loadedWorld.manifest.tile_size_m} m)
+                      ({loadedWorld.manifest.tile_size_m} m/dlaždice
+                      {worldSize && <> · {worldSize[0]}×{worldSize[1]} m</>})
                     </span>
                     <button
                       type="button"
@@ -1001,11 +1028,9 @@ export default function App() {
                       <Layers className="w-3 h-3 text-sky-400" />
                       <span>LOD:</span>
                     </span>
-                    {[
-                      { label: 'LOD0', idx: 0 },
-                      { label: 'LOD1', idx: 1 },
-                      { label: 'LOD2', idx: 2 },
-                    ].map((l) => {
+                    {Array.from({
+                      length: Math.min(3, worldLodCount),
+                    }, (_, idx) => ({ label: `LOD${idx}`, idx })).map((l) => {
                       const isActive =
                         (visibility.activeLodIndex < 0 ? 0 : visibility.activeLodIndex) === l.idx;
                       return (
@@ -1023,7 +1048,8 @@ export default function App() {
                         </button>
                       );
                     })}
-                    <button
+                    {Array.isArray(modelContainer.doc?.colliders) &&
+                      modelContainer.doc.colliders.some((collider) => collider?.shape === 'MESH') && <button
                       type="button"
                       onClick={() => updateVisibility({ showHitboxes: !visibility.showHitboxes })}
                       title="Zobrazit kolizní MESH síť terénu (ADM_physical_surfaces_v1 faceMaterials)"
@@ -1034,7 +1060,7 @@ export default function App() {
                       }`}
                     >
                       Kolizní MESH
-                    </button>
+                    </button>}
                   </div>
                 </div>
               )}

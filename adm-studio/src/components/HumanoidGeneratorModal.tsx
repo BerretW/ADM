@@ -256,7 +256,7 @@ export const HumanoidGeneratorModal: React.FC<HumanoidGeneratorModalProps> = ({
                 <div className="text-slate-400 text-[11px]">Počet meshů / skin</div>
                 <div className="text-white font-semibold">
                   {previewResult.summary.meshCount} meshů ·{' '}
-                  {previewResult.summary.hasSkin ? 'skin=0' : 'bez skinu'}
+                  {previewResult.summary.hasSkin ? 'skin=0' : 'bez skinování meshe'}
                 </div>
               </div>
               <div className="p-2 rounded bg-[#111827] border border-slate-800/80">

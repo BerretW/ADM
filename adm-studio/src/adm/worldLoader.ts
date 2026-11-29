@@ -664,15 +664,26 @@ export function assembleAdmWorldContainer(
         tex.fallbackSource !== undefined ? tileImageRemap.get(tex.fallbackSource) : undefined;
       const newSampler =
         tex.sampler !== undefined ? tileSamplerRemap.get(tex.sampler) : undefined;
-      const key = `${newSource}|${newFallback ?? -1}|${newSampler ?? -1}`;
+      const clonedTex: AdmTexture = { source: newSource };
+      if (newSampler !== undefined) clonedTex.sampler = newSampler;
+      if (newFallback !== undefined) clonedTex.fallbackSource = newFallback;
+      if (tex.extensions) {
+        clonedTex.extensions = structuredClone(tex.extensions);
+        const roleFallback = clonedTex.extensions.ADM_texture_role_fallback_v1;
+        if (roleFallback) {
+          for (const fallback of roleFallback.fallbacks) {
+            const source = tileImageRemap.get(fallback.source);
+            if (source === undefined) {
+              throw new Error(`Missing image for texture role fallback: ${fallback.source}`);
+            }
+            fallback.source = source;
+          }
+        }
+      }
+      const key = JSON.stringify(clonedTex);
       let globalTexIdx = textureDedupeMap.get(key);
       if (globalTexIdx === undefined) {
         globalTexIdx = mergedTextures.length;
-        const clonedTex: AdmTexture = {
-          source: newSource,
-        };
-        if (newSampler !== undefined) clonedTex.sampler = newSampler;
-        if (newFallback !== undefined) clonedTex.fallbackSource = newFallback;
         mergedTextures.push(clonedTex);
         textureDedupeMap.set(key, globalTexIdx);
       }
@@ -729,10 +740,20 @@ export function assembleAdmWorldContainer(
       }
       const ext = clonedMat.extensions;
       if (ext) {
-        if (ext.ADM_material_layers_v1?.maskTexture) {
-          ext.ADM_material_layers_v1.maskTexture = remapTexRef(
-            ext.ADM_material_layers_v1.maskTexture
-          )!;
+        const layers = ext.ADM_material_layers_v1;
+        if (layers) {
+          if (layers.maskTexture) layers.maskTexture = remapTexRef(layers.maskTexture);
+          for (const layer of [layers.base, layers.overlay]) {
+            for (const slot of [
+              'baseColorTexture', 'metallicRoughnessTexture', 'normalTexture',
+              'occlusionTexture', 'emissiveTexture',
+            ] as const) {
+              if (layer[slot]) layer[slot] = remapTexRef(layer[slot]);
+            }
+          }
+        }
+        if (ext.ADM_vertex_control_v1?.tintPalette) {
+          ext.ADM_vertex_control_v1.tintPalette = remapTexRef(ext.ADM_vertex_control_v1.tintPalette);
         }
         if (ext.ADM_material_height_v1?.heightTexture) {
           ext.ADM_material_height_v1.heightTexture = remapTexRef(
@@ -753,6 +774,16 @@ export function assembleAdmWorldContainer(
           ext.ADM_terrain_macro_normal_v1.texture = remapTexRef(
             ext.ADM_terrain_macro_normal_v1.texture
           )!;
+        }
+        if (ext.ADM_material_displacement_v1?.displacementTexture) {
+          ext.ADM_material_displacement_v1.displacementTexture = remapTexRef(
+            ext.ADM_material_displacement_v1.displacementTexture
+          )!;
+        }
+        for (const layer of ext.ADM_terrain_detail_maps_v1?.layerMaps ?? []) {
+          for (const map of [layer.albedo, layer.normal, layer.roughness]) {
+            if (map) map.texture = remapTexRef(map.texture)!;
+          }
         }
       }
 
@@ -871,10 +902,9 @@ export function assembleAdmWorldContainer(
     });
 
     // 10. Remap Colliders
-    (doc.colliders || []).forEach((col, cIdx) => {
+    (doc.colliders || []).forEach((col) => {
       const clonedCol: AdmCollider = {
         ...structuredClone(col),
-        id: col.id?.startsWith(tile.id) ? col.id : `${tile.id}_${col.id || `collider_${cIdx}`}`,
         node: nodeOffset + col.node,
       };
       if (col.name) {

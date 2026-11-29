@@ -567,6 +567,53 @@ export function parseAndValidateAdm(
 
   const chunkMap = new Map(chunks.map((c) => [c.chunkId, c]));
 
+  const checkFields = (value: unknown, path: string, allowed: readonly string[]) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+    for (const key of Object.keys(value)) {
+      if (!allowed.includes(key)) {
+        issues.push({
+          severity: 'error',
+          code: 'OBJECT_UNKNOWN_FIELD',
+          path: `${path}.${key}`,
+          message: `Pole "${key}" není v ${path} povoleno.`,
+        });
+      }
+    }
+  };
+  if (Array.isArray(doc.accessors)) {
+    doc.accessors.forEach((value: unknown, i: number) => checkFields(value, `accessors[${i}]`,
+      ['bufferView', 'componentType', 'type', 'count', 'byteOffset', 'normalized']));
+  }
+  if (kind === 'adm') {
+    const model = doc as AdmModelDocument;
+    if (Array.isArray(model.skins)) model.skins.forEach((value, i) => checkFields(value, `skins[${i}]`,
+      ['name', 'joints', 'inverseBindMatrices', 'skeletonProfile']));
+    if (Array.isArray(model.colliders)) model.colliders.forEach((value, i) => checkFields(value, `colliders[${i}]`,
+      ['node', 'shape', 'size', 'radius', 'height', 'mesh', 'name', 'trigger', 'physicalMaterial']));
+    if (Array.isArray(model.physicalMaterials)) model.physicalMaterials.forEach((value, i) => checkFields(value, `physicalMaterials[${i}]`,
+      ['id', 'friction', 'restitution', 'profile', 'type', 'subtype', 'tags', 'description']));
+    if (Array.isArray(model.hitboxes)) model.hitboxes.forEach((value, i) => checkFields(value, `hitboxes[${i}]`,
+      ['id', 'collider', 'boneNode', 'role']));
+    if (Array.isArray(model.attachments)) model.attachments.forEach((value, i) => checkFields(value, `attachments[${i}]`, ['name', 'node']));
+    if (Array.isArray(model.lodGroups)) model.lodGroups.forEach((group, i) => {
+      checkFields(group, `lodGroups[${i}]`, ['name', 'levels']);
+      if (Array.isArray(group?.levels)) {
+        group.levels.forEach((level, j) => checkFields(level, `lodGroups[${i}].levels[${j}]`,
+          ['node', 'minDistance']));
+      }
+    });
+    if (Array.isArray(model.materials)) model.materials.forEach((material, i) => {
+      const layers = material?.extensions?.ADM_material_layers_v1;
+      if (!layers) return;
+      const path = `materials[${i}].extensions.ADM_material_layers_v1`;
+      checkFields(layers, path, ['base', 'overlay', 'maskTexture']);
+      for (const name of ['base', 'overlay'] as const) {
+        checkFields(layers[name], `${path}.${name}`,
+          ['baseColorFactor', 'metallicFactor', 'roughnessFactor', 'emissiveFactor', 'normalFactor']);
+      }
+    });
+  }
+
   // Validate chunkDependencies DAG (Spec §3.4)
   if (Array.isArray(doc.chunkDependencies)) {
     const depGraph = new Map<number, number[]>();
@@ -2743,6 +2790,14 @@ export function parseAndValidateAdm(
             }
           }
           const tc = texRef.texCoord ?? 0;
+          if (proj === 'SHARED_WORLD_XZ' && texRef.texCoord !== undefined) {
+            issues.push({
+              severity: 'error',
+              code: 'TERRAIN_MACRO_COLOR_TEXCOORD',
+              path: `${mp}.texture.texCoord`,
+              message: 'Pro SHARED_WORLD_XZ musí být texCoord vynechán.',
+            });
+          }
           if (tc !== 0 && tc !== 1) {
             issues.push({
               severity: 'error',
@@ -2949,6 +3004,14 @@ export function parseAndValidateAdm(
             }
           }
           const tc = texRef.texCoord ?? 0;
+          if (proj === 'SHARED_WORLD_XZ' && texRef.texCoord !== undefined) {
+            issues.push({
+              severity: 'error',
+              code: 'TERRAIN_MACRO_NORMAL_TEXCOORD',
+              path: `${np}.texture.texCoord`,
+              message: 'Pro SHARED_WORLD_XZ musí být texCoord vynechán.',
+            });
+          }
           if (tc !== 0 && tc !== 1) {
             issues.push({
               severity: 'error',

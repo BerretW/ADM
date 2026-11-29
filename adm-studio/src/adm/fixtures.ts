@@ -265,10 +265,18 @@ const BUILT_IN_SAMPLE_MANIFEST: Omit<AdmPresetSample, 'admUrl' | 'animUrl'>[] = 
     animFileName: 'interactive_terminal_pulse.adm_anim',
   },
   {
+    id: 'awt_world_basic',
+    title: 'Základní ADM svět 2×2: Apparatus World Tile',
+    subtitle:
+      'Čtyři dlaždice se dvěma LOD a vloženými texturami. Náhled vrstev používá atlasovou aproximaci; ukázka neobsahuje kolize.',
+    category: 'showcase',
+    admFileName: 'basic_world/world.json',
+  },
+  {
     id: 'awt_world_2x2',
     title: 'Celý ADM Svět 2×2 Dlaždice: Apparatus World Tile v0.7.17 (world.json + 4× .adm)',
     subtitle:
-      'Kompletní 2×2 exportovaný svět (512×512 m, x000_y000..x001_y001, LOD 0–2, MESH kolidery, ADM_terrain_control_map_v1, macro color/normal BC5 RNM a ADM_physical_surface_types_v1)',
+      'Pokročilý svět s kolizemi, Control Map, Macro Color/Normal a povinným POM. Studio jej validuje, ale kvůli nepodporovaným povinným efektům jej nevykreslí.',
     category: 'showcase',
     admFileName: 'reference_world/world.json',
   },

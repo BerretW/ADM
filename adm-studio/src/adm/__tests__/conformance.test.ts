@@ -323,8 +323,6 @@ function minimalValidModelDoc(overrides: Record<string, any> = {}): Record<strin
         componentType: 'F32',
         type: 'VEC3',
         count: 3,
-        min: [0, 0, 0],
-        max: [1, 1, 0],
       },
     ],
     ...overrides,
@@ -376,7 +374,7 @@ describe('ADM 1.0 Independent Conformance Suite (adm-studio)', () => {
         { chunkId: 1, byteOffset: 60, byteLength: 6 },
       ],
       accessors: [
-        { bufferView: 0, componentType: 'F32', type: 'VEC3', count: 3, min: [0, 0, 0], max: [1, 1, 0] },
+        { bufferView: 0, componentType: 'F32', type: 'VEC3', count: 3 },
         { bufferView: 1, componentType: 'F32', type: 'VEC2', count: 3 },
         { bufferView: 2, componentType: 'U16', type: 'SCALAR', count: 3 },
       ],

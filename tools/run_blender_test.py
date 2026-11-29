@@ -3,6 +3,7 @@
 import math
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -19,6 +20,7 @@ def main():
     folder = Path("dist") / "blender-test-logs"
     folder.mkdir(parents=True, exist_ok=True)
     stem = Path(script).stem
+    folder = Path(tempfile.mkdtemp(prefix=f"{stem}-", dir=folder))
     stdout_path, stderr_path = folder / f"{stem}.stdout.log", folder / f"{stem}.stderr.log"
     with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
         try:

@@ -37,6 +37,10 @@ does not cover every invalid or numerically unstable tangent frame.
 Studio checks external-image paths, formats, and declared SHA-256 values before
 embedding uploaded sidecars. It rejects a preview if any sidecar is missing; it
 does not select an available fallback when the primary sidecar is missing.
+When assembling world tiles, Studio retains role-specific texture fallbacks and
+remaps the texture references in displacement, terrain detail-map, material
+layer, and vertex tint-palette metadata. Preserving those references does not
+mean the viewport renders these effects.
 
 The status labels describe repository evidence:
 

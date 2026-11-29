@@ -1044,26 +1044,11 @@ function appendPrimitiveToManifest(
 
   const posBv = builder.addFloat32View(geom.positions, 1, 'GEOM');
   const posAcc = accessors.length;
-  let minX = Infinity, minY = Infinity, minZ = Infinity;
-  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-  for (let i = 0; i < vCount; i++) {
-    const x = geom.positions[i * 3 + 0];
-    const y = geom.positions[i * 3 + 1];
-    const z = geom.positions[i * 3 + 2];
-    if (x < minX) minX = x;
-    if (y < minY) minY = y;
-    if (z < minZ) minZ = z;
-    if (x > maxX) maxX = x;
-    if (y > maxY) maxY = y;
-    if (z > maxZ) maxZ = z;
-  }
   accessors.push({
     bufferView: posBv,
     componentType: 'F32',
     type: 'VEC3',
     count: vCount,
-    min: [round6(minX), round6(minY), round6(minZ)],
-    max: [round6(maxX), round6(maxY), round6(maxZ)],
   });
 
   const normBv = builder.addFloat32View(geom.normals, 1, 'GEOM');
@@ -1368,8 +1353,6 @@ export function generateHumanoidAdm(options: HumanoidGeneratorOptions): {
       attachments.push({
         name: sd.name,
         node: sNodeIdx,
-        offset: [0, 0, 0],
-        rotation: [0, 0, 0, 1],
       });
     }
 
@@ -1384,19 +1367,18 @@ export function generateHumanoidAdm(options: HumanoidGeneratorOptions): {
       radius175?: number;
       height175?: number;
       size175?: [number, number, number];
-      damage: number;
     }[] = [
-      { id: 'hb.head', role: 'head', shape: 'SPHERE', localOffset175: [0, 0.09, -0.01], localRot: [0, 0, 0, 1], radius175: 0.11, damage: 2.0 },
-      { id: 'hb.chest', role: 'chest', shape: 'BOX', localOffset175: [0, 0.08, 0], localRot: [0, 0, 0, 1], size175: [0.30, 0.24, 0.20], damage: 1.0 },
-      { id: 'hb.hips', role: 'hips', shape: 'BOX', localOffset175: [0, 0.02, 0], localRot: [0, 0, 0, 1], size175: [0.28, 0.16, 0.18], damage: 0.9 },
-      { id: 'hb.arm.l.upper', role: 'leftUpperArm', shape: 'CAPSULE', localOffset175: [-0.135, 0, 0], localRot: qRotZPos90, radius175: 0.052, height175: 0.26, damage: 0.6 },
-      { id: 'hb.arm.l.lower', role: 'leftLowerArm', shape: 'CAPSULE', localOffset175: [-0.125, 0, 0], localRot: qRotZPos90, radius175: 0.044, height175: 0.24, damage: 0.5 },
-      { id: 'hb.arm.r.upper', role: 'rightUpperArm', shape: 'CAPSULE', localOffset175: [0.135, 0, 0], localRot: qRotZNeg90, radius175: 0.052, height175: 0.26, damage: 0.6 },
-      { id: 'hb.arm.r.lower', role: 'rightLowerArm', shape: 'CAPSULE', localOffset175: [0.125, 0, 0], localRot: qRotZNeg90, radius175: 0.044, height175: 0.24, damage: 0.5 },
-      { id: 'hb.leg.l.upper', role: 'leftUpperLeg', shape: 'CAPSULE', localOffset175: [0, -0.21, 0], localRot: [0, 0, 0, 1], radius175: 0.072, height175: 0.40, damage: 0.75 },
-      { id: 'hb.leg.l.lower', role: 'leftLowerLeg', shape: 'CAPSULE', localOffset175: [0, -0.20, 0], localRot: [0, 0, 0, 1], radius175: 0.056, height175: 0.38, damage: 0.65 },
-      { id: 'hb.leg.r.upper', role: 'rightUpperLeg', shape: 'CAPSULE', localOffset175: [0, -0.21, 0], localRot: [0, 0, 0, 1], radius175: 0.072, height175: 0.40, damage: 0.75 },
-      { id: 'hb.leg.r.lower', role: 'rightLowerLeg', shape: 'CAPSULE', localOffset175: [0, -0.20, 0], localRot: [0, 0, 0, 1], radius175: 0.056, height175: 0.38, damage: 0.65 },
+      { id: 'hb.head', role: 'head', shape: 'SPHERE', localOffset175: [0, 0.09, -0.01], localRot: [0, 0, 0, 1], radius175: 0.11 },
+      { id: 'hb.chest', role: 'chest', shape: 'BOX', localOffset175: [0, 0.08, 0], localRot: [0, 0, 0, 1], size175: [0.30, 0.24, 0.20] },
+      { id: 'hb.hips', role: 'hips', shape: 'BOX', localOffset175: [0, 0.02, 0], localRot: [0, 0, 0, 1], size175: [0.28, 0.16, 0.18] },
+      { id: 'hb.arm.l.upper', role: 'leftUpperArm', shape: 'CAPSULE', localOffset175: [-0.135, 0, 0], localRot: qRotZPos90, radius175: 0.052, height175: 0.26 },
+      { id: 'hb.arm.l.lower', role: 'leftLowerArm', shape: 'CAPSULE', localOffset175: [-0.125, 0, 0], localRot: qRotZPos90, radius175: 0.044, height175: 0.24 },
+      { id: 'hb.arm.r.upper', role: 'rightUpperArm', shape: 'CAPSULE', localOffset175: [0.135, 0, 0], localRot: qRotZNeg90, radius175: 0.052, height175: 0.26 },
+      { id: 'hb.arm.r.lower', role: 'rightLowerArm', shape: 'CAPSULE', localOffset175: [0.125, 0, 0], localRot: qRotZNeg90, radius175: 0.044, height175: 0.24 },
+      { id: 'hb.leg.l.upper', role: 'leftUpperLeg', shape: 'CAPSULE', localOffset175: [0, -0.21, 0], localRot: [0, 0, 0, 1], radius175: 0.072, height175: 0.40 },
+      { id: 'hb.leg.l.lower', role: 'leftLowerLeg', shape: 'CAPSULE', localOffset175: [0, -0.20, 0], localRot: [0, 0, 0, 1], radius175: 0.056, height175: 0.38 },
+      { id: 'hb.leg.r.upper', role: 'rightUpperLeg', shape: 'CAPSULE', localOffset175: [0, -0.21, 0], localRot: [0, 0, 0, 1], radius175: 0.072, height175: 0.40 },
+      { id: 'hb.leg.r.lower', role: 'rightLowerLeg', shape: 'CAPSULE', localOffset175: [0, -0.20, 0], localRot: [0, 0, 0, 1], radius175: 0.056, height175: 0.38 },
     ];
 
     for (const hs of hitboxSpecs) {
@@ -1416,7 +1398,6 @@ export function generateHumanoidAdm(options: HumanoidGeneratorOptions): {
 
       const colIdx = colliders.length;
       colliders.push({
-        id: `col.${hs.id}`,
         name: `Collider ${hs.role}`,
         node: cNodeIdx,
         shape: hs.shape,
@@ -1437,7 +1418,6 @@ export function generateHumanoidAdm(options: HumanoidGeneratorOptions): {
         collider: colIdx,
         boneNode: parentJointIdx,
         role: hs.role,
-        damageMultiplier: hs.damage,
       });
     }
   }
@@ -1449,36 +1429,28 @@ export function generateHumanoidAdm(options: HumanoidGeneratorOptions): {
     }
   }
 
-  // Compute normative §10 inverseBindMatrices & rigId when mode === 'skinned'
-  let skinObj: AdmModelDocument['skins'] | undefined;
-  let computedRigId: string | undefined;
-  if (mode === 'skinned') {
-    const wMeshBind = composeTrsColumnMajor(meshNodeTranslation, meshNodeRotation, meshNodeScale);
-    const { ibmValues, rigId } = computeInverseBindMatricesAndRigId(
-      nodes,
-      skinJointNodeIndices,
-      roleToNodeIdx,
-      wMeshBind
-    );
-    computedRigId = rigId;
-    const ibmBv = builder.addFloat32View(ibmValues, 1, 'GEOM');
-    const ibmAccIdx = accessors.length;
-    accessors.push({
-      bufferView: ibmBv,
-      componentType: 'F32',
-      type: 'MAT4',
-      count: skinJointNodeIndices.length,
-    });
-    skinObj = [
-      {
-        name: 'HumanoidVrm1Skin',
-        joints: skinJointNodeIndices,
-        inverseBindMatrices: ibmAccIdx,
-        skeleton: roleToNodeIdx.hips,
-        skeletonProfile: 0,
-      },
-    ];
-  }
+  // The profile and IK chains require a skin defining their joints, including in rigid mode.
+  const wMeshBind = composeTrsColumnMajor(meshNodeTranslation, meshNodeRotation, meshNodeScale);
+  const { ibmValues, rigId: computedRigId } = computeInverseBindMatricesAndRigId(
+    nodes,
+    skinJointNodeIndices,
+    roleToNodeIdx,
+    wMeshBind
+  );
+  const ibmBv = builder.addFloat32View(ibmValues, 1, 'GEOM');
+  const ibmAccIdx = accessors.length;
+  accessors.push({
+    bufferView: ibmBv,
+    componentType: 'F32',
+    type: 'MAT4',
+    count: skinJointNodeIndices.length,
+  });
+  const skinObj: NonNullable<AdmModelDocument['skins']> = [{
+    name: 'HumanoidVrm1Skin',
+    joints: skinJointNodeIndices,
+    inverseBindMatrices: ibmAccIdx,
+    skeletonProfile: 0,
+  }];
 
   // Deterministic 5-slot PBR PNG textures (chunk 2 = IMAG)
   const texBvs = buildDeterministicHumanoidTextures(builder);
@@ -1517,14 +1489,12 @@ export function generateHumanoidAdm(options: HumanoidGeneratorOptions): {
         ADM_material_layers_v1: {
           base: {
             baseColorFactor: [0.10, 0.22, 0.34, 1.0],
-            baseColorTexture: { index: 0, texCoord: 0 },
             metallicFactor: 0.7,
             roughnessFactor: 0.28,
             emissiveFactor: [0.0, 0.0, 0.0],
           },
           overlay: {
             baseColorFactor: [0.16, 0.82, 1.0, 1.0],
-            baseColorTexture: { index: 5, texCoord: 1 },
             metallicFactor: 0.4,
             roughnessFactor: 0.18,
             emissiveFactor: [0.12, 0.72, 0.95],
@@ -1583,11 +1553,12 @@ export function generateHumanoidAdm(options: HumanoidGeneratorOptions): {
       { source: 5, sampler: 0 },
     ],
     materials,
-    ...(skinObj ? { skins: skinObj } : {}),
+    skins: skinObj,
     skeletonProfiles: [
       {
         id: 'humanoid.vrm1',
-        ...(mode === 'skinned' ? { skin: 0, rigId: computedRigId } : {}),
+        skin: 0,
+        rigId: computedRigId,
         referencePose: 'T',
         targetHeight: round6(targetHeight),
         roles: roleToNodeIdx,
@@ -1638,12 +1609,11 @@ export function generateHumanoidAdm(options: HumanoidGeneratorOptions): {
       ? {
           lodGroups: [
             {
-              id: 'humanoid.body.lod',
               name: 'Skinned Humanoid Body LODs',
               levels: [
-                { node: skinnedMeshNodeIndices[0], minDistance: 0, screenCoverage: 1.0, label: 'LOD 0 (High Subdivision)' },
-                { node: skinnedMeshNodeIndices[1], minDistance: 4, screenCoverage: 0.45, label: 'LOD 1 (Medium Subdivision)' },
-                { node: skinnedMeshNodeIndices[2], minDistance: 10, screenCoverage: 0.18, label: 'LOD 2 (Coarse Subdivision)' },
+                { node: skinnedMeshNodeIndices[0], minDistance: 0 },
+                { node: skinnedMeshNodeIndices[1], minDistance: 4 },
+                { node: skinnedMeshNodeIndices[2], minDistance: 10 },
               ],
             },
           ],
@@ -1652,7 +1622,7 @@ export function generateHumanoidAdm(options: HumanoidGeneratorOptions): {
     ...(includeSocketsAndHitboxes
       ? {
           physicalMaterials: [
-            { id: 'suit_composite', friction: 0.65, restitution: 0.15, density: 1080 },
+            { id: 'suit_composite', friction: 0.65, restitution: 0.15 },
           ],
           attachments,
           colliders,

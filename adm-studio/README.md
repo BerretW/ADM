@@ -31,3 +31,11 @@ normal map. It also checks Control Map weight vectors, fractional override
 masks, and independent S/T wrapping using 8-bit texture samples. It does not
 establish full renderer conformance. The viewport rejects models requiring
 Control Maps until the complete extension is supported and verified.
+
+## Test Blender validator interoperability
+
+Run `npm run test:interop` to check generated humanoids, an OBJ vehicle
+conversion, its animation, and the four reference-world tiles against the
+Blender add-on's core validator. Python must be available as `python`, or set
+`ADM_PYTHON` to the Python executable. This check does not test visual
+appearance, import support, or every Studio asset.
