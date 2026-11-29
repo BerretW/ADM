@@ -768,6 +768,16 @@ class ExportTest(unittest.TestCase):
             os.path.join(control_settings.out_dir, tile_id + ".adm"))
         self.assertIn("ADM_terrain_control_map_v1", control_doc["extensionsRequired"])
 
+        def control_map_pixels(doc, out_dir):
+            material = next(
+                item for item in doc["materials"]
+                if "ADM_terrain_control_map_v1" in item["extensions"])
+            control = material["extensions"]["ADM_terrain_control_map_v1"]
+            texture = doc["textures"][control["texture"]["index"]]
+            image = doc["images"][texture["source"]]
+            with Image.open(Path(out_dir, *image["uri"].split("/"))) as source:
+                return np.asarray(source.convert("RGBA")).copy()
+
         def collision_snapshot(doc, chunks):
             mesh = doc["meshes"][doc["colliders"][0]["mesh"]]
             return [
@@ -791,6 +801,29 @@ class ExportTest(unittest.TestCase):
         self.assertNotIn("ADM_terrain_anti_tiling_v1", anti_doc["extensionsRequired"])
         self.assertEqual(
             collision_snapshot(anti_doc, anti_chunks),
+            collision_snapshot(baseline_doc, baseline_chunks),
+        )
+
+        self.material.stochastic.enabled = True
+        self.material.stochastic.seed = 73
+        self.material.stochastic.cell_size = 0.75
+        self.material.stochastic.offset_strength = 0.8
+        self.material.stochastic.blend_sharpness = 3.0
+        self.material.stochastic.variation_strength = 0.6
+        stochastic_settings = ExportSettings(
+            out_dir=os.path.join(self.tmp.name, "adm-stochastic-preview"),
+            palette_conflict_policy="APPROXIMATE", control_map_resolution=16)
+        export_tiles(manifest, self.material, stochastic_settings, "selected", [tile_id])
+        stochastic_doc, stochastic_chunks = _read_adm(
+            os.path.join(stochastic_settings.out_dir, tile_id + ".adm"))
+        self.assertNotIn(
+            "ADM_terrain_stochastic_sampling_v1", stochastic_doc.get("extensionsRequired", []))
+        np.testing.assert_array_equal(
+            control_map_pixels(stochastic_doc, stochastic_settings.out_dir),
+            control_map_pixels(control_doc, control_settings.out_dir),
+        )
+        self.assertEqual(
+            collision_snapshot(stochastic_doc, stochastic_chunks),
             collision_snapshot(baseline_doc, baseline_chunks),
         )
 

@@ -97,6 +97,63 @@ class TerrainAntiTilingSettings:
 
 
 @dataclass
+class TerrainStochasticSettings:
+    """Preview-only stochastic texture sampling controls."""
+
+    enabled: bool = False
+    seed: int = 0
+    cell_size: float = 1.0
+    offset_strength: float = 0.65
+    blend_sharpness: float = 2.0
+    variation_strength: float = 1.0
+
+    def validate(self) -> None:
+        if type(self.enabled) is not bool:
+            raise ValueError("Stochastic sampling enabled must be a boolean")
+        if type(self.seed) is not int or not 0 <= self.seed <= 0xFFFFFFFF:
+            raise ValueError("Stochastic sampling seed must be an unsigned 32-bit integer")
+        bounds = (
+            ("cell size", self.cell_size, 0.0, 1e6, False),
+            ("offset strength", self.offset_strength, 0.0, 1.0, True),
+            ("blend sharpness", self.blend_sharpness, 1.0, 8.0, True),
+            ("variation strength", self.variation_strength, 0.0, 1.0, True),
+        )
+        for label, value, lower, upper, inclusive_lower in bounds:
+            if (isinstance(value, bool) or not isinstance(value, (int, float))
+                    or not math.isfinite(value)
+                    or (value < lower if inclusive_lower else value <= lower)
+                    or value > upper):
+                bracket = "[" if inclusive_lower else "("
+                raise ValueError(
+                    f"Stochastic sampling {label} must be finite and in {bracket}{lower},{upper}]")
+
+    def to_dict(self) -> dict:
+        return {
+            "enabled": self.enabled,
+            "seed": self.seed,
+            "cell_size": self.cell_size,
+            "offset_strength": self.offset_strength,
+            "blend_sharpness": self.blend_sharpness,
+            "variation_strength": self.variation_strength,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "TerrainStochasticSettings":
+        if not isinstance(data, dict):
+            raise ValueError("Stochastic sampling settings must be an object")
+        result = cls(
+            enabled=data.get("enabled", False),
+            seed=data.get("seed", 0),
+            cell_size=data.get("cell_size", 1.0),
+            offset_strength=data.get("offset_strength", 0.65),
+            blend_sharpness=data.get("blend_sharpness", 2.0),
+            variation_strength=data.get("variation_strength", 1.0),
+        )
+        result.validate()
+        return result
+
+
+@dataclass
 class TerrainTriplanarSettings:
     """Object-space projection controls for terrain layer textures."""
 
@@ -654,6 +711,7 @@ class TerrainMaterial:
     macro_color: MacroColorSettings = field(default_factory=MacroColorSettings)
     macro_normal: MacroNormalSettings = field(default_factory=MacroNormalSettings)
     anti_tiling: TerrainAntiTilingSettings = field(default_factory=TerrainAntiTilingSettings)
+    stochastic: TerrainStochasticSettings = field(default_factory=TerrainStochasticSettings)
     triplanar: TerrainTriplanarSettings = field(default_factory=TerrainTriplanarSettings)
 
     # ------------------------------------------------------------ lookups
@@ -871,6 +929,7 @@ class TerrainMaterial:
         self.macro_color.validate()
         self.macro_normal.validate()
         self.anti_tiling.validate()
+        self.stochastic.validate()
         self.triplanar.validate()
         if type(self.terrain_porosity_enabled) is not bool:
             raise ValueError("Terrain porosity enabled must be a boolean")
@@ -1074,6 +1133,8 @@ class TerrainMaterial:
             data["macro_normal"] = self.macro_normal.to_dict(base_dir)
         if self.anti_tiling != TerrainAntiTilingSettings():
             data["anti_tiling"] = self.anti_tiling.to_dict()
+        if self.stochastic != TerrainStochasticSettings():
+            data["stochastic"] = self.stochastic.to_dict()
         if self.triplanar != TerrainTriplanarSettings():
             data["triplanar"] = self.triplanar.to_dict()
         return data
@@ -1105,6 +1166,9 @@ class TerrainMaterial:
         raw_anti_tiling = data.get("anti_tiling")
         if raw_anti_tiling is not None:
             material.anti_tiling = TerrainAntiTilingSettings.from_dict(raw_anti_tiling)
+        raw_stochastic = data.get("stochastic")
+        if raw_stochastic is not None:
+            material.stochastic = TerrainStochasticSettings.from_dict(raw_stochastic)
         raw_triplanar = data.get("triplanar")
         if raw_triplanar is not None:
             material.triplanar = TerrainTriplanarSettings.from_dict(raw_triplanar)

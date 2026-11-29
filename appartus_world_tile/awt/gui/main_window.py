@@ -21,7 +21,8 @@ from ..adm_export import Cancelled as ExportCancelled
 from ..adm_export import ExportSettings, changed_tiles, export_tiles, rules_outdated
 from ..heightmap import Heightmap, load_heightmap, preview
 from ..material import (IMAGE_FILTER, PAINT_AUTO, Band, MacroColorSettings, MacroNormalSettings,
-                        TerrainAntiTilingSettings, TerrainMaterial, TerrainTriplanarSettings)
+                        TerrainAntiTilingSettings, TerrainMaterial, TerrainStochasticSettings,
+                        TerrainTriplanarSettings)
 from ..pipeline import (BuildParams, Cancelled, build, estimate_memory, fit_material, height_transform, hillshade,
                         load_manifest, tile_grid)
 from ..project import PROJECT_EXTENSION, PROJECT_FILTER, Project, load_project
@@ -475,6 +476,17 @@ class MainWindow(QMainWindow):
             "Preview-only: ADM export does not emit ADM_terrain_anti_tiling_v1 yet.")
         self.anti_tiling_seed = _spin(0, 4_294_967_295, 0, 1, 0)
         self.anti_tiling_cell_size = _spin(0.000001, 1_000_000, 1.0, 0.1, 6)
+        self.stochastic_enabled = QCheckBox("Enable in preview")
+        self.stochastic_enabled.setToolTip(
+            "Preview-only deterministic four-tap translation sampling. ADM export does not "
+            "emit ADM_terrain_stochastic_sampling_v1. Cannot be combined with anti-tiling "
+            "or triplanar projection. Control Map weights and physical collider assignments "
+            "remain unchanged.")
+        self.stochastic_seed = _spin(0, 4_294_967_295, 73, 1, 0)
+        self.stochastic_cell_size = _spin(0.000001, 1_000_000, 1.0, 0.1, 6)
+        self.stochastic_offset_strength = _spin(0.0, 1.0, 0.65, 0.05, 3)
+        self.stochastic_blend_sharpness = _spin(1.0, 8.0, 2.0, 0.25, 2)
+        self.stochastic_variation_strength = _spin(0.0, 1.0, 1.0, 0.05, 3)
         self.triplanar_enabled = QCheckBox("Enable in preview")
         self.triplanar_enabled.setToolTip(
             "Preview-only: ADM export and Blender do not support ADM_terrain_triplanar_v1 yet. "
@@ -649,6 +661,21 @@ class MainWindow(QMainWindow):
         row.addWidget(QLabel("Cell size"))
         row.addWidget(self.anti_tiling_cell_size)
         form.addRow("Anti-tiling settings", row)
+        form.addRow("Stochastic sampling", self.stochastic_enabled)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Seed"))
+        row.addWidget(self.stochastic_seed)
+        row.addWidget(QLabel("Cell size"))
+        row.addWidget(self.stochastic_cell_size)
+        row.addWidget(QLabel("Offset"))
+        row.addWidget(self.stochastic_offset_strength)
+        form.addRow("Stochastic cell", row)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Blend sharpness"))
+        row.addWidget(self.stochastic_blend_sharpness)
+        row.addWidget(QLabel("Variation"))
+        row.addWidget(self.stochastic_variation_strength)
+        form.addRow("Stochastic blend", row)
         form.addRow("Triplanar", self.triplanar_enabled)
         row = QHBoxLayout()
         row.addWidget(QLabel("Scale"))
@@ -969,6 +996,17 @@ class MainWindow(QMainWindow):
         self.anti_tiling_cell_size.valueChanged.connect(self._material_changed)
         self.anti_tiling_enabled.toggled.connect(self._update_anti_tiling_enabled)
         self._update_anti_tiling_enabled()
+        stochastic_controls = (
+            self.stochastic_enabled, self.stochastic_seed, self.stochastic_cell_size,
+            self.stochastic_offset_strength, self.stochastic_blend_sharpness,
+            self.stochastic_variation_strength,
+        )
+        for control in stochastic_controls:
+            signal = control.toggled if isinstance(control, QCheckBox) else control.valueChanged
+            signal.connect(self._mark_dirty)
+            signal.connect(self._material_changed)
+        self.stochastic_enabled.toggled.connect(self._update_stochastic_enabled)
+        self._update_stochastic_enabled()
         triplanar_signals = [self.triplanar_enabled.toggled, self.triplanar_scale.valueChanged,
                              self.triplanar_blend_power.valueChanged]
         triplanar_signals.extend(box.valueChanged for box in self.triplanar_offset)
@@ -1050,6 +1088,14 @@ class MainWindow(QMainWindow):
             seed=int(self.anti_tiling_seed.value()),
             cell_size=self.anti_tiling_cell_size.value(),
         )
+        material.stochastic = TerrainStochasticSettings(
+            enabled=self.stochastic_enabled.isChecked(),
+            seed=int(self.stochastic_seed.value()),
+            cell_size=self.stochastic_cell_size.value(),
+            offset_strength=self.stochastic_offset_strength.value(),
+            blend_sharpness=self.stochastic_blend_sharpness.value(),
+            variation_strength=self.stochastic_variation_strength.value(),
+        )
         material.triplanar = TerrainTriplanarSettings(
             enabled=self.triplanar_enabled.isChecked(),
             scale=self.triplanar_scale.value(),
@@ -1075,6 +1121,33 @@ class MainWindow(QMainWindow):
         enabled = self.anti_tiling_enabled.isChecked()
         self.anti_tiling_seed.setEnabled(enabled)
         self.anti_tiling_cell_size.setEnabled(enabled)
+
+    def _refresh_stochastic_widgets(self, material: TerrainMaterial) -> None:
+        settings = material.stochastic
+        controls = (
+            self.stochastic_enabled, self.stochastic_seed, self.stochastic_cell_size,
+            self.stochastic_offset_strength, self.stochastic_blend_sharpness,
+            self.stochastic_variation_strength,
+        )
+        for control in controls:
+            control.blockSignals(True)
+        self.stochastic_enabled.setChecked(settings.enabled)
+        self.stochastic_seed.setValue(settings.seed)
+        self.stochastic_cell_size.setValue(settings.cell_size)
+        self.stochastic_offset_strength.setValue(settings.offset_strength)
+        self.stochastic_blend_sharpness.setValue(settings.blend_sharpness)
+        self.stochastic_variation_strength.setValue(settings.variation_strength)
+        for control in controls:
+            control.blockSignals(False)
+        self._update_stochastic_enabled()
+
+    def _update_stochastic_enabled(self, *_args) -> None:
+        enabled = self.stochastic_enabled.isChecked()
+        for control in (
+            self.stochastic_seed, self.stochastic_cell_size, self.stochastic_offset_strength,
+            self.stochastic_blend_sharpness, self.stochastic_variation_strength,
+        ):
+            control.setEnabled(enabled)
 
     def _refresh_triplanar_widgets(self, material: TerrainMaterial) -> None:
         settings = material.triplanar
@@ -2397,6 +2470,7 @@ class MainWindow(QMainWindow):
         self._refresh_macro_color_widgets(project.material)
         self._refresh_macro_normal_widgets(project.material)
         self._refresh_anti_tiling_widgets(project.material)
+        self._refresh_stochastic_widgets(project.material)
         self._refresh_triplanar_widgets(project.material)
         self._material_changed()
         self.export_dir.setText(export.out_dir)

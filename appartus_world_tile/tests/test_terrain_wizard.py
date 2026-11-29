@@ -145,6 +145,51 @@ raise SystemExit(app.exec())
             with self.subTest(settings=invalid), self.assertRaises(ValueError):
                 TerrainAntiTilingSettings.from_dict(invalid)
 
+    def test_stochastic_preview_settings_persist_through_project_widgets(self):
+        from awt.material import TerrainStochasticSettings
+        from awt.terrain_presets import load_preset, save_preset
+
+        window = MainWindow()
+        self.addCleanup(window.close)
+        self.addCleanup(lambda: setattr(window, "_dirty", False))
+        window.stochastic_enabled.setChecked(True)
+        window.stochastic_seed.setValue(0xF1234567)
+        window.stochastic_cell_size.setValue(0.375)
+        window.stochastic_offset_strength.setValue(0.8)
+        window.stochastic_blend_sharpness.setValue(3.0)
+        window.stochastic_variation_strength.setValue(0.6)
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "stochastic.awtp")
+            self.assertTrue(window._write_project(path))
+            project = load_project(path)
+            expected = TerrainStochasticSettings(
+                enabled=True, seed=0xF1234567, cell_size=0.375,
+                offset_strength=0.8, blend_sharpness=3.0, variation_strength=0.6)
+            self.assertEqual(project.material.stochastic, expected)
+            preset = save_preset(os.path.join(directory, "presets"), "Stochastic", project.material)
+            self.assertEqual(
+                load_preset(os.path.dirname(preset), os.path.basename(preset)).stochastic,
+                expected,
+            )
+            window._apply_widgets(project)
+            self.assertTrue(window.stochastic_enabled.isChecked())
+            self.assertEqual(window.stochastic_seed.value(), 0xF1234567)
+            self.assertAlmostEqual(window.stochastic_cell_size.value(), 0.375)
+            self.assertAlmostEqual(window.stochastic_offset_strength.value(), 0.8)
+            self.assertAlmostEqual(window.stochastic_blend_sharpness.value(), 3.0)
+            self.assertAlmostEqual(window.stochastic_variation_strength.value(), 0.6)
+        for invalid in (
+            {"enabled": 1},
+            {"seed": True},
+            {"seed": 0x100000000},
+            {"cell_size": 0.0},
+            {"offset_strength": 1.01},
+            {"blend_sharpness": 0.99},
+            {"variation_strength": float("inf")},
+        ):
+            with self.subTest(settings=invalid), self.assertRaises(ValueError):
+                TerrainStochasticSettings.from_dict(invalid)
+
     def test_triplanar_preview_settings_persist_through_project_widgets(self):
         from awt.terrain_presets import load_preset, save_preset
 
@@ -1740,6 +1785,305 @@ raise SystemExit(app.exec())
                     transition=0.2, strength=1, texture_units=8, uv_scales=[1e6],
                     anti_tiling_seed=1, anti_tiling_cell_size=1e-6)
 
+    def test_stochastic_preview_renders_deterministic_four_tap_sampling(self):
+        import pyvista as pv
+        from PIL import Image
+        from vtkmodules.vtkRenderingCore import vtkPolyDataMapper
+        from awt.gui.preview_shader import install_layered_preview
+        from awt.material import TerrainDetailMaps
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "stochastic-noise.png")
+            pixels = np.random.default_rng(42).integers(
+                0, 256, size=(32, 32, 3), dtype=np.uint8)
+            Image.fromarray(pixels).save(path)
+            normal_path = os.path.join(directory, "stochastic-normal.png")
+            normals = np.empty((32, 32, 3), dtype=np.uint8)
+            normals[..., 0] = np.tile(np.linspace(80, 176, 32, dtype=np.uint8), (32, 1))
+            normals[..., 1] = np.tile(np.linspace(176, 80, 32, dtype=np.uint8)[:, None], (1, 32))
+            normals[..., 2] = 240
+            Image.fromarray(normals).save(normal_path)
+            height_path = os.path.join(directory, "stochastic-height.png")
+            Image.fromarray(np.random.default_rng(43).integers(
+                0, 256, size=(32, 32), dtype=np.uint8)).save(height_path)
+
+            def render(seed=None, variation=1.0, parallax_mode="NONE"):
+                plotter = pv.Plotter(off_screen=True, window_size=(96, 96))
+                plotter.set_background("black")
+                plotter.add_light(pv.Light(position=(0, 0, 5), focal_point=(0, 0, 0)))
+                mesh = pv.Plane(i_size=2, j_size=2, i_resolution=32, j_resolution=32)
+                actor = plotter.add_mesh(mesh, pbr=True, render=False)
+                mapper = vtkPolyDataMapper()
+                mapper.SetInputData(mesh)
+                mapper.ScalarVisibilityOff()
+                actor.SetMapper(mapper)
+                white = pv.numpy_to_texture(np.full((2, 2, 3), 255, dtype=np.uint8))
+                white.SetUseSRGBColorSpace(True)
+                actor.prop.SetTexture("albedoTex", white)
+                actor.prop.SetORMTexture(pv.numpy_to_texture(
+                    np.full((2, 2, 3), 255, dtype=np.uint8)))
+                actor.prop.SetEmissiveTexture(white)
+                actor.prop.SetEmissiveFactor(1.0, 1.0, 1.0)
+                surface = Surface(
+                    "test", albedo=path, normal=normal_path, repeat_m=3.0,
+                    height_map=MapSlot(height_path), ao_map=MapSlot(height_path),
+                    roughness_map=MapSlot(height_path), metallic_map=MapSlot(height_path),
+                    emission=path, parallax_scale=0.35,
+                    detail_maps=TerrainDetailMaps(
+                        albedo=path, normal=normal_path, roughness=height_path,
+                        scale=[4.0, 4.0]))
+                install_layered_preview(
+                    actor, pv, [surface], [1], TerrainMaterial(
+                        parallax_mode=parallax_mode, parallax_min_steps=8,
+                        parallax_max_steps=16), height_blend=True,
+                    transition=0.2, strength=1, texture_units=16,
+                    stochastic_seed=seed, stochastic_cell_size=0.8,
+                    stochastic_offset_strength=0.7,
+                    stochastic_blend_sharpness=2.5,
+                    stochastic_variation_strength=variation)
+                plotter.camera_position = [(1.5, 0.8, 3.0), (0, 0, 0), (0, 0, 1)]
+                plotter.camera.parallel_projection = True
+                plotter.camera.parallel_scale = 1.5
+                plotter.show(auto_close=False)
+                result = plotter.screenshot(return_img=True).astype(np.int16)
+                plotter.close()
+                return result
+
+            baseline = render()
+            first = render(73)
+            same_seed = render(73)
+            other_seed = render(74)
+            no_variation = render(73, variation=0.0)
+            parallax = render(73, parallax_mode="PARALLAX")
+            pom = render(73, parallax_mode="PARALLAX_OCCLUSION")
+            np.testing.assert_allclose(first, same_seed, atol=1)
+            np.testing.assert_allclose(no_variation, baseline, atol=2)
+            self.assertGreater(np.count_nonzero(np.abs(first - baseline) > 8), 100)
+            self.assertGreater(np.count_nonzero(np.abs(first - other_seed) > 8), 100)
+            self.assertGreater(np.count_nonzero(np.abs(first - parallax) > 8), 0)
+            self.assertGreater(np.count_nonzero(np.abs(first - pom) > 8), 0)
+
+            plotter = pv.Plotter(off_screen=True)
+            self.addCleanup(plotter.close)
+            actor = plotter.add_mesh(pv.Plane())
+            for kwargs, message in (
+                ({"stochastic_seed": -1}, "unsigned 32-bit"),
+                ({"stochastic_seed": 1, "stochastic_cell_size": 0.0}, "cell size"),
+                ({"stochastic_seed": 1, "stochastic_offset_strength": True}, "offset strength"),
+                ({"stochastic_seed": 1, "stochastic_blend_sharpness": 8.1}, "blend sharpness"),
+                ({"stochastic_seed": 1, "stochastic_variation_strength": 1.1}, "variation strength"),
+            ):
+                with self.subTest(settings=kwargs), self.assertRaisesRegex(ValueError, message):
+                    install_layered_preview(
+                        actor, pv, [Surface("test")], [1], TerrainMaterial(), height_blend=False,
+                        transition=0.2, strength=1, texture_units=8, **kwargs)
+
+    def test_stochastic_preview_rejects_incompatible_projection_combinations(self):
+        import pyvista as pv
+        from awt.gui.preview_shader import install_layered_preview
+
+        plotter = pv.Plotter(off_screen=True)
+        self.addCleanup(plotter.close)
+        actor = plotter.add_mesh(pv.Plane())
+        with self.assertRaisesRegex(ValueError, "cannot be combined"):
+            install_layered_preview(
+                actor, pv, [Surface("test")], [1], TerrainMaterial(), height_blend=False,
+                transition=0.2, strength=1, texture_units=8,
+                stochastic_seed=1, anti_tiling_seed=1)
+        material = TerrainMaterial()
+        material.triplanar.enabled = True
+        with self.assertRaisesRegex(ValueError, "cannot be combined"):
+            install_layered_preview(
+                actor, pv, [Surface("test")], [1], material, height_blend=False,
+                transition=0.2, strength=1, texture_units=8, stochastic_seed=1,
+                asset_position_attribute="position", triplanar_tile_size_m=1.0)
+
+    def test_stochastic_vtk_tap_matches_reference_hash_vector(self):
+        import pyvista as pv
+        from vtkmodules.vtkRenderingCore import vtkPolyDataMapper
+        from awt.gui.preview_shader import install_layered_preview
+        from adm_blender.core.material_math import terrain_stochastic_taps
+
+        def encode_srgb(value):
+            return 12.92 * value if value <= 0.0031308 else 1.055 * value ** (1 / 2.4) - 0.055
+
+        cell_size, offset_strength, sharpness = 0.25, 0.7, 2.5
+        vectors = (
+            ((0.5, 0.5), 73),
+            ((-0.3, -0.3), 0xFFFFFFFF),
+            ((2.125, -1.875), 0x80000000),
+        )
+        for uv, seed in vectors:
+            taps = terrain_stochastic_taps(
+                uv, seed, cell_size, offset_strength, sharpness)
+            for tap_index, tap in enumerate(taps):
+                with self.subTest(uv=uv, seed=seed, tap=tap_index):
+                    plotter = pv.Plotter(off_screen=True, window_size=(64, 64))
+                    self.addCleanup(plotter.close)
+                    plotter.set_background("black")
+                    mesh = pv.Plane(i_size=2, j_size=2, i_resolution=4, j_resolution=4)
+                    mesh.active_texture_coordinates = np.tile(
+                        np.asarray(uv, dtype=np.float32), (mesh.n_points, 1))
+                    actor = plotter.add_mesh(mesh, pbr=True, render=False)
+                    mapper = vtkPolyDataMapper()
+                    mapper.SetInputData(mesh)
+                    mapper.ScalarVisibilityOff()
+                    actor.SetMapper(mapper)
+                    white_color = pv.numpy_to_texture(
+                        np.full((2, 2, 3), 255, dtype=np.uint8))
+                    white_color.SetUseSRGBColorSpace(True)
+                    white_orm = pv.numpy_to_texture(
+                        np.full((2, 2, 3), 255, dtype=np.uint8))
+                    actor.prop.SetTexture("albedoTex", white_color)
+                    actor.prop.SetORMTexture(white_orm)
+                    actor.prop.SetEmissiveTexture(white_color)
+                    actor.prop.SetEmissiveFactor(1.0, 1.0, 1.0)
+                    install_layered_preview(
+                        actor, pv, [Surface("test")], [1], TerrainMaterial(), height_blend=False,
+                        transition=0.2, strength=1, texture_units=16, uv_scales=[1],
+                        stochastic_seed=seed, stochastic_cell_size=cell_size,
+                        stochastic_offset_strength=offset_strength,
+                        stochastic_blend_sharpness=sharpness,
+                        diagnostic=(f"stochastic_{'abcd'[tap_index]}", 0))
+                    plotter.camera_position = [(0, 0, 4), (0, 0, 0), (0, 1, 0)]
+                    plotter.camera.parallel_projection = True
+                    plotter.camera.parallel_scale = 1.5
+                    plotter.show(auto_close=False)
+                    pixel = plotter.screenshot(return_img=True)[32, 32, :3].astype(
+                        np.float64) / 255.0
+                    expected = np.array([
+                        0.25 + 0.5 * (tap.uv[0] % 1.0),
+                        0.25 + 0.5 * (tap.uv[1] % 1.0),
+                        0.25 + 0.5 * tap.weight,
+                    ])
+                    expected = np.array([encode_srgb(value) for value in expected])
+                    np.testing.assert_allclose(pixel, expected, atol=0.03)
+
+    def test_stochastic_preview_uses_shared_source_coordinates_at_tile_seams(self):
+        import pyvista as pv
+        from PIL import Image
+        from vtkmodules.vtkRenderingCore import vtkPolyDataMapper
+        from awt.gui.preview_shader import install_layered_preview
+
+        with tempfile.TemporaryDirectory() as directory:
+            texture_path = os.path.join(directory, "stochastic-seam.png")
+            wave = np.rint(
+                128 + 50 * np.sin(2 * math.pi * (np.arange(32) + 0.5) / 32)
+            ).astype(np.uint8)
+            pixels = np.broadcast_to(wave[None, :, None], (32, 32, 3))
+            Image.fromarray(pixels).save(texture_path)
+
+            def render(shared_coordinates, floating_origin=0.0):
+                plotter = pv.Plotter(off_screen=True, window_size=(128, 128))
+                plotter.set_background("black")
+                plotter.add_light(pv.Light(
+                    position=(floating_origin, 0, 4),
+                    focal_point=(floating_origin, 0, 0)))
+                surface = Surface("seam", albedo=texture_path, repeat_m=0.25)
+                for center_x in (-0.5, 0.5):
+                    mesh = pv.Plane(
+                        center=(0, 0, 0), i_size=1, j_size=1,
+                        i_resolution=32, j_resolution=32)
+                    mesh.active_texture_coordinates = np.column_stack((
+                        mesh.points[:, 0] + 0.5,
+                        mesh.points[:, 1] + 0.5,
+                    ))
+                    if shared_coordinates:
+                        mesh.point_data["source_position"] = np.column_stack((
+                            mesh.points[:, 0] + center_x, np.zeros(len(mesh.points)),
+                            mesh.points[:, 1]))
+                    actor = plotter.add_mesh(mesh, pbr=True, render=False)
+                    actor.SetPosition(center_x + floating_origin, 0, 0)
+                    mapper = vtkPolyDataMapper()
+                    mapper.SetInputData(mesh)
+                    mapper.ScalarVisibilityOff()
+                    actor.SetMapper(mapper)
+                    white = pv.numpy_to_texture(
+                        np.full((2, 2, 3), 255, dtype=np.uint8))
+                    white.SetUseSRGBColorSpace(True)
+                    actor.prop.SetTexture("albedoTex", white)
+                    actor.prop.SetORMTexture(pv.numpy_to_texture(
+                        np.full((2, 2, 3), 255, dtype=np.uint8)))
+                    install_layered_preview(
+                        actor, pv, [surface], [1], TerrainMaterial(), height_blend=False,
+                        transition=0.2, strength=1, texture_units=8, uv_scales=[4],
+                        stochastic_seed=37, stochastic_cell_size=0.7,
+                        stochastic_offset_strength=0.7, stochastic_blend_sharpness=2.5,
+                        stochastic_tile_size_m=1.0 if shared_coordinates else None,
+                        asset_position_attribute=("source_position"
+                                                  if shared_coordinates else None))
+                plotter.camera_position = [
+                    (floating_origin, 0, 4), (floating_origin, 0, 0), (0, 1, 0)]
+                plotter.camera.parallel_projection = True
+                plotter.camera.parallel_scale = 1.1
+                plotter.show(auto_close=False)
+                image = plotter.screenshot(return_img=True).astype(np.int16)
+                plotter.close()
+                return image
+
+            local = render(False)
+            shared = render(True)
+            shifted_shared = render(True, floating_origin=4096.0)
+            local_edge = np.abs(local[:, 63] - local[:, 64])
+            shared_edge = np.abs(shared[:, 63] - shared[:, 64])
+            active = (local[:, 63].max(axis=1) > 16) & (local[:, 64].max(axis=1) > 16)
+            self.assertGreater(np.count_nonzero(active), 8)
+            self.assertLess(float(np.median(shared_edge[active])), 8.0)
+            self.assertGreater(float(np.median(local_edge[active])), 2.0)
+            np.testing.assert_allclose(shared, shifted_shared, atol=2)
+
+    def test_stochastic_preview_uses_per_tap_mips_for_minified_textures(self):
+        import pyvista as pv
+        from PIL import Image
+        from awt.gui.preview_shader import install_layered_preview
+
+        with tempfile.TemporaryDirectory() as directory:
+            checker_path = os.path.join(directory, "checker.png")
+            average_path = os.path.join(directory, "average.png")
+            y, x = np.indices((64, 64))
+            checker = (((x + y) % 2) * 255).astype(np.uint8)
+            Image.fromarray(np.repeat(checker[..., None], 3, axis=2)).save(checker_path)
+            Image.new("RGB", (64, 64), (188, 188, 188)).save(average_path)
+
+            def render(texture_path, seed=None, parallel_scale=1.0):
+                plotter = pv.Plotter(off_screen=True, window_size=(128, 128))
+                plotter.set_background("black")
+                mesh = pv.Plane(i_size=2, j_size=2, i_resolution=8, j_resolution=8)
+                actor = plotter.add_mesh(mesh, pbr=True, render=False)
+                white = pv.numpy_to_texture(np.full((2, 2, 3), 255, dtype=np.uint8))
+                white.SetUseSRGBColorSpace(True)
+                actor.prop.SetTexture("albedoTex", white)
+                actor.prop.SetORMTexture(pv.numpy_to_texture(
+                    np.full((2, 2, 3), 255, dtype=np.uint8)))
+                actor.prop.SetEmissiveTexture(white)
+                actor.prop.SetEmissiveFactor(1, 1, 1)
+                install_layered_preview(
+                    actor, pv, [Surface("test", emission=texture_path, repeat_m=15.0)],
+                    [1], TerrainMaterial(), height_blend=False,
+                    transition=0.2, strength=1, texture_units=8, uv_scales=[1],
+                    stochastic_seed=seed, stochastic_cell_size=0.25,
+                    stochastic_offset_strength=0.7,
+                    stochastic_blend_sharpness=2.5)
+                plotter.camera_position = [(0, 0, 4), (0, 0, 0), (0, 1, 0)]
+                plotter.camera.parallel_projection = True
+                plotter.camera.parallel_scale = parallel_scale
+                plotter.show(auto_close=False)
+                image = plotter.screenshot(return_img=True).astype(np.int16)
+                plotter.close()
+                return image
+
+            average = render(average_path)
+            for parallel_scale in (1.0, 2.0, 4.0, 8.0):
+                with self.subTest(parallel_scale=parallel_scale):
+                    stochastic = render(checker_path, seed=37, parallel_scale=parallel_scale)
+                    radius = max(2, int(32 / parallel_scale))
+                    region = np.s_[64 - radius:64 + radius, 64 - radius:64 + radius, :3]
+                    difference = np.abs(stochastic[region] - average[region])
+                    self.assertLess(float(np.mean(difference)), 5.0)
+                    self.assertLess(float(np.percentile(difference, 95)), 12.0)
+            magnified = render(checker_path, seed=37, parallel_scale=0.25)
+            self.assertGreater(float(np.std(magnified[24:104, 24:104, 0])), 20.0)
+
     def test_anti_tiling_uses_shared_source_coordinates_at_tile_seams(self):
         import pyvista as pv
         from PIL import Image
@@ -2178,31 +2522,39 @@ raise SystemExit(app.exec())
         plotter.camera.parallel_scale = 4
         plotter.show(auto_close=False)
 
-        minified = plotter.screenshot(return_img=True).astype(np.float32)
+        parity_output = os.environ.get("ADM_CONTROL_MAP_VTK_ARRAY")
+        for parallel_scale in (4.0, 8.0, 16.0):
+            plotter.camera.parallel_scale = parallel_scale
+            plotter.render()
+            minified = plotter.screenshot(return_img=True).astype(np.float32)
+            render_resolution = round(128 / parallel_scale)
+            start = (128 - render_resolution) // 2
+            end = start + render_resolution
+            minified_pixels = minified[start:end, start:end, :2]
+            minified_std = float(np.std(minified_pixels[..., 0]))
+            self.assertLess(
+                minified_std, 5,
+                f"minified output varied by {minified_std} at scale {parallel_scale}")
+            display_weights = minified_pixels / 255.0
+            minified_linear = np.where(
+                display_weights <= 0.04045,
+                display_weights / 12.92,
+                ((display_weights + 0.055) / 1.055) ** 2.4,
+            )
+            if parity_output and parallel_scale == 4.0:
+                np.save(parity_output, minified_linear.astype(np.float32), allow_pickle=False)
+            np.testing.assert_allclose(
+                minified_linear,
+                np.broadcast_to(
+                    filtering["expectedLinearAverage"][:2], minified_linear.shape),
+                atol=filtering["tolerance"],
+                err_msg=("Every minified VTK pixel must match the shared linear "
+                         f"Control Map vector at scale {parallel_scale}"))
+
         plotter.camera.parallel_scale = 0.25
         plotter.render()
         magnified = plotter.screenshot(return_img=True).astype(np.float32)
-        render_resolution = filtering["renderResolution"]
-        start = (128 - render_resolution) // 2
-        end = start + render_resolution
-        minified_pixels = minified[start:end, start:end, :2]
-        minified_std = float(np.std(minified_pixels[..., 0]))
         magnified_std = float(np.std(magnified[16:-16, 16:-16, 0]))
-        self.assertLess(minified_std, 5, f"minified output varied by {minified_std}")
-        display_weights = minified_pixels / 255.0
-        minified_linear = np.where(
-            display_weights <= 0.04045,
-            display_weights / 12.92,
-            ((display_weights + 0.055) / 1.055) ** 2.4,
-        )
-        parity_output = os.environ.get("ADM_CONTROL_MAP_VTK_ARRAY")
-        if parity_output:
-            np.save(parity_output, minified_linear.astype(np.float32), allow_pickle=False)
-        np.testing.assert_allclose(
-            minified_linear,
-            np.broadcast_to(filtering["expectedLinearAverage"][:2], minified_linear.shape),
-            atol=filtering["tolerance"],
-            err_msg="Every minified VTK pixel must match the shared linear Control Map vector")
         self.assertGreater(magnified_std, 20, f"magnified output varied by {magnified_std}")
 
     def test_control_map_weights_are_sampled_before_view_dependent_parallax(self):

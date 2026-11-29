@@ -49,8 +49,9 @@ def render_reference(path: Path, output: Path, *, disable_parallax: bool = False
     if not report.ok:
         raise ValueError(report.format())
     doc, chunks = read_container(data, K.ADM_MAGIC)
-    if len(doc.get("nodes", [])) != 8 or len(doc.get("materials", [])) != 8:
-        raise ValueError("Expected the eight-material advanced reference fixture")
+    fixture_shape = (len(doc.get("nodes", [])), len(doc.get("materials", [])))
+    if fixture_shape not in ((8, 8), (10, 10)):
+        raise ValueError("Expected an eight- or ten-material advanced reference fixture")
 
     plotter = pv.Plotter(off_screen=True, window_size=(960, 640))
     try:

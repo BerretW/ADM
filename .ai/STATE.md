@@ -131,9 +131,17 @@ Terrain stochastic sampling now has an additive normative contract, independent
 hash/tap/derivative/blend/normal vectors, reference math, and Blender structural
 validation. Blender explicitly rejects the extension when required because
 its shader nodes do not provide the exact unsigned 32-bit hash operations; no
-approximate renderer path is claimed. World Tile authoring/rendering and
-pixel-level mip, POM, tile-edge, floating-origin, and physical-independence
-tests remain open.
+approximate renderer path is claimed. World Tile now has bounded AWTP
+authoring, Wizard controls, project/preset persistence, and a preview-only VTK
+path. It samples layer color, scalar, height, normal, emission, and Detail Maps
+with shared hash offsets/weights; its height traversal runs per tap in
+Parallax/POM. Render tests cover stable and changed seeds, neutral variation,
+both parallax modes, and shared-source tile seams. Export tests confirm that
+Control Map images, collider geometry, and physical assignments do not change.
+Rendered GPU-vs-reference tap vectors now cover all four taps, positive and
+negative cells, and high-bit seeds. Floating-origin compensation and
+derivative-driven minification tests pass; complete mip/LOD conformance, ADM
+export, and Blender rendering remain open. The preview remains unexported.
 
 ## Work log
 - 2026-11-27: Read the full user-provided mission and previous `.ai` records.
@@ -839,3 +847,28 @@ the mission continues.
   tiles agree at their edge. This strengthens the shared-image evidence but
   does not prove all mip levels, cross-palette borders, or independently tiled
   images; those Control Map tasks remain open.
+
+- Current continuation: World Tile stochastic sampling now has AWTP/Wizard
+  controls and persistence, with a VTK preview across base and Detail Maps.
+  Stochastic taps use the existing exact unsigned GLSL hash routine; rendered
+  tests cover deterministic/changed seeds, neutral variation, Parallax/POM,
+  shared-source tile seams, and unchanged exported Control Map and physical
+  data. Rendered GPU taps now match independent vectors for all four taps,
+  positive and negative cells, and high-bit seeds. Floating-origin compensation
+  and per-tap mip filtering pass rendered regressions. The ADM extension is
+  still not exported, and complete mip/LOD coverage and Blender rendering
+  remain open. The combined terrain wizard and export suites now pass 159 tests;
+  five existing PyVista future warnings remain, and the focused GPU-render test
+  prints a Python 3.14 shutdown deallocator warning after passing. The full run
+  also exposed a reference-renderer
+  fixture-count mismatch; the renderer now accepts both the bundled eight-
+  material fixture and generated ten-material fixture. No release build or
+  commit was made. After the full runs, a focused rerun of all four stochastic
+  preview cases passed with the final Detail Map per-tap POM offset path. The
+  added floating-origin and derivative-driven mip regressions also pass.
+
+- Current continuation: Expanded World Tile's shared Control Map mip render
+  regression to compare every pixel against the same linear 0.5/0.5 reference
+  at three minification scales while retaining visible magnified detail. The
+  full terrain Wizard/export suites pass 159 tests. Exported-map full-footprint
+  parity across local palettes and separately tiled gutters remain open.

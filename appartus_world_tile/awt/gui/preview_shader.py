@@ -299,6 +299,73 @@ vec3 admAntiNormal(sampler2D image, vec2 uv, vec2 dx, vec2 dy,
 }
 """
 
+_STOCHASTIC_FUNCTIONS = """
+ADM_anti_tap admMakeStochasticTap(vec2 uv, vec2 dx, vec2 dy, float cellSize,
+                                  uint seed, float offsetStrength,
+                                  ivec2 cell, float weight) {
+    uint r = admAntiHash(uvec2(cell) ^ uvec2(0xA511E9B3u, 0x63D83595u),
+                         seed ^ 0x9E3779B9u);
+    vec2 offset = offsetStrength * vec2(float(r & 0xFFFFu), float(r >> 16)) / 65536.0;
+    vec2 q = uv / cellSize;
+    return ADM_anti_tap(q - vec2(cell) + offset, dx / cellSize, dy / cellSize,
+                        weight, mat2(1.0));
+}
+float admStochasticShape(float fraction, float sharpness) {
+    float smoothValue = fraction * fraction * (3.0 - 2.0 * fraction);
+    float upper = pow(smoothValue, sharpness);
+    float lower = pow(1.0 - smoothValue, sharpness);
+    return upper / max(upper + lower, 1e-12);
+}
+void admStochasticTaps(vec2 uv, vec2 dx, vec2 dy, float cellSize, uint seed,
+                      float offsetStrength, float sharpness,
+                      out ivec2 cellOrigin,
+                      out ADM_anti_tap a, out ADM_anti_tap b,
+                      out ADM_anti_tap c, out ADM_anti_tap d) {
+    vec2 q = uv / cellSize;
+    ivec2 cell = ivec2(floor(q));
+    cellOrigin = cell;
+    vec2 t = vec2(admStochasticShape(fract(q.x), sharpness),
+                  admStochasticShape(fract(q.y), sharpness));
+    a = admMakeStochasticTap(uv, dx, dy, cellSize, seed, offsetStrength, cell,
+                             (1.0 - t.x) * (1.0 - t.y));
+    b = admMakeStochasticTap(uv, dx, dy, cellSize, seed, offsetStrength,
+                             cell + ivec2(1, 0), t.x * (1.0 - t.y));
+    c = admMakeStochasticTap(uv, dx, dy, cellSize, seed, offsetStrength,
+                             cell + ivec2(0, 1), (1.0 - t.x) * t.y);
+    d = admMakeStochasticTap(uv, dx, dy, cellSize, seed, offsetStrength,
+                             cell + ivec2(1, 1), t.x * t.y);
+}
+void admStochasticMapTaps(vec2 uv, vec2 dx, vec2 dy, float cellSize, uint seed,
+                          float offsetStrength, ivec2 cell, float weightA, float weightB,
+                          float weightC, float weightD,
+                          out ADM_anti_tap a, out ADM_anti_tap b,
+                          out ADM_anti_tap c, out ADM_anti_tap d) {
+    a = admMakeStochasticTap(uv, dx, dy, cellSize, seed, offsetStrength, cell, weightA);
+    b = admMakeStochasticTap(uv, dx, dy, cellSize, seed, offsetStrength,
+                             cell + ivec2(1, 0), weightB);
+    c = admMakeStochasticTap(uv, dx, dy, cellSize, seed, offsetStrength,
+                             cell + ivec2(0, 1), weightC);
+    d = admMakeStochasticTap(uv, dx, dy, cellSize, seed, offsetStrength,
+                             cell + ivec2(1, 1), weightD);
+}
+vec4 admStochasticSampleTaps(sampler2D image, ADM_anti_tap a, ADM_anti_tap b,
+                             ADM_anti_tap c, ADM_anti_tap d, vec2 baseUv,
+                             vec2 baseDx, vec2 baseDy, float variationStrength) {
+    return mix(textureGrad(image, baseUv, baseDx, baseDy),
+               admAntiSampleTaps(image, a, b, c, d), variationStrength);
+}
+vec3 admStochasticNormalTaps(sampler2D image, ADM_anti_tap a, ADM_anti_tap b,
+                             ADM_anti_tap c, ADM_anti_tap d, vec2 baseUv,
+                             vec2 baseDx, vec2 baseDy, float normalStrength,
+                             float variationStrength) {
+    vec3 base = textureGrad(image, baseUv, baseDx, baseDy).rgb * 2.0 - 1.0;
+    base = admScaleTangentNormal(base, normalStrength);
+    vec3 stochastic = admAntiNormalTaps(image, a, b, c, d, normalStrength);
+    vec3 mixed = mix(normalize(base), stochastic, variationStrength);
+    return length(mixed) > 1e-12 ? normalize(mixed) : vec3(0.0, 0.0, 1.0);
+}
+"""
+
 
 _NORMAL_STRENGTH_FUNCTION = """
 vec3 admScaleTangentNormal(vec3 normal, float strength) {
@@ -409,6 +476,9 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
                             texture_cache=None, texture_budget_bytes=None, control_map_pixels=None,
                             asset_position_attribute=None, anti_tiling_seed=None,
                             anti_tiling_cell_size=1.0, anti_tiling_tile_size_m=None,
+                            stochastic_seed=None, stochastic_cell_size=1.0,
+                            stochastic_offset_strength=0.65, stochastic_blend_sharpness=2.0,
+                            stochastic_variation_strength=1.0, stochastic_tile_size_m=None,
                             triplanar_tile_size_m=None):
     """Bind independent layer textures and evaluate the material at each fragment."""
     if material.parallax_mode not in ("NONE", "PARALLAX", "PARALLAX_OCCLUSION"):
@@ -431,9 +501,11 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
                                   or any(scale <= 0 for scale in uv_scales)):
         raise ValueError("Layer UV scales must be finite and positive")
     anti_tiling = anti_tiling_seed is not None
+    stochastic = stochastic_seed is not None
     triplanar = material.triplanar.enabled
-    if triplanar and anti_tiling:
-        raise ValueError("Triplanar and anti-tiling cannot be combined in the terrain preview")
+    if sum((anti_tiling, stochastic, triplanar)) > 1:
+        raise ValueError(
+            "Anti-tiling, stochastic sampling, and triplanar cannot be combined in the terrain preview")
     if triplanar:
         material.triplanar.validate()
         for surface in surfaces:
@@ -449,48 +521,70 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
                 or not isinstance(triplanar_tile_size_m, (int, float, np.integer, np.floating))
                 or not np.isfinite(triplanar_tile_size_m) or triplanar_tile_size_m <= 0):
             raise ValueError("Triplanar preview requires a positive tile size")
-    if anti_tiling:
-        if type(anti_tiling_seed) is not int or not 0 <= anti_tiling_seed <= 0xFFFFFFFF:
-            raise ValueError("Anti-tiling seed must be an unsigned 32-bit integer")
-        if (isinstance(anti_tiling_cell_size, (bool, np.bool_))
-                or not isinstance(anti_tiling_cell_size, (int, float, np.integer, np.floating))
-                or not np.isfinite(anti_tiling_cell_size)
-                or not 0 < anti_tiling_cell_size <= 1e6):
-            raise ValueError("Anti-tiling cell size must be finite and in (0,1e6]")
+    sampling_seed = stochastic_seed if stochastic else anti_tiling_seed
+    sampling_cell_size = stochastic_cell_size if stochastic else anti_tiling_cell_size
+    sampling_tile_size_m = stochastic_tile_size_m if stochastic else anti_tiling_tile_size_m
+    if anti_tiling or stochastic:
+        feature_name = "Stochastic sampling" if stochastic else "Anti-tiling"
+        if type(sampling_seed) is not int or not 0 <= sampling_seed <= 0xFFFFFFFF:
+            raise ValueError(f"{feature_name} seed must be an unsigned 32-bit integer")
+        if (isinstance(sampling_cell_size, (bool, np.bool_))
+                or not isinstance(sampling_cell_size, (int, float, np.integer, np.floating))
+                or not np.isfinite(sampling_cell_size)
+                or not 0 < sampling_cell_size <= 1e6):
+            raise ValueError(f"{feature_name} cell size must be finite and in (0,1e6]")
+        if stochastic:
+            stochastic_bounds = (
+                ("offset strength", stochastic_offset_strength, 0.0, 1.0),
+                ("blend sharpness", stochastic_blend_sharpness, 1.0, 8.0),
+                ("variation strength", stochastic_variation_strength, 0.0, 1.0),
+            )
+            for label, value, lower, upper in stochastic_bounds:
+                if (isinstance(value, (bool, np.bool_))
+                        or not isinstance(value, (int, float, np.integer, np.floating))
+                        or not np.isfinite(value) or not lower <= value <= upper):
+                    raise ValueError(
+                        f"Stochastic sampling {label} must be finite and in [{lower},{upper}]")
         dataset = pv.wrap(actor.mapper.GetInput())
         texcoords = dataset.active_texture_coordinates
         if texcoords is None:
-            raise ValueError("Anti-tiling preview requires finite mesh texture coordinates")
+            raise ValueError(f"{feature_name} preview requires finite mesh texture coordinates")
         texcoords = np.asarray(texcoords, dtype=np.float64)
         if texcoords.ndim != 2 or texcoords.shape != (dataset.n_points, 2) or not np.isfinite(texcoords).all():
-            raise ValueError("Anti-tiling preview requires finite 2D mesh texture coordinates")
+            raise ValueError(f"{feature_name} preview requires finite 2D mesh texture coordinates")
         source_positions = None
         if asset_position_attribute is not None:
-            if (isinstance(anti_tiling_tile_size_m, (bool, np.bool_))
-                    or not isinstance(anti_tiling_tile_size_m, (int, float, np.integer, np.floating))
-                    or not np.isfinite(anti_tiling_tile_size_m) or anti_tiling_tile_size_m <= 0):
-                raise ValueError("Shared anti-tiling coordinates require a positive tile size")
+            if (isinstance(sampling_tile_size_m, (bool, np.bool_))
+                    or not isinstance(sampling_tile_size_m, (int, float, np.integer, np.floating))
+                    or not np.isfinite(sampling_tile_size_m) or sampling_tile_size_m <= 0):
+                raise ValueError(f"Shared {feature_name.lower()} coordinates require a positive tile size")
             if asset_position_attribute not in dataset.point_data:
                 raise ValueError(f"Missing point-position array: {asset_position_attribute}")
             source_positions = np.asarray(dataset.point_data[asset_position_attribute], dtype=np.float64)
             if source_positions.shape != (dataset.n_points, 3) or not np.isfinite(source_positions).all():
-                raise ValueError("Shared anti-tiling positions must be finite 3D points")
+                raise ValueError(f"Shared {feature_name.lower()} positions must be finite 3D points")
         for index, surface in enumerate(surfaces):
             if not np.isfinite(surface.repeat_m) or surface.repeat_m <= 0:
                 raise ValueError(f"Surface '{surface.name}' repeat must be positive")
             repeat = uv_scales[index] if uv_scales is not None else 15.0 / surface.repeat_m
-            coordinates = (source_positions[:, (0, 2)] * (float(repeat) / float(anti_tiling_tile_size_m))
+            coordinates = (source_positions[:, (0, 2)] * (float(repeat) / float(sampling_tile_size_m))
                            if source_positions is not None else texcoords * float(repeat))
-            cell_coords = coordinates / float(anti_tiling_cell_size)
+            cell_coords = coordinates / float(sampling_cell_size)
             cell_min = np.floor(cell_coords.min(axis=0))
             cell_max = np.floor(cell_coords.max(axis=0))
             if np.any(cell_min < -0x80000000) or np.any(cell_max >= 0x7FFFFFFF):
-                raise ValueError("Anti-tiling mesh coordinates exceed signed 32-bit cell bounds")
+                raise ValueError(f"{feature_name} mesh coordinates exceed signed 32-bit cell bounds")
     if diagnostic is not None:
         kind, layer = diagnostic
-        if kind not in ("base", "final", "offset", "control") or not 0 <= layer < (
+        stochastic_diagnostic = kind in (
+            "stochastic_a", "stochastic_b", "stochastic_c", "stochastic_d")
+        if kind not in ("base", "final", "offset", "control") and not stochastic_diagnostic:
+            raise ValueError("Unknown layer diagnostic")
+        if not 0 <= layer < (
                 4 if kind == "control" else len(surfaces)):
             raise ValueError("Unknown layer diagnostic")
+        if stochastic_diagnostic and not stochastic:
+            raise ValueError("Stochastic diagnostics require stochastic sampling")
     if vertex_weights is not None:
         if not hasattr(actor.mapper, "MapDataArrayToVertexAttribute"):
             raise ValueError("Vertex-weight preview requires a VTK polydata mapper")
@@ -522,7 +616,8 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
     shared_world_macro = ((macro_enabled and macro.projection == "SHARED_WORLD_XZ")
                           or (macro_normal_enabled and macro_normal.projection == "SHARED_WORLD_XZ"))
     shared_asset_position = (shared_world_macro or triplanar
-                             or (anti_tiling and asset_position_attribute is not None))
+                             or ((anti_tiling or stochastic)
+                                 and asset_position_attribute is not None))
 
     textures = {}
     lines = [_LAYER_FRAME]
@@ -756,11 +851,11 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
                     f"dot(admTriPosDy, {tangent}), dot(admTriPosDy, {bitangent}));",
                     f"vec2 admTriOffset{axis}{i} = vec2(0.0);",
                 ]
-        elif anti_tiling and asset_position_attribute is not None:
-            if anti_tiling_tile_size_m is None or anti_tiling_tile_size_m <= 0:
-                raise ValueError("Shared anti-tiling coordinates require a positive tile size")
+        elif (anti_tiling or stochastic) and asset_position_attribute is not None:
+            if sampling_tile_size_m is None or sampling_tile_size_m <= 0:
+                raise ValueError("Shared sampling coordinates require a positive tile size")
             uv_expression = (f"admAssetPosition.xz * "
-                             f"{number(float(repeat) / float(anti_tiling_tile_size_m))}")
+                             f"{number(float(repeat) / float(sampling_tile_size_m))}")
             uv_dx_expression = f"dFdx(admUV{i})"
             uv_dy_expression = f"dFdy(admUV{i})"
         else:
@@ -776,6 +871,18 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
                       f"vec2 admOffset{i} = vec2(0.0);"]
         scalar_bindings = scalar_maps(surface, i)
         anti_taps = None
+        stochastic_taps = None
+        if stochastic:
+            stochastic_taps = [f"admTap{i}{suffix}" for suffix in "ABCD"]
+            lines.append(f"ivec2 admStochasticCell{i};")
+            lines.append("; ".join(
+                f"ADM_anti_tap {tap}" for tap in stochastic_taps) + ";")
+            lines.append(
+                f"admStochasticTaps(admUV{i}, admDX{i}, admDY{i}, "
+                f"{number(sampling_cell_size)}, {sampling_seed}u, "
+                f"{number(stochastic_offset_strength)}, "
+                f"{number(stochastic_blend_sharpness)}, admStochasticCell{i}, "
+                f"{', '.join(stochastic_taps)});")
         if surface.height_map.path:
             name, _ = scalar_bindings["Height"]
             if triplanar:
@@ -832,14 +939,34 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
                             for tap, offset in zip(taps, offsets)
                         ) + ");"
                     )
+            elif stochastic:
+                lines.append(
+                    f"admOffset{i} = admLayerOffset({name}, admUV{i}, admDX{i}, admDY{i}, admView, "
+                    f"{number(surface.parallax_scale)}, {number(surface.height_scale)}, "
+                    f"{number(surface.height_bias)}, {mode}, {material.parallax_min_steps}, "
+                    f"{material.parallax_max_steps});")
+                if mode != 0 and surface.parallax_scale > 0:
+                    offsets = [f"admTapOffset{i}{suffix}" for suffix in "ABCD"]
+                    for tap, offset in zip(stochastic_taps, offsets):
+                        lines += [
+                            f"vec2 {offset} = admLayerOffset({name}, {tap}.uv, {tap}.dx, {tap}.dy, "
+                            f"admView, {number(surface.parallax_scale / sampling_cell_size)}, "
+                            f"{number(surface.height_scale)}, {number(surface.height_bias)}, "
+                            f"{mode}, {material.parallax_min_steps}, {material.parallax_max_steps});",
+                            f"{tap}.uv += {offset};",
+                        ]
             elif not triplanar:
                 lines.append(f"admOffset{i} = admLayerOffset({name}, admUV{i}, admDX{i}, admDY{i}, admView, "
                              f"{number(surface.parallax_scale)}, {number(surface.height_scale)}, "
                              f"{number(surface.height_bias)}, {mode}, {material.parallax_min_steps}, "
                              f"{material.parallax_max_steps});")
-            if not anti_tiling and not triplanar:
+            if not anti_tiling and not stochastic and not triplanar:
                 lines.append(f"admUV{i} += admOffset{i};")
-            height_sample = (f"admAntiSampleTaps({name}, {anti_taps}).r"
+            height_sample = (f"admStochasticSampleTaps({name}, {', '.join(stochastic_taps)}, "
+                             f"admUV{i} + admOffset{i}, admDX{i}, admDY{i}, "
+                             f"{number(stochastic_variation_strength)}).r"
+                             if stochastic else
+                             f"admAntiSampleTaps({name}, {anti_taps}).r"
                              if anti_tiling and anti_taps else
                              f"admAntiSample({name}, admUV{i}, admDX{i}, admDY{i}, "
                              f"{number(anti_tiling_cell_size)}, {anti_tiling_seed}u).r"
@@ -855,7 +982,11 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
                             ("Metallic", surface.metallic_map)):
             if slot.path:
                 name, component = scalar_bindings[label]
-                sample = (f"admAntiSampleTaps({name}, {anti_taps}).{component}"
+                sample = (f"admStochasticSampleTaps({name}, {', '.join(stochastic_taps)}, "
+                          f"admUV{i} + admOffset{i}, admDX{i}, admDY{i}, "
+                          f"{number(stochastic_variation_strength)}).{component}"
+                          if stochastic else
+                          f"admAntiSampleTaps({name}, {anti_taps}).{component}"
                           if anti_tiling and anti_taps else
                           f"admAntiSample({name}, admUV{i}, admDX{i}, admDY{i}, "
                           f"{number(anti_tiling_cell_size)}, {anti_tiling_seed}u).{component}"
@@ -870,7 +1001,16 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
             if path:
                 name = f"admLayer{label}{i}"
                 color_map(name, path, normal)
-                if anti_tiling and normal:
+                if stochastic and normal:
+                    expr = (f"admStochasticNormalTaps({name}, {', '.join(stochastic_taps)}, "
+                            f"admUV{i} + admOffset{i}, admDX{i}, admDY{i}, "
+                            f"{number(surface.normal_strength)}, "
+                            f"{number(stochastic_variation_strength)})")
+                elif stochastic:
+                    expr = (f"admStochasticSampleTaps({name}, {', '.join(stochastic_taps)}, "
+                            f"admUV{i} + admOffset{i}, admDX{i}, admDY{i}, "
+                            f"{number(stochastic_variation_strength)}).rgb")
+                elif anti_tiling and normal:
                     expr = (f"admAntiNormalTaps({name}, {anti_taps}, "
                             f"{number(surface.normal_strength)})"
                             if anti_taps else
@@ -914,7 +1054,7 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
                     expr = triplanar_sample(name, ".rgb", i)
                 else:
                     expr = f"textureGrad({name}, admUV{i}, admDX{i}, admDY{i}).rgb"
-                if normal and not anti_tiling and not triplanar:
+                if normal and not anti_tiling and not stochastic and not triplanar:
                     lines.append(f"vec3 admNormalRaw{i} = {expr} * 2.0 - 1.0;")
                     expr = (f"(length(admNormalRaw{i}) > 1e-12 ? normalize(admNormalRaw{i}) "
                             ": vec3(0.0, 0.0, 1.0))")
@@ -922,7 +1062,8 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
                 expr = "vec3(0.0, 0.0, 1.0)" if normal else (
                     "vec3(1.0)" if label == "Albedo" else "vec3(0.0)")
             lines.append(f"vec3 adm{label}{i} = {expr};")
-            if normal and surface.normal_strength != 1.0 and not anti_tiling and not triplanar:
+            if (normal and surface.normal_strength != 1.0 and not anti_tiling
+                    and not stochastic and not triplanar):
                 lines.append(
                     f"admNormal{i} = admScaleTangentNormal(admNormal{i}, "
                     f"{number(surface.normal_strength)});")
@@ -947,11 +1088,34 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
                 f"vec2 admDetailDy{i} = dFdy(admDetailUv{i});",
                 f"float admDetailFade{i} = {fade};",
             ]
+            detail_taps = None
+            if stochastic:
+                detail_taps = [f"admDetailTap{i}{suffix}" for suffix in "ABCD"]
+                lines.append("; ".join(
+                    f"ADM_anti_tap {tap}" for tap in detail_taps) + ";")
+                lines.append(
+                    f"admStochasticMapTaps(admDetailUv{i}, admDetailDx{i}, admDetailDy{i}, "
+                    f"{number(sampling_cell_size)}, {sampling_seed}u, "
+                    f"{number(stochastic_offset_strength)}, admStochasticCell{i}, "
+                    f"{', '.join(tap + '.weight' for tap in stochastic_taps)}, "
+                    f"{', '.join(detail_taps)});")
+                if mode != 0 and surface.height_map.path and surface.parallax_scale > 0:
+                    detail_parallax_scale = ", ".join(
+                        number(value / float(repeat)) for value in detail.scale)
+                    for detail_tap, suffix in zip(detail_taps, "ABCD"):
+                        lines.append(
+                            f"{detail_tap}.uv += admTapOffset{i}{suffix} "
+                            f"* vec2({detail_parallax_scale});")
             if detail.albedo:
                 name = f"admLayerDetailAlbedo{i}"
                 color_map(name, detail.albedo)
                 amount = number(detail.albedo_strength)
-                sample = f"textureGrad({name}, admDetailUv{i}, admDetailDx{i}, admDetailDy{i}).rgb"
+                sample = (
+                    f"admStochasticSampleTaps({name}, {', '.join(detail_taps)}, "
+                    f"admDetailUv{i}, admDetailDx{i}, admDetailDy{i}, "
+                    f"{number(stochastic_variation_strength)}).rgb"
+                    if stochastic else
+                    f"textureGrad({name}, admDetailUv{i}, admDetailDx{i}, admDetailDy{i}).rgb")
                 if detail.albedo_blend_mode == "MULTIPLY":
                     lines.append(
                         f"admAlbedo{i} *= mix(vec3(1.0), {sample}, {amount} * admDetailFade{i});"
@@ -966,7 +1130,12 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
             if detail.roughness:
                 name = f"admLayerDetailRoughness{i}"
                 scalar_map(name, MapSlot(detail.roughness))
-                sample = f"textureGrad({name}, admDetailUv{i}, admDetailDx{i}, admDetailDy{i}).r"
+                sample = (
+                    f"admStochasticSampleTaps({name}, {', '.join(detail_taps)}, "
+                    f"admDetailUv{i}, admDetailDx{i}, admDetailDy{i}, "
+                    f"{number(stochastic_variation_strength)}).r"
+                    if stochastic else
+                    f"textureGrad({name}, admDetailUv{i}, admDetailDx{i}, admDetailDy{i}).r")
                 amount = number(detail.roughness_strength)
                 if detail.roughness_blend_mode == "MULTIPLY":
                     lines.append(
@@ -986,9 +1155,14 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
                 name = f"admLayerDetailNormal{i}"
                 color_map(name, detail.normal, normal=True)
                 amount = number(detail.normal_strength)
+                detail_normal_sample = (
+                    f"admStochasticNormalTaps({name}, {', '.join(detail_taps)}, "
+                    f"admDetailUv{i}, admDetailDx{i}, admDetailDy{i}, 1.0, "
+                    f"{number(stochastic_variation_strength)}).xy"
+                    if stochastic else
+                    f"textureGrad({name}, admDetailUv{i}, admDetailDx{i}, admDetailDy{i}).rg * 2.0 - 1.0")
                 lines += [
-                    f"vec2 admDetailNormalXY{i} = textureGrad({name}, admDetailUv{i}, "
-                    f"admDetailDx{i}, admDetailDy{i}).rg * 2.0 - 1.0;",
+                    f"vec2 admDetailNormalXY{i} = {detail_normal_sample};",
                     f"if (dot(admDetailNormalXY{i}, admDetailNormalXY{i}) > 1.0) "
                     f"admDetailNormalXY{i} = normalize(admDetailNormalXY{i});",
                     f"admDetailNormalXY{i} *= {amount} * admDetailFade{i};",
@@ -1080,9 +1254,10 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
     shader = actor.GetShaderProperty()
     if asset_position_attribute:
         if not shared_asset_position:
-            raise ValueError("Asset-position attributes require shared-world Macro or anti-tiling")
+            raise ValueError(
+                "Asset-position attributes require shared-world Macro, anti-tiling, or stochastic sampling")
         if not hasattr(actor.mapper, "MapDataArrayToVertexAttribute"):
-            raise ValueError("Shared-world Macro maps or anti-tiling require a VTK polydata mapper")
+            raise ValueError("Shared-world sampling requires a VTK polydata mapper")
         from vtkmodules.vtkCommonDataModel import vtkDataObject
 
         dataset = pv.wrap(actor.mapper.GetInput())
@@ -1116,7 +1291,8 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
     shader.AddFragmentShaderReplacement(
         "//VTK::PositionVC::Dec", True,
         "//VTK::PositionVC::Dec\n" + position_inputs + "\n" + _NORMAL_STRENGTH_FUNCTION + "\n"
-        + (_ANTI_TILING_FUNCTIONS if anti_tiling else "") + _LAYER_FUNCTIONS, False)
+        + (_ANTI_TILING_FUNCTIONS if anti_tiling or stochastic else "")
+        + (_STOCHASTIC_FUNCTIONS if stochastic else "") + _LAYER_FUNCTIONS, False)
     shader.AddFragmentShaderReplacement("//VTK::UniformFlow::Impl", True, "\n".join(lines), False)
     expressions = {"albedoTex": "vec4(admMixedAlbedo, 1.0)",
                    "materialTex": "vec4(admMixedOrm, 1.0)",
@@ -1126,6 +1302,11 @@ def install_layered_preview(actor, pv, surfaces, weights, material, *, height_bl
         kind, layer = diagnostic
         if kind == "control":
             color = f"vec3(admControlWeights.{'rgba'[layer]})"
+        elif kind in ("stochastic_a", "stochastic_b", "stochastic_c", "stochastic_d"):
+            tap = f"admTap{layer}{kind[-1].upper()}"
+            color = (
+                f"vec3(0.25 + 0.5 * fract({tap}.uv), "
+                f"0.25 + 0.5 * {tap}.weight)")
         elif kind == "offset":
             scale = number(max(float(surfaces[layer].parallax_scale), 1e-12))
             color = f"vec3(clamp(vec2(0.5) + admOffset{layer} / (2.0 * {scale}), 0.0, 1.0), 0.5)"

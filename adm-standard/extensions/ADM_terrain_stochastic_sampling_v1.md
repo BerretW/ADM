@@ -136,6 +136,9 @@ assignments, or any view-independent physical result.
 - `TSS-006`: verify per-tap POM order, bounded sample count, and unchanged
   physical assignments.
 
-World Tile and Blender do not yet render this extension. Do not mark the
-consumer requirements above as passed until those paths have implementation
-and pixel-level tests.
+World Tile provides a preview-only VTK implementation, but it does not export
+or import this required extension. Tests verify compensated floating-origin
+shifts and derivative-driven minification; complete mip/LOD and full
+filter-footprint conformance remain open. Blender does not implement the
+stochastic hash path and rejects the required extension. Do not treat preview
+support as required-asset consumer support.

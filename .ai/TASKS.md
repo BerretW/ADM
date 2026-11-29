@@ -108,8 +108,10 @@ design, metadata-only support, or skipped test does not count as completion.
       independence.
 - [ ] Implement and render anti-tiling in World Tile and Blender, including
       tile edges, floating-origin compensation, mip selection, and POM.
-- [ ] Stochastic sampling: define deterministic blend samples, bounded tap
+- [x] Stochastic sampling: define deterministic blend samples, bounded tap
       counts, derivative behavior, and parity across material maps.
+- [x] World Tile stochastic preview: verify derivative-driven mip selection
+      and floating-origin compensation.
 - [x] Add renderer-independent triplanar reference math for normalized axis
       weights, signed projection coordinates/frames, per-axis derivatives,
       color blending, and tangent-normal transformation, with independent
@@ -360,9 +362,22 @@ design, metadata-only support, or skipped test does not count as completion.
       rejection and verify the unsupported-reader validation path.
 - [x] Blender stochastic sampling: validate contract fields and explicitly
       reject unsupported required instances; no approximate hash implementation.
-- [ ] World Tile stochastic sampling: add authoring, export, and a deterministic
-      VTK preview only after exact cell-hash parity and collider independence are
-      covered by rendered tests.
+- [x] World Tile stochastic sampling: add bounded AWTP settings, Wizard
+      controls, project/preset persistence, and invalid-value tests.
+- [x] World Tile VTK stochastic preview: implement deterministic four-tap
+      sampling for layer color, scalar, height, normal, emission, and Detail
+      Maps; verify repeatable seeds, changed seeds, neutral variation, Parallax,
+      and POM rendering.
+- [x] World Tile stochastic preview: use shared source coordinates across tile
+      actors and verify seam continuity; confirm exported Control Map pixels,
+      collider geometry, and physical face assignments stay unchanged.
+- [x] World Tile stochastic sampling: compare rendered GPU hash/tap diagnostics
+      with independent reference math for positive and negative cells and
+      high-bit seed values.
+- [ ] World Tile stochastic sampling: verify mip, LOD, and floating-origin
+      behavior.
+- [ ] World Tile stochastic sampling: implement ADM authoring/export only
+      after exact consumer conformance and required-reader behavior are ready.
 - [ ] Blender stochastic sampling: add authoring/import/export and exact Cycles
       rendering only after a bit-exact 32-bit hash path is available; verify
       per-tap derivatives, mip response, POM order, and physical independence.

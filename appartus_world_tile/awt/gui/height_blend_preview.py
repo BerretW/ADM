@@ -309,7 +309,7 @@ class HeightBlendPreview(QDialog):
         mesh = self._pv.Plane(i_size=15, j_size=15, i_resolution=64, j_resolution=64)
         if pbr_maps is not None and pbr_maps[1] is not None:
             mesh = _mesh_with_tangents(mesh, self._pv)
-        if self._material.triplanar.enabled:
+        if self._material.triplanar.enabled or self._material.stochastic.enabled:
             mesh.point_data["admAssetPositionSource"] = np.asarray(mesh.points, dtype=np.float32).copy()
         self._actor = self.plotter.add_mesh(
             mesh, texture=texture, pbr=True, metallic=1.0 if pbr_maps is not None else 0.0,
@@ -335,6 +335,7 @@ class HeightBlendPreview(QDialog):
             self._actor.prop.SetEmissiveFactor(1.0, 1.0, 1.0)
         configured = False
         if (diagnostic is not None or self._material.anti_tiling.enabled
+                or self._material.stochastic.enabled
                 or self._material.triplanar.enabled
                 or (pbr_maps is not None and self._material.parallax_mode != "NONE")):
             try:
@@ -350,8 +351,15 @@ class HeightBlendPreview(QDialog):
                     anti_tiling_seed=(self._material.anti_tiling.seed
                                       if self._material.anti_tiling.enabled else None),
                     anti_tiling_cell_size=self._material.anti_tiling.cell_size,
+                    stochastic_seed=(self._material.stochastic.seed
+                                     if self._material.stochastic.enabled else None),
+                    stochastic_cell_size=self._material.stochastic.cell_size,
+                    stochastic_offset_strength=self._material.stochastic.offset_strength,
+                    stochastic_blend_sharpness=self._material.stochastic.blend_sharpness,
+                    stochastic_variation_strength=self._material.stochastic.variation_strength,
                     asset_position_attribute=("admAssetPositionSource"
-                                              if self._material.triplanar.enabled else None),
+                                              if (self._material.triplanar.enabled
+                                                  or self._material.stochastic.enabled) else None),
                     triplanar_tile_size_m=15.0)
                 configured = True
             except (OSError, ValueError) as exc:
@@ -368,6 +376,8 @@ class HeightBlendPreview(QDialog):
             effects = []
             if self._material.anti_tiling.enabled:
                 effects.append("deterministic anti-tiling")
+            if self._material.stochastic.enabled:
+                effects.append("four-tap stochastic sampling")
             if self._material.triplanar.enabled:
                 effects.append("triplanar projection")
             if self._material.parallax_mode != "NONE":

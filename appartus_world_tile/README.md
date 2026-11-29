@@ -72,6 +72,20 @@ Detailed preview only; ADM export and Blender do not yet support the
 terrain-wide triplanar extension. Triplanar preview cannot be combined with
 anti-tiling preview.
 
+### Preview stochastic terrain sampling
+
+To preview stochastic sampling, select **Detailed material** in the 3D viewer,
+then open the **ADM tiles** tab and enable **Stochastic sampling**. Set the
+seed, cell size, offset strength, blend sharpness, and variation strength to
+tune the four-tap texture preview.
+
+These settings are saved in the project and terrain presets. They affect the
+Detailed preview only; ADM export and Blender do not yet support the stochastic
+sampling extension. Stochastic preview cannot be combined with anti-tiling or
+terrain-wide triplanar preview. It changes visual texture sampling only:
+Control Map weights and physical collider assignments remain independent of
+the view-dependent shader effect.
+
 For an existing `.venv`, rerun `.venv\Scripts\python -m pip install -e ".[gui]"`
 to update dependencies. The launcher installs them only when it creates `.venv`.
 

@@ -617,7 +617,7 @@ confirmed.
   `adm_blender/tests/test_gputex.py`, and World Tile scalar-packing/budget
   tests in `appartus_world_tile/tests/test_terrain_wizard.py`.
 
-### Terrain stochastic sampling contract adopted (renderer support pending)
+### Terrain stochastic sampling contract adopted (World Tile preview partial)
 - Define stochastic sampling as an additive, material-scoped optional visual
   contract rather than changing frozen shader profile identities. Use four
   deterministic translation-only taps, smooth weighted blending, per-tap
@@ -627,9 +627,17 @@ confirmed.
   height blending, and other per-layer texture effects. Every map for a layer
   shares the taps and weights. Keep Control Map inputs and all physical
   classification and collider outputs independent of the visual sampling.
-- Do not approximate the unsigned 32-bit hash with Blender float nodes.
-  Blender rejects required instances until an exact render path exists; World
-  Tile authoring and rendering remain unimplemented.
+- Use the shared exact unsigned GLSL cell-hash helper in the World Tile
+  preview; do not approximate the unsigned 32-bit hash with Blender float
+  nodes. World Tile's preview is not an ADM consumer and does not imply export
+  support. Blender rejects required instances until an exact render path exists.
 - Evidence: `adm-standard/extensions/ADM_terrain_stochastic_sampling_v1.md`,
   its independent vectors, `adm_blender/core/material_math.py`, and
-  `adm_blender/core/validate.py`.
+  `adm_blender/core/validate.py`. World Tile authoring/rendering lives in
+  `appartus_world_tile/awt/material.py` and
+  `appartus_world_tile/awt/gui/preview_shader.py`; focused VTK/export tests
+  verify seed behavior, signed-cell GPU tap output against independent
+  reference vectors, seams, floating-origin compensation, derivative-driven
+  minification, Control Map image stability, and collider independence.
+  Complete LOD/mip-footprint conformance, ADM export, and Blender rendering
+  remain open.

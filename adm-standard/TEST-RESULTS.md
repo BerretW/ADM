@@ -53,6 +53,11 @@ see [the support matrix](IMPLEMENTATION_SUPPORT_MATRIX.md) and
   math and draft-4 validation suites pass **76 tests with 1 existing skip**;
   the reference catalog includes the new fixture and runner. World Tile and
   Blender rendering remain unsupported and are not represented as conformant.
+- Root `build.bat -CheckOnly`: **PASS**, including all reference tests and
+  Blender integration scripts. The advanced-reference scene now exercises the
+  `adm.terrain.four_layer@2.2.0` profile as well. Check-only left version
+  `1.24.46` unchanged and did not package a ZIP; environment-dependent
+  symlink and external-asset cases remain skipped.
 
 ## Blender Tools 1.18.0 / `COLOR_1` v2 — local verification
 

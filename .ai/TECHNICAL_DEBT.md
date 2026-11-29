@@ -460,16 +460,22 @@ handling, parallax ordering, and cross-reader conformance remain unverified.
 ### Terrain stochastic sampling consumer support
 - **Severity:** High for assets that require stochastic terrain appearance.
 - **Cause:** The contract, deterministic reference math, independent vectors,
-  parameter/profile/stable-ID validation, and unsupported-required-reader
-  rejection are implemented. Neither World Tile nor Blender renders the
-  extension. Blender's available shader-node path has no exact unsigned
+  parameter/profile/stable-ID validation, unsupported-required-reader
+  rejection, and a preview-only World Tile authoring/rendering path are
+  implemented. The VTK preview shares its four taps across base and Detail
+  Maps and evaluates height traversal per tap. Rendered VTK tests cover exact
+  tap vectors, compensated floating-origin shifts, and derivative-driven
+  minification. Blender's available shader-node path has no exact unsigned
   32-bit XOR/shift implementation for the normative cell hash.
-- **Workaround:** Do not mark the extension required for current consumers.
-  Keep the Blender validation error; do not substitute a floating-point hash.
-- **Next step:** Add World Tile authoring/rendering and physical-independence
-  tests, then provide an exact Blender hash implementation before enabling
-  Blender authoring or required import. Verify mip selection, POM order,
-  tile/floating-origin continuity, and rendered parity.
+- **Workaround:** Keep World Tile stochastic sampling preview-only; do not
+  export it as a required ADM extension. Keep Blender's required-extension
+  rejection; do not substitute a floating-point hash.
+- **Next step:** Verify complete mip-footprint and terrain/camera LOD behavior.
+  Add ADM export only when required consumers can implement the exact extension,
+  and provide an exact Blender hash path before enabling Blender authoring or
+  required import.
 - **Evidence:** `adm-standard/extensions/ADM_terrain_stochastic_sampling_v1.md`,
   its fixtures and runner, `adm_blender/core/material_math.py`,
-  `adm_blender/core/validate.py`, and `adm_blender/tests/test_draft4.py`.
+  `adm_blender/core/validate.py`, `adm_blender/tests/test_draft4.py`,
+  `appartus_world_tile/awt/gui/preview_shader.py`, and focused tests in
+  `appartus_world_tile/tests/test_terrain_wizard.py` and `test_export.py`.
