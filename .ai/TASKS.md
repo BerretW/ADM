@@ -29,7 +29,8 @@ recorded in `TESTS.md` and, for visual behavior, `RENDER_EVIDENCE.md`.
 - [x] Create and validate the machine-readable material schema and registry;
       require 1/2/4 layers and measure before claiming 8-layer support.
 - [ ] Define numeric texture, sampler, GPU-memory, and variant budgets from
-      supported-target measurements.
+      supported-target measurements. The 1.24.53 local 512 x 512 workload report
+      is an estimate only and does not establish supported-target budgets.
 
 ## M2 — Core implementation
 - [x] Add registry-backed payload validation, typed parameter checks, feature
@@ -171,3 +172,12 @@ The mission remains open until every requirement in `MISSION.md` is implemented
 or explicitly diagnosed, required visual behavior has rendered evidence, all
 supported CI configurations pass, and the final compatibility matrix is
 accurate.
+
+## 2026-12-01 — Increment 1.24.53 status
+- Added Blender Standard PBR registered vertex-binding wiring and a Cycles socket
+  regression for clearcoat factor masking.
+- Added a deterministic local 512 x 512 RGBA resource-workload report.
+- This increment does not complete M3 or M4. M3 full renderer conformance,
+  remaining modules, and cross-consumer binding conformance remain unchecked.
+  M4 full-family lit conformance and area-light/IBL fiber coverage remain
+  unchecked. M5 remains checked complete by its implementation and test record.

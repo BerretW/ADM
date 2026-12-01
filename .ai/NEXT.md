@@ -62,6 +62,24 @@ Continue in this order:
 5. Measure texture, sampler, GPU-memory, and variant costs before claiming
    eight-layer support or target budgets.
 
+Latest increment:
+
+- Blender Standard PBR previews now preserve registered vertex bindings and
+  apply `CLEARCOAT`, `EMISSION`, `TINT`, `NORMAL_STRENGTH`, and
+  `EFFECT_MASK` inputs where Principled sockets are available. Unsupported
+  semantics remain diagnosed. A Cycles socket regression verifies clearcoat
+  factor modulation by `COLOR_1.R`.
+- `tools/measure_material_resource_budget.py` emits a deterministic 512 × 512
+  RGBA reference workload report at `dist/material-resource-budget.json`.
+  It estimates 7/14/28 reference slots for 1/2/4 layers and marks 8-layer
+  workloads rejected and unmeasured. This is not a supported-target budget.
+- M3–M5 remain only partially complete: M5 is checked off in `TASKS.md`, while
+  M3 and M4 retain open renderer-conformance and budget items.
+- The latest increment adds tested Blender/Studio approximations for
+  anisotropy, thin transmission, subsurface, metallic flakes, water depth/foam,
+  wave/flow, and interactive runtime fallback. Normative lighting and
+  scene-resource gaps remain diagnosed and still block full M3/M4 checkboxes.
+
 Keep the following gates open:
 
 - Measure texture, sampler, GPU-memory, and variant costs on supported target

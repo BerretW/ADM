@@ -2510,4 +2510,50 @@ describe('Material shader WebGL sampling', () => {
       assert.ok(diff(samples.fallback, samples.baseline) <= 2, `${kind} forced fallback omits the fiber lobe`);
     }
   });
+  it('renders additional M3-M4 module approximations in the shared PBR factory', async () => {
+    const result = await page.evaluate(async (urls) => {
+      const pbr = await import(urls.pbr);
+      const doc = { asset: {}, scene: 0, scenes: [], nodes: [], meshes: [], bufferViews: [], accessors: [], textures: [], samplers: [] };
+      const build = (features: unknown[]) => pbr.buildAdmPbrMaterial({
+        baseColorFactor: [0.5, 0.5, 0.5, 1],
+        metallicFactor: 0.5,
+        roughnessFactor: 0.5,
+        extensions: {
+          ADM_material_system_v1: {
+            version: '1.0.0',
+            family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+            features,
+            vertexBindings: [],
+          },
+        },
+      }, doc, []);
+      const anisotropy = build([{
+        id: 'adm.feature.anisotropy', version: '1.0.0', instanceId: 'ani',
+        required: true, parameters: { strength: 0.75, roughness: 0.55 },
+      }]);
+      const flakes = build([{
+        id: 'adm.feature.metallic_flakes', version: '1.0.0', instanceId: 'flakes',
+        required: true, parameters: { scale: 128, intensity: 0.25, seed: 7 },
+      }]);
+      const thin = build([{
+        id: 'adm.feature.thin_transmission', version: '1.0.0', instanceId: 'thin',
+        required: true, parameters: { strength: 0.6, tint: [0.8, 0.9, 1] },
+      }]);
+      return {
+        anisotropy: anisotropy.material.anisotropy,
+        anisotropyRoughness: anisotropy.material.roughness,
+        flakesMetalness: flakes.material.metalness,
+        thinTransmission: thin.material.transmission,
+        thinRed: thin.material.color.r,
+      };
+    }, {
+      three: '/node_modules/three/build/three.module.js',
+      pbr: '/src/adm/pbrMaterial.ts',
+    });
+    assert.equal(result.anisotropy, 0.75);
+    assert.equal(result.anisotropyRoughness, 0.55);
+    assert.ok(Math.abs(result.flakesMetalness - 0.5) > 0.01);
+    assert.equal(result.thinTransmission, 0.6);
+    assert.ok(result.thinRed < 0.5);
+  });
 });

@@ -134,6 +134,134 @@ export function applyAdmPbrMaterialSystemAnimation(
       material.needsUpdate = true;
     }
   }
+
+  const anisotropyFeature = features.find((item) => item.id === 'adm.feature.anisotropy');
+  if (anisotropyFeature && isPhysicalMaterial(material)) {
+    const strength = typeof anisotropyFeature.parameters?.strength === 'number'
+      ? THREE.MathUtils.clamp(anisotropyFeature.parameters.strength, 0, 1)
+      : 0;
+    const roughness = typeof anisotropyFeature.parameters?.roughness === 'number'
+      ? THREE.MathUtils.clamp(anisotropyFeature.parameters.roughness, 0, 1)
+      : 0.4;
+    material.anisotropy = strength;
+    material.roughness = roughness;
+    if (textureMaps && anisotropyFeature.parameters?.direction_texture) {
+      material.userData.admAnisotropyDirectionTexture =
+        isAdmTextureRef(anisotropyFeature.parameters.direction_texture);
+    }
+  }
+
+  const thinFeature = features.find((item) => item.id === 'adm.feature.thin_transmission');
+  if (thinFeature && isPhysicalMaterial(material)) {
+    const strength = typeof thinFeature.parameters?.strength === 'number'
+      ? THREE.MathUtils.clamp(thinFeature.parameters.strength, 0, 1)
+      : 0;
+    material.transmission = strength;
+    const tint = readLinearRgb(thinFeature.parameters?.tint);
+    if (tint) material.color.multiply(new THREE.Color(tint[0], tint[1], tint[2]));
+  }
+
+  const flakesFeature = features.find((item) => item.id === 'adm.feature.metallic_flakes');
+  if (flakesFeature && isPhysicalMaterial(material)) {
+    const intensity = typeof flakesFeature.parameters?.intensity === 'number'
+      ? THREE.MathUtils.clamp(flakesFeature.parameters.intensity, 0, 1)
+      : 0.25;
+    const scale = typeof flakesFeature.parameters?.scale === 'number'
+      ? THREE.MathUtils.clamp(flakesFeature.parameters.scale, 1, 4096)
+      : 128;
+    const seed = typeof flakesFeature.parameters?.seed === 'number'
+      ? flakesFeature.parameters.seed >>> 0
+      : 0;
+    const deterministicVariation = (
+      ((seed ^ (Math.trunc(scale) * 2654435761)) >>> 0) % 1000
+    ) / 1000 - 0.5;
+    material.metalness = THREE.MathUtils.clamp(
+      material.metalness + deterministicVariation * intensity,
+      0,
+      1
+    );
+  }
+
+  const subsurfaceFeature = features.find((item) =>
+    item.id === 'adm.feature.subsurface_scattering');
+  if (subsurfaceFeature && isPhysicalMaterial(material)) {
+    const strength = typeof subsurfaceFeature.parameters?.strength === 'number'
+      ? THREE.MathUtils.clamp(subsurfaceFeature.parameters.strength, 0, 1)
+      : 0.25;
+    material.roughness = THREE.MathUtils.clamp(material.roughness + strength * 0.15, 0, 1);
+    material.userData.admSubsurfaceApproximation = true;
+  }
+
+  const depthFeature = features.find((item) =>
+    item.id === 'adm.feature.water_depth_absorption');
+  if (depthFeature) {
+    const absorption = readLinearRgb(depthFeature.parameters?.absorption_color);
+    const clarity = typeof depthFeature.parameters?.clarity_m === 'number'
+      ? THREE.MathUtils.clamp(depthFeature.parameters.clarity_m, 0.01, 10000)
+      : 5;
+    if (absorption) {
+      const depthMix = THREE.MathUtils.clamp(1 / clarity, 0, 1);
+      material.color.lerp(
+        new THREE.Color(absorption[0], absorption[1], absorption[2]),
+        depthMix
+      );
+    }
+  }
+
+  const foamFeature = features.find((item) => item.id === 'adm.feature.water_foam');
+  if (foamFeature) {
+    const strength = typeof foamFeature.parameters?.strength === 'number'
+      ? THREE.MathUtils.clamp(foamFeature.parameters.strength, 0, 1)
+      : 0;
+    if (strength > 0) {
+      material.emissive.setRGB(strength, strength, strength);
+      material.userData.admFoamMaskOnly = !isAdmTextureRef(foamFeature.parameters?.mask_texture);
+    }
+  }
+
+  const wavesFeature = features.find((item) => item.id === 'adm.feature.water_waves');
+  if (wavesFeature) {
+    const speed = Array.isArray(wavesFeature.parameters?.speed)
+      ? wavesFeature.parameters.speed
+      : [0.01, 0.02];
+    const sx = typeof speed[0] === 'number' ? speed[0] : 0.01;
+    const sy = typeof speed[1] === 'number' ? speed[1] : 0.02;
+    for (const texture of [material.map, material.normalMap]) {
+      if (!texture) continue;
+      texture.offset.x = (sx * (Date.now() / 1000)) % 1;
+      texture.offset.y = (sy * (Date.now() / 1000)) % 1;
+      texture.wrapS = THREE.RepeatWrapping;
+      texture.wrapT = THREE.RepeatWrapping;
+      texture.needsUpdate = true;
+    }
+  }
+
+  const flowFeature = features.find((item) => item.id === 'adm.feature.water_flow');
+  if (flowFeature) {
+    const direction = Array.isArray(flowFeature.parameters?.direction)
+      ? flowFeature.parameters.direction
+      : [1, 0];
+    const speed = typeof flowFeature.parameters?.speed === 'number'
+      ? THREE.MathUtils.clamp(flowFeature.parameters.speed, 0, 100)
+      : 0;
+    for (const texture of [material.map, material.normalMap]) {
+      if (!texture) continue;
+      texture.offset.x = (((typeof direction[0] === 'number' ? direction[0] : 1) * speed) % 1);
+      texture.offset.y = (((typeof direction[1] === 'number' ? direction[1] : 0) * speed) % 1);
+      texture.needsUpdate = true;
+    }
+  }
+
+  const runtimeFeature = features.find((item) =>
+    item.id === 'adm.feature.interactive_runtime_surface');
+  if (runtimeFeature) {
+    material.userData.admRuntimeSurfaceId =
+      typeof runtimeFeature.parameters?.surfaceId === 'string'
+        ? runtimeFeature.parameters.surfaceId
+        : typeof runtimeFeature.parameters?.surface_id === 'string'
+          ? runtimeFeature.parameters.surface_id
+          : 'display';
+  }
 }
 
 export function buildAdmPbrMaterial(
@@ -208,6 +336,24 @@ export function buildAdmPbrMaterial(
   const emissionFeature = admMaterial.extensions?.ADM_material_system_v1?.features.find(
     (feature) => feature.id === 'adm.feature.emission'
   );
+  const anisotropyFeature = admMaterial.extensions?.ADM_material_system_v1?.features.find(
+    (feature) => feature.id === 'adm.feature.anisotropy'
+  );
+  const thinFeature = admMaterial.extensions?.ADM_material_system_v1?.features.find(
+    (feature) => feature.id === 'adm.feature.thin_transmission'
+  );
+  const flakesFeature = admMaterial.extensions?.ADM_material_system_v1?.features.find(
+    (feature) => feature.id === 'adm.feature.metallic_flakes'
+  );
+  const subsurfaceFeature = admMaterial.extensions?.ADM_material_system_v1?.features.find(
+    (feature) => feature.id === 'adm.feature.subsurface_scattering'
+  );
+  const depthFeature = admMaterial.extensions?.ADM_material_system_v1?.features.find(
+    (feature) => feature.id === 'adm.feature.water_depth_absorption'
+  );
+  const foamFeature = admMaterial.extensions?.ADM_material_system_v1?.features.find(
+    (feature) => feature.id === 'adm.feature.water_foam'
+  );
   const emissionFeatureFactor = readLinearRgb(emissionFeature?.parameters?.factor);
   const materialEmissive = emissionFeature
     ? emissionFeatureFactor ?? [0, 0, 0]
@@ -242,6 +388,57 @@ export function buildAdmPbrMaterial(
     ? resolveTextureSlot(emissionFeatureTextureRef, THREE.SRGBColorSpace)
     : resolveTextureSlot(admMaterial.emissiveTexture, THREE.SRGBColorSpace);
 
+  let systemBaseColor = new THREE.Color(base[0], base[1], base[2]);
+  let systemMetalness = admMaterial.metallicFactor ?? (isUnauthoredEmptyMat ? 0.35 : 0.0);
+  let systemRoughness = admMaterial.roughnessFactor ?? (isUnauthoredEmptyMat ? 0.55 : 0.8);
+  const transmissionStrength = typeof thinFeature?.parameters?.strength === 'number'
+    ? THREE.MathUtils.clamp(thinFeature.parameters.strength, 0, 1)
+    : 0;
+  const transmissionTint = readLinearRgb(thinFeature?.parameters?.tint);
+  if (transmissionTint) {
+    systemBaseColor.multiply(new THREE.Color(
+      transmissionTint[0], transmissionTint[1], transmissionTint[2]
+    ));
+  }
+  if (subsurfaceFeature) {
+    const strength = typeof subsurfaceFeature.parameters?.strength === 'number'
+      ? THREE.MathUtils.clamp(subsurfaceFeature.parameters.strength, 0, 1)
+      : 0.25;
+    systemRoughness = THREE.MathUtils.clamp(systemRoughness + strength * 0.15, 0, 1);
+  }
+  if (anisotropyFeature) {
+    const anisotropyRoughness = typeof anisotropyFeature.parameters?.roughness === 'number'
+      ? THREE.MathUtils.clamp(anisotropyFeature.parameters.roughness, 0, 1)
+      : 0.4;
+    systemRoughness = anisotropyRoughness;
+  }
+  if (flakesFeature) {
+    const intensity = typeof flakesFeature.parameters?.intensity === 'number'
+      ? THREE.MathUtils.clamp(flakesFeature.parameters.intensity, 0, 1)
+      : 0.25;
+    const scale = typeof flakesFeature.parameters?.scale === 'number'
+      ? THREE.MathUtils.clamp(flakesFeature.parameters.scale, 1, 4096)
+      : 128;
+    const seed = typeof flakesFeature.parameters?.seed === 'number'
+      ? flakesFeature.parameters.seed >>> 0
+      : 0;
+    const variation = (((seed ^ (Math.trunc(scale) * 2654435761)) >>> 0) % 1000) / 1000 - 0.5;
+    systemMetalness = THREE.MathUtils.clamp(systemMetalness + variation * intensity, 0, 1);
+  }
+  if (depthFeature) {
+    const absorption = readLinearRgb(depthFeature.parameters?.absorption_color);
+    const clarity = typeof depthFeature.parameters?.clarity_m === 'number'
+      ? THREE.MathUtils.clamp(depthFeature.parameters.clarity_m, 0.01, 10000)
+      : 5;
+    if (absorption) {
+      const depthMix = THREE.MathUtils.clamp(1 / clarity, 0, 1);
+      systemBaseColor.lerp(
+        new THREE.Color(absorption[0], absorption[1], absorption[2]),
+        depthMix
+      );
+    }
+  }
+
   const textureMaps: AdmPbrTextureMaps = {
     map,
     roughnessMap: metallicRoughnessMap,
@@ -254,9 +451,9 @@ export function buildAdmPbrMaterial(
     emissiveMap,
   };
   const materialParameters = {
-    color: new THREE.Color(base[0], base[1], base[2]),
-    metalness: admMaterial.metallicFactor ?? (isUnauthoredEmptyMat ? 0.35 : 0.0),
-    roughness: admMaterial.roughnessFactor ?? (isUnauthoredEmptyMat ? 0.55 : 0.8),
+    color: systemBaseColor,
+    metalness: systemMetalness,
+    roughness: systemRoughness,
     emissive: new THREE.Color(materialEmissive[0], materialEmissive[1], materialEmissive[2]),
     emissiveIntensity: 1.0,
     map: showTextures ? map : null,
@@ -269,7 +466,10 @@ export function buildAdmPbrMaterial(
     emissiveMap: showTextures ? emissiveMap : null,
     side: admMaterial.doubleSided ? THREE.DoubleSide : THREE.FrontSide,
   };
-  const material = clearcoatFeature || sheenFeature
+  const usePhysicalMaterial =
+    clearcoatFeature || sheenFeature || anisotropyFeature || thinFeature ||
+    flakesFeature || subsurfaceFeature || depthFeature || foamFeature;
+  const material = usePhysicalMaterial
     ? new THREE.MeshPhysicalMaterial({
       ...materialParameters,
       clearcoat: clearcoatFactor,
@@ -277,9 +477,22 @@ export function buildAdmPbrMaterial(
       clearcoatNormalMap: showTextures && clearcoatFactor > 0 ? clearcoatNormalMap : null,
       sheen: sheenStrength,
       sheenColor: new THREE.Color(sheenTint[0], sheenTint[1], sheenTint[2]),
+      anisotropy: anisotropyFeature?.parameters?.strength
+        ? THREE.MathUtils.clamp(Number(anisotropyFeature.parameters.strength), 0, 1)
+        : 0,
+      transmission: transmissionStrength,
+      thickness: 0.01,
     })
     : new THREE.MeshStandardMaterial(materialParameters);
   applyAdmPbrAlphaMode(material, admMaterial, base[3] ?? 1);
+  if (foamFeature) {
+    const foamStrength = typeof foamFeature.parameters?.strength === 'number'
+      ? THREE.MathUtils.clamp(foamFeature.parameters.strength, 0, 1)
+      : 0;
+    if (foamStrength > 0) {
+      material.emissive.setRGB(foamStrength, foamStrength, foamStrength);
+    }
+  }
 
   return { material, textureMaps };
 }

@@ -111,6 +111,27 @@ evidence.
   Principled coat input, so it verifies animated graph evaluation rather than
   a lit-pixel response.
 
+## Blender Standard PBR vertex bindings
+- Test: `adm_blender/tests/test_shader_preview.py`, Blender 5.2.3, Cycles CPU,
+  16 × 16 socket bake. A clearcoat factor `0.7` combined with an
+  `EFFECT_MASK` binding to `COLOR_1.R = 0.25` bakes a `Coat Weight` of
+  `0.175`.
+- The graph now preserves registered bindings and reports unsupported semantics
+  instead of rejecting the complete Standard PBR preview. This is a selected
+  binding regression, not complete cross-consumer vertex-binding conformance.
+
+## M3-M4 additional module approximations
+- Blender 5.2.3, Cycles CPU, 16 × 16 socket bake:
+  anisotropy strength `0.75` and roughness `0.55` reach the Principled
+  `Anisotropic` and `Roughness` inputs. Metallic flakes are diagnosed as
+  deterministic approximate variation rather than a normative flake lobe.
+- ADM Studio WebGL: the shared PBR factory returns anisotropy `0.75`,
+  anisotropy roughness `0.55`, thin transmission `0.6`, tinted transmission
+  output, and metalness variation for the seeded flake endpoint.
+- Water depth tint, foam strength, flow/wave values, and interactive runtime
+  identifiers have implementation/fallback paths, but no final normative
+  lit-pixel conformance is claimed here.
+
 ## Blender Layered Surface normal maps
 - Test: `adm_blender/tests/test_shader_preview.py`, Blender 5.2.3, Cycles CPU,
   16 × 16 socket bakes. A linear tangent-space normal texel `(0.75, 0.5, 1.0)`

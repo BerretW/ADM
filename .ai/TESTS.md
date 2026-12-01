@@ -619,6 +619,74 @@ skipped test does not verify a requirement.
 - The Cycles and WebGL tests verify selected emission and sheen behavior, not
   full Standard PBR lighting or material-system conformance.
 
+## M3 Blender Standard PBR vertex bindings
+- `adm_blender/tests/test_shader_preview.py` on Blender 5.2.3:
+  **PASS**. A Standard PBR clearcoat payload now accepts a
+  `COLOR_1.R -> EFFECT_MASK(clearcoat/factor)` binding. The Cycles socket
+  regression sets `COLOR_1.R` to `0.25` and verifies that the Principled clearcoat
+  weight becomes `0.175` for a factor of `0.7`. The test also preserves
+  clearcoat factor animation and authored-payload isolation.
+- Unsupported vertex semantics are reported explicitly; Standard PBR preview
+  no longer aborts solely because a registered vertex binding is present.
+- This is selected binding evidence, not complete Standard PBR vertex-binding
+  conformance or cross-consumer parity.
+
+## M3-M4 additional module approximations
+- Blender 5.2.3 Cycles shader-preview test: **PASS**. A Standard PBR
+  `anisotropy` feature maps strength `0.75` and roughness `0.55` to Principled
+  inputs; a metallic-flake feature is explicitly diagnosed as approximate noise
+  variation. Transmission, Organic, Fiber, and Water payload modules map
+  thin transmission, subsurface, anisotropy, depth tint, foam, wave, and flow
+  fields to the available preview paths and report unsupported resources.
+- ADM Studio lint and 48 unit tests: **PASS**. Studio WebGL renderer suite:
+  **PASS**, 17 tests. The shared PBR factory now maps anisotropy strength and
+  roughness, thin-transmission tint/strength, metallic-flake variation,
+  subsurface diffuse-wrap roughness, water depth tint, foam strength, and
+  interactive/runtime diagnostics.
+- These additions improve parameter sensitivity and diagnostics. They do not
+  claim normative volumetric absorption, thickness-aware subsurface transport,
+  calibrated flake lobes, scene-depth foam, geometric waves, or area-light/IBL
+  fiber conformance.
+
+## M3-M5 local resource-budget report
+- `python tools/measure_material_resource_budget.py`: **PASS**. It writes
+  `dist/material-resource-budget.json` with deterministic 512 × 512 RGBA
+  reference estimates:
+  - 1 layer: 7 texture slots, 7 samplers, 7 MiB
+  - 2 layers: 14 texture slots, 14 samplers, 14 MiB
+  - 4 layers: 28 texture slots, 28 samplers, 28 MiB
+  - 8 layers: 56 slots/samplers, 56 MiB reference estimate, but rejected by the
+    ADM schema and not presented as supported or measured target performance.
+- These values are workload estimates, not GPU ceilings. They do not establish
+  workstation, PS5, or Echo3D budgets and keep 8-layer support gated.
+
+## 1.24.53 full release matrix
+- `.\build.bat -CheckOnly`: **PASS** before the 1.24.53 release build.
+- `.\build.bat`: **PASS**. All configured Python, ADM standard, Blender,
+  Studio, registry, and package steps passed; external-fixture skips remained
+  expected and unchanged.
+- Version changed from `1.24.52` to `1.24.53`.
+- Artifacts:
+  `dist/adm_tools-1.24.53.zip`,
+  `dist/build-report-1.24.53.txt`,
+  `dist/qa-report-1.24.53.json`,
+  `dist/qa-report-1.24.53.md`.
+- This package records the 1.24.53 implementation increment only; it does not
+  certify M3 or M4 complete or supported-target 8-layer budget conformance.
+
+## 1.24.54 M3-M4 module increment
+- Check-only build matrix: **PASS**.
+- Full `.\build.bat` matrix: **PASS**.
+- Version changed from `1.24.53` to `1.24.54`.
+- Artifacts:
+  `dist/adm_tools-1.24.54.zip`,
+  `dist/build-report-1.24.54.txt`,
+  `dist/qa-report-1.24.54.json`,
+  `dist/qa-report-1.24.54.md`.
+- Added module approximations and their Blender/Studio renderer regressions are
+  covered above. Full normative conformance remains diagnosed rather than
+  inferred from these passing increment tests.
+
 ## Full check-only build matrix
 - `.\build.bat -CheckOnly`: **PASS**, all 46 configured steps and 2,514 test
   cases passed, with 0 failures and 10 skips. Seven skips are external-asset

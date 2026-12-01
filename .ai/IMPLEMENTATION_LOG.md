@@ -1,5 +1,29 @@
 # Implementation log
 
+## 2026-12-01 — M3-M4 additional module implementation
+- Added Blender material-system preview support for anisotropy, metallic flakes,
+  thin transmission, subsurface approximation, water depth/foam/wave/flow
+  fields, and interactive runtime fallback diagnostics.
+- Added ADM Studio shared-PBR support for anisotropy, thin transmission,
+  subsurface roughness approximation, metallic-flake variation, water depth and
+  foam values, and runtime-surface identifiers.
+- Blender shader-preview and ADM Studio renderer suites pass for the new
+  approximation sockets and PBR factory endpoints. Normative volumetric,
+  thickness-aware, scene-depth, geometric-wave, and area-light/IBL behavior
+  remain explicitly outside the verified conformance claim.
+
+## 2026-12-01 — M3 Standard PBR vertex bindings and resource report
+- Blender Standard PBR previews now accept registered vertex bindings and apply
+  clearcoat, emission, tint, normal-strength, and effect-mask inputs to
+  available Principled BSDF sockets. Unsupported semantics remain explicit
+  diagnostics instead of rejecting the preview.
+- A Blender 5.2.3 Cycles socket regression verifies
+  `EFFECT_MASK(clearcoat/factor)` with `COLOR_1.R = 0.25`; a clearcoat factor
+  of `0.7` produces coat weight `0.175`.
+- Added a deterministic local resource-budget reporter for 1/2/4/8-layer
+  workloads. It reports 512 × 512 RGBA reference slots and memory estimates,
+  while retaining 8-layer as rejected and unsupported by target measurements.
+
 ## 2026-11-30 — Mission intake
 - Recorded starting commit `4828a6f22b8ef62da1baa38a21d177caf265e793` on
   `main`; the intake worktree was clean.

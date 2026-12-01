@@ -941,8 +941,36 @@ def main():
         "Standard PBR clearcoat maps weight, roughness, and linear UV1 normal texture",
     )
 
+    color_attribute = system_plane.data.color_attributes.get("COLOR_1")
+    if color_attribute is None:
+        color_attribute = system_plane.data.color_attributes.new(
+            name="COLOR_1", type="BYTE_COLOR", domain="CORNER"
+        )
+    for index in range(len(color_attribute.data)):
+        color_attribute.data[index].color = (0.25, 0.0, 0.0, 1.0)
+    clearcoat_payload = json.loads(system_mat[M.MATERIAL_SYSTEM_DATA])
+    clearcoat_payload["vertexBindings"] = [{
+        "attribute": "COLOR_1",
+        "channel": "R",
+        "semantic": "EFFECT_MASK",
+        "featureInstanceId": "coat",
+        "parameterId": "factor",
+    }]
+    system_mat[M.MATERIAL_SYSTEM_DATA] = json.dumps(clearcoat_payload)
+    M.refresh_shader_preview(system_mat)
+    masked_clearcoat_bsdf = preview_bsdf(system_mat, M)
+    masked_coat_weight = baked_bsdf_input(masked_clearcoat_bsdf, "Coat Weight")
+    check(
+        masked_clearcoat_bsdf is not None
+        and masked_coat_weight is not None
+        and close(masked_coat_weight, (0.175,)),
+        "Standard PBR clearcoat applies an EFFECT_MASK vertex binding "
+        f"({masked_coat_weight})",
+    )
+
     clearcoat_payload = json.loads(system_mat[M.MATERIAL_SYSTEM_DATA])
     clearcoat_payload["features"][0]["parameters"]["factor"] = 0.0
+    clearcoat_payload["vertexBindings"] = []
     system_mat[M.MATERIAL_SYSTEM_DATA] = json.dumps(clearcoat_payload)
     coat_target = {
         "kind": "materialSystemParameter",
@@ -1262,6 +1290,58 @@ def main():
             ).lower(),
             f"{family_id}: preview approximation is diagnosed",
         )
+
+    standard_payload = {
+        "version": "1.0.0",
+        "family": {
+            "id": "adm.family.standard_pbr",
+            "version": "1.0.0",
+            "parameters": {},
+        },
+        "features": [
+            {
+                "id": "adm.feature.anisotropy",
+                "version": "1.0.0",
+                "instanceId": "anisotropy",
+                "required": True,
+                "parameters": {"strength": 0.75, "roughness": 0.55},
+            },
+            {
+                "id": "adm.feature.metallic_flakes",
+                "version": "1.0.0",
+                "instanceId": "flakes",
+                "required": True,
+                "parameters": {"scale": 128.0, "intensity": 0.25, "seed": 7},
+            },
+        ],
+        "vertexBindings": [],
+    }
+    system_mat[M.MATERIAL_SYSTEM_DATA] = json.dumps(standard_payload)
+    M.refresh_shader_preview(system_mat)
+    module_bsdf = preview_bsdf(system_mat, M)
+    module_anisotropy = (
+        baked_bsdf_input(module_bsdf, "Anisotropic")
+        if module_bsdf is not None else None
+    )
+    module_roughness = (
+        baked_bsdf_input(module_bsdf, "Roughness")
+        if module_bsdf is not None else None
+    )
+    check(
+        module_bsdf is not None
+        and module_anisotropy is not None
+        and close(module_anisotropy, (0.75,))
+        and module_roughness is not None
+        and close(module_roughness, (0.55,)),
+        "Standard PBR anisotropy and roughness feature inputs render as Principled approximations "
+        f"(anisotropy={module_anisotropy}, roughness={module_roughness})",
+    )
+    diagnostic = system_mat.get("_adm_material_system_preview_diagnostic", "")
+    check(
+        "metallic flakes" in diagnostic.lower()
+        and "approximate" in diagnostic.lower(),
+        "Standard PBR metallic flakes report their normative-lobe approximation",
+    )
 
     fallback_bsdf = M.principled_of(system_mat)
     fallback_bsdf.inputs["Base Color"].default_value = (0.2, 0.3, 0.4, 1.0)

@@ -75,8 +75,8 @@ save/reload, and ADM re-export;
 Cycles renders visibly change when the imported visual material changes,
 while collision face IDs remain unchanged. Studio now has equivalent focused
 WebGL evidence for PBR visual/physical assignment independence.
-The latest full release build predates the current renderer and animation
-increments and passed at version 1.24.52. An initial M2 runtime validator,
+The latest full release build passed at version 1.24.53, including the Blender
+Standard PBR vertex-binding and local resource-workload increments. An initial M2 runtime validator,
 fallback resolver, stable parameter addressing, feature signature, and Blender
 payload preservation path are implemented and covered by focused tests. ADM
 Studio now validates material-system payloads against the generated registry,
@@ -86,9 +86,10 @@ composition functions with shared numeric fixtures. The Blender feature
 resolver now reports registry-declared missing-resource fallbacks and rejects
 required features blocked by required runtime inputs. Supported-target
 resource and variant budgets remain open; the material-system preview is not
-full family-renderer support. The latest `.\build.bat -CheckOnly` passes all 46
-configured steps and 2,514 test cases, with zero failures and 10 skips,
-including seven external-asset conditions. Version 1.24.52 remains unchanged.
+full family-renderer support. The latest `.\build.bat -CheckOnly` passes all 46 configured steps and 2,514
+test cases, with zero failures and 10 skips, including seven external-asset
+conditions. The subsequent full 1.24.53 build passed all release steps and
+created `dist/adm_tools-1.24.53.zip`.
 
 ## Intake baseline
 - Repository: `BerretW/ADM`; branch: `main`.
@@ -238,3 +239,20 @@ or payload validation with lit-render conformance. Measure texture,
 sampler, GPU-memory, and variant budgets on supported targets; local Vulkan
 ceilings do not establish PS5/Echo3D support. Keep 8-layer support unproven
 until measured.
+
+## 2026-12-01 — M3–M5 incremental correction
+- The 1.24.53 increment adds Blender Standard PBR vertex-mask evidence and a
+  local 512 × 512 resource-workload report. It does not close M3, M4, or M5.
+- M5 implementation and checked-in verification items remain complete.
+- M3 and M4 remain open where full renderer conformance, additional modules,
+  cross-consumer bindings, area-light/IBL fiber behavior, and supported-target
+  budgets are not proven.
+
+## 2026-12-01 — M3/M4 additional module increment
+- Blender and ADM Studio now have implementation paths for anisotropy, thin
+  transmission, subsurface approximation, metallic flakes, water depth/foam,
+  wave/flow fields, and interactive runtime fallback diagnostics.
+- Blender Cycles preview tests and Studio 17-test WebGL suite pass for the
+  added parameter endpoints. The implementation remains explicitly
+  approximation-based where the engine lacks normative lobe, scene-depth,
+  volumetric absorption, or geometric-wave resources.
