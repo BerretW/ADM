@@ -239,7 +239,8 @@ class AnimExporter:
             self._time_cache[key] = self.b.add_accessor(t, "F32", "SCALAR")
         return self._time_cache[key]
 
-    def _channel(self, clip_out, target, path, times, values, kind, rest=None, typ=None):
+    def _channel(self, clip_out, target, path, times, values, kind, rest=None, typ=None,
+                 interpolation="LINEAR"):
         """Optimize and append one channel; ``values`` is (n, k)."""
         values = np.asarray(values, dtype=np.float64)
         tol = 1e-6
@@ -255,7 +256,7 @@ class AnimExporter:
         if typ is None:
             typ = {"rotation": "VEC4", "translation": "VEC3", "scale": "VEC3", "weight": "SCALAR"}[path]
         acc_v = self.b.add_accessor(values.astype(np.float32), "F32", typ)
-        clip_out["samplers"].append({"input": acc_t, "output": acc_v, "interpolation": "LINEAR"})
+        clip_out["samplers"].append({"input": acc_t, "output": acc_v, "interpolation": interpolation})
         clip_out["channels"].append({"target": target, "path": path, "sampler": len(clip_out["samplers"]) - 1})
 
     def export_clip(self, clip, libd, ids):
@@ -388,15 +389,17 @@ class AnimExporter:
                     m = KEY_PATH_RE.match(fc.data_path)
                     if m and m.group(1) in key.key_blocks and m.group(1) not in morph_src:
                         morph_src[m.group(1)] = key
-            mat_tracks = []  # (mat, explicit shader params, sample pbr?)
+            mat_tracks = []  # material, explicit shader/system params, and PBR sampling state
             for mat, ms, ns in mat_anim.animated_materials(act):
                 for idb, slot in ((mat, ms), (mat.node_tree, ns)):
                     if slot is not None and idb is not None:
                         assign.assign(idb, act, slot)
                 m_fc = channelbag_fcurves(act, ms)
                 explicit = mat_anim.animated_shader_params(mat, m_fc)
+                system_explicit = mat_anim.animated_material_system_params(mat, m_fc)
                 pbr_cutoff = any(fc.data_path == "adm.alpha_cutoff" for fc in m_fc)
-                mat_tracks.append((mat, explicit, ns is not None and bool(channelbag_fcurves(act, ns)), pbr_cutoff))
+                mat_tracks.append((mat, explicit, system_explicit, m_fc,
+                                   ns is not None and bool(channelbag_fcurves(act, ns)), pbr_cutoff))
 
             rest = {}
             arm_rot = None
@@ -419,6 +422,7 @@ class AnimExporter:
             esamples = {e: [] for e in exprs}
             psamples = {mat.name: [] for mat, *_ in mat_tracks}
             ssamples = {mat.name: [] for mat, *_ in mat_tracks}
+            material_system_samples = {mat.name: [] for mat, *_ in mat_tracks}
             for f in frames:
                 fi = int(np.floor(f))
                 scene.frame_set(fi, subframe=float(f - fi))
@@ -470,6 +474,8 @@ class AnimExporter:
                 for mat, *_ in mat_tracks:
                     psamples[mat.name].append(mat_anim.pbr_values(mat))
                     ssamples[mat.name].append(mat_anim.shader_param_values(mat, registry))
+                    material_system_samples[mat.name].append(
+                        mat_anim.material_system_animation_rows(mat))
         finally:
             assign.restore()
             for obj, state in component_states.items():
@@ -520,8 +526,10 @@ class AnimExporter:
         for e in sorted(esamples):
             self._channel(out, {"kind": "expression", "name": e}, "weight", times,
                           np.array(esamples[e])[:, None], "expression")
-        for mat, explicit, _nt_anim, _cut in mat_tracks:
-            self._material_channels(out, mat, explicit, psamples[mat.name], ssamples[mat.name], times, registry)
+        for mat, explicit, system_explicit, m_fc, _nt_anim, _cut in mat_tracks:
+            self._material_channels(
+                out, mat, explicit, psamples[mat.name], ssamples[mat.name], times, registry,
+                system_explicit, m_fc, material_system_samples[mat.name])
 
         events = []
         for ev in clip.events:
@@ -545,7 +553,8 @@ class AnimExporter:
             self.warn(f"clip '{clip.clip_id}': no animated channels")
         return out
 
-    def _material_channels(self, out, mat, explicit, psamp, ssamp, times, registry):
+    def _material_channels(self, out, mat, explicit, psamp, ssamp, times, registry,
+                           system_explicit=(), material_fcurves=(), system_samples=()):
         aid = mat.adm.animation_id.strip()
         for name, (typ, lo, hi) in K.PBR_PARAMETERS.items():
             if not psamp or name not in psamp[0]:
@@ -575,6 +584,31 @@ class AnimExporter:
                       "parameter": name}
             self._channel(out, target, "value", times, vals, "shader",
                           typ=K.SHADER_TYPE_TO_ACCESSOR[prm["type"]])
+        for name in sorted(system_explicit):
+            rows = [sample.get(name) for sample in system_samples]
+            if not rows or any(row is None for row in rows):
+                raise ExportError(f"material '{mat.name}': animated material-system value '{name}' is missing")
+            target, _initial = rows[0]
+            try:
+                definition = mat_anim.material_system_animation_parameter_definition(target)
+                accessor, _discrete = mat_anim.material_system_animation_accessor(definition)
+                interpolation = mat_anim.material_system_animation_interpolation(
+                    name, material_fcurves, definition)
+            except ValueError as exc:
+                raise ExportError(f"material '{mat.name}': invalid material-system animation: {exc}") from exc
+            if interpolation is None:
+                raise ExportError(
+                    f"material '{mat.name}': Blender keyframe interpolation for "
+                    f"material-system parameter '{target['parameterId']}' cannot be represented "
+                    "by one ADM_ANIM sampler; use STEP for Boolean and enum parameters and do "
+                    "not mix constant and interpolated keyframe segments"
+                )
+            values = np.asarray([row[1] for row in rows], dtype=np.float64)
+            if np.max(np.abs(values - values[0])) <= 1e-6:
+                continue
+            self._channel(
+                out, target, "value", times, values, "material-system",
+                typ=accessor, interpolation=interpolation)
 
     def export(self):
         try:
@@ -607,6 +641,10 @@ class AnimExporter:
                if ch.get("target", {}).get("kind") == "shaderParameter"):
             doc["extensionsUsed"].append(K.VERTEX_CONTROL_EXT)
             doc["extensionsRequired"].append(K.VERTEX_CONTROL_EXT)
+        if any(ch.get("target", {}).get("kind") == "materialSystemParameter"
+               for clip in clips for ch in clip.get("channels", [])):
+            doc["extensionsUsed"].append(K.MATERIAL_SYSTEM_EXT)
+            doc["extensionsRequired"].append(K.MATERIAL_SYSTEM_EXT)
         data = write_container(K.ANIM_MAGIC, doc, self.b.bytes(), codec=codec)
         report = validate_anim(data) if self.opts.validate else None
         if report is not None and not report.ok:

@@ -1,6 +1,7 @@
 """Verify material-height and physical-type metadata survives Blender round trips."""
 
 import copy
+import json
 import os
 import sys
 import tempfile
@@ -85,6 +86,27 @@ def main():
         "surfaceIds": ["awt.surface.0123456789abcdef01234567"],
     }
     material["extensions"][K.TERRAIN_SURFACE_EXT] = terrain_surface
+    material_system = {
+        "version": "1.0.0",
+        "family": {
+            "id": "adm.family.layered_surface",
+            "version": "1.0.0",
+            "parameters": {},
+            "layers": [
+                {"id": "base", "parameters": {}},
+                {"id": "overlay", "parameters": {}},
+            ],
+        },
+        "features": [{
+            "id": "adm.feature.macro_color",
+            "version": "1.0.0",
+            "instanceId": "macro_color",
+            "required": False,
+            "parameters": {"influence": 0.25},
+        }],
+        "vertexBindings": [],
+    }
+    material["extensions"][K.MATERIAL_SYSTEM_EXT] = material_system
     unknown_material = {"unrecognized": True, "future": {"values": [0.2, "text"]}}
     material["extensions"]["EXAMPLE_unknown_material"] = unknown_material
     unknown_root = {"opaque": {"index": 2, "values": [True, "preserve"]}}
@@ -101,6 +123,7 @@ def main():
         "EXAMPLE_unknown_primitive"] = unknown_primitive
     doc.setdefault("extensionsUsed", []).append(K.MATERIAL_HEIGHT_EXT)
     doc["extensionsUsed"].append(K.TERRAIN_SURFACE_EXT)
+    doc["extensionsUsed"].append(K.MATERIAL_SYSTEM_EXT)
     doc["extensionsUsed"].append("EXAMPLE_height_metadata")
     doc["extensionsUsed"].append("EXAMPLE_unknown_material")
     doc["extensionsUsed"].append("EXAMPLE_unknown_root")
@@ -141,6 +164,9 @@ def main():
         assert K.TERRAIN_SURFACE_EXT in exported["extensionsUsed"]
         assert K.TERRAIN_SURFACE_EXT not in exported.get("extensionsRequired", [])
         assert exported["materials"][0]["extensions"][K.TERRAIN_SURFACE_EXT] == terrain_surface
+        assert exported["materials"][0]["extensions"][K.MATERIAL_SYSTEM_EXT] == material_system
+        assert K.MATERIAL_SYSTEM_EXT in exported["extensionsUsed"]
+        assert K.MATERIAL_SYSTEM_EXT not in exported.get("extensionsRequired", [])
         assert "EXAMPLE_height_metadata" in exported["extensionsUsed"]
         assert exported["materials"][0]["extensions"]["EXAMPLE_unknown_material"] == unknown_material
         assert "EXAMPLE_unknown_material" in exported["extensionsUsed"]
@@ -330,6 +356,8 @@ def main():
         assert any("MATERIAL_HEIGHT_FALLBACK" in warning for warning in importer.warnings)
         assert any("MATERIAL_HEIGHT_UNKNOWN" in warning and "futureControl" in warning
                    for warning in importer.warnings)
+        assert any("MATERIAL_SYSTEM_PREVIEW_LIMITATION" in warning
+                   for warning in importer.warnings)
         assert any("OPTIONAL_EXTENSIONS_UNSUPPORTED" in warning and "EXAMPLE_unknown_material" in warning
                    for warning in importer.warnings)
         exporter = ModelExporter(bpy.context, importer.root, ExportOptions())
@@ -345,6 +373,94 @@ def main():
         assert any("OPTIONAL_EXTENSIONS_UNSUPPORTED" in warning and "EXAMPLE_unknown_material" in warning
                    for warning in exporter.warnings)
         check_export(encoded)
+        imported_mesh = next(obj for obj in importer.root.children_recursive if obj.type == "MESH")
+        imported_material = imported_mesh.data.materials[0]
+        assert json.loads(imported_material[M.MATERIAL_SYSTEM_DATA]) == material_system
+        texture_payload = copy.deepcopy(material_system)
+        texture_payload["features"] = [{
+            "id": "adm.feature.vertex_masks",
+            "version": "1.0.0",
+            "instanceId": "weights",
+            "required": False,
+            "parameters": {
+                "weight_mode": "TEXTURE_RGBA",
+                "weight_texture": {"index": ref["index"], "texCoord": 1},
+            },
+        }]
+        texture_doc = copy.deepcopy(doc)
+        texture_doc["materials"][0]["extensions"][K.MATERIAL_SYSTEM_EXT] = texture_payload
+        texture_path = os.path.join(folder, "material_system_texture.adm")
+        with open(texture_path, "wb") as stream:
+            stream.write(write_container(K.ADM_MAGIC, texture_doc, chunks))
+        texture_importer = ModelImporter(bpy.context, texture_path, ImportOptions())
+        texture_importer.run()
+        original_importer_root_name = importer.root.name
+        texture_mesh = next(
+            obj for obj in texture_importer.root.children_recursive if obj.type == "MESH")
+        texture_material = texture_mesh.data.materials[0]
+        texture_record = next(
+            item for item in texture_material.adm.material_system_textures
+            if item.parameter_path == "features[0].parameters.weight_texture")
+        assert texture_record.image is not None
+        assert texture_record.color_space == "LINEAR"
+        assert texture_record.tex_coord == 1
+        texture_data, texture_report = ModelExporter(
+            bpy.context, texture_importer.root, ExportOptions()).export()
+        assert texture_report.ok, texture_report.errors
+        texture_exported, texture_chunks = read_container(texture_data, K.ADM_MAGIC)
+        exported_ref = texture_exported["materials"][0]["extensions"][
+            K.MATERIAL_SYSTEM_EXT]["features"][0]["parameters"]["weight_texture"]
+        assert exported_ref["texCoord"] == 1
+        assert exported_ref["index"] < len(texture_exported["textures"])
+        exported_texture = texture_exported["textures"][exported_ref["index"]]
+        assert texture_exported["samplers"][exported_texture["sampler"]] == sampler
+        assert exported_texture["source"] < len(texture_exported["images"])
+        assert read_view(
+            texture_exported, texture_chunks,
+            texture_exported["images"][exported_texture["source"]]["bufferView"])
+        original_texture_image = texture_record.image
+        texture_record.image = None
+        try:
+            ModelExporter(bpy.context, texture_importer.root, ExportOptions()).export()
+        except ExportError as exc:
+            assert "image for ADM_material_system_v1 texture parameter" in str(exc)
+        else:
+            raise AssertionError("material-system texture with no image was exported")
+        finally:
+            texture_record.image = original_texture_image
+
+        texture_root_name = texture_importer.root.name
+        texture_blend_path = os.path.join(folder, "material_system_texture.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=texture_blend_path)
+        bpy.ops.wm.open_mainfile(filepath=texture_blend_path)
+        texture_root = bpy.data.objects[texture_root_name]
+        importer.root = bpy.data.objects[original_importer_root_name]
+        texture_mesh = next(obj for obj in texture_root.children_recursive if obj.type == "MESH")
+        texture_material = texture_mesh.data.materials[0]
+        assert texture_material.adm.material_system_textures[0].image is not None
+        reloaded_texture_data, reloaded_texture_report = ModelExporter(
+            bpy.context, texture_root, ExportOptions()).export()
+        assert reloaded_texture_report.ok, reloaded_texture_report.errors
+        reloaded_texture_doc, _ = read_container(reloaded_texture_data, K.ADM_MAGIC)
+        reloaded_ref = reloaded_texture_doc["materials"][0]["extensions"][
+            K.MATERIAL_SYSTEM_EXT]["features"][0]["parameters"]["weight_texture"]
+        assert reloaded_ref["texCoord"] == 1
+        required_system_doc = copy.deepcopy(doc)
+        required_system_doc["materials"][0]["extensions"][K.MATERIAL_SYSTEM_EXT][
+            "features"
+        ][0]["required"] = True
+        required_system_doc.setdefault("extensionsRequired", []).append(K.MATERIAL_SYSTEM_EXT)
+        required_system_path = os.path.join(folder, "material_system_required.adm")
+        with open(required_system_path, "wb") as stream:
+            stream.write(write_container(K.ADM_MAGIC, required_system_doc, chunks))
+        required_system_importer = ModelImporter(
+            bpy.context, required_system_path, ImportOptions())
+        required_system_importer.run()
+        required_system_data, required_system_report = ModelExporter(
+            bpy.context, required_system_importer.root, ExportOptions()).export()
+        assert required_system_report.ok, required_system_report.errors
+        required_system_exported, _ = read_container(required_system_data, K.ADM_MAGIC)
+        assert K.MATERIAL_SYSTEM_EXT in required_system_exported["extensionsRequired"]
         unknown_surface_doc = copy.deepcopy(doc)
         unknown_surface_doc["physicalMaterials"][0]["type"] = "org.example.physical.soft_wood.v1"
         unknown_surface_doc["physicalMaterials"][0]["subtype"] = "org.example.physical.soft_wood_oak.v1"

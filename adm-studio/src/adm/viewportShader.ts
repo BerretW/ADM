@@ -9,11 +9,16 @@ import {
   isV2ShaderVersion,
 } from './shaders';
 import { decodeGpuTextureLevel, DecodedTextureInfo, parseGpuTexture } from './textures';
+import {
+  applyMaterialSystemAnimationOverrides,
+  MaterialSystemAnimationOverride,
+} from './materialSystemAnimation';
 import { AdmMaterial, AdmModelDocument, AdmSampler, AdmTextureRef } from './types';
 import {
   LAYERS_EXT,
   MATERIAL_DISPLACEMENT_EXT,
   MATERIAL_HEIGHT_EXT,
+  MATERIAL_SYSTEM_EXT,
   PARALLAX_SELF_SHADOW_EXT,
   SUPPORTED_EXTENSIONS,
   TERRAIN_ANTI_TILING_EXT,
@@ -32,6 +37,7 @@ const UNSUPPORTED_PREVIEW_EXTENSIONS = new Set([
   LAYERS_EXT,
   MATERIAL_DISPLACEMENT_EXT,
   MATERIAL_HEIGHT_EXT,
+  MATERIAL_SYSTEM_EXT,
   PARALLAX_SELF_SHADOW_EXT,
   TERRAIN_ANTI_TILING_EXT,
   TERRAIN_CONTROL_MAP_EXT,
@@ -45,6 +51,12 @@ const UNSUPPORTED_PREVIEW_EXTENSIONS = new Set([
   TEXTURE_ROLE_FALLBACK_EXT,
 ]);
 const VALIDATED_EXTENSIONS = new Set<string>(SUPPORTED_EXTENSIONS);
+const RENDERED_LAYERED_SYSTEM_FEATURES = new Set([
+  'adm.feature.vertex_masks',
+  'adm.feature.height_blending',
+  'adm.feature.parallax_mapping',
+  'adm.feature.physical_surface_classification',
+]);
 
 export function unsupportedPreviewExtensions(extensions: unknown): string[] | null {
   if (extensions === undefined) return [];
@@ -496,6 +508,9 @@ export interface AdmMaterialShaderUniforms {
   uShaderKind: { value: number };
   uShaderVersion: { value: number };
   uLayerCount: { value: number };
+  uMaterialSystemEnabled: { value: number };
+  uSystemWeightSources: { value: THREE.Vector4 };
+  uSystemWeightPolicy: { value: THREE.Vector2 };
   uVertexPreviewMode: { value: number };
   uEvalTime: { value: number };
 
@@ -523,6 +538,7 @@ export interface AdmMaterialShaderUniforms {
   uLayerAoWrap: { value: THREE.Vector4 };
   uLayerEmissiveWrap: { value: THREE.Vector4 };
   uLayerUvScale: { value: THREE.Vector4 };
+  uLayerUvScaleV: { value: THREE.Vector4 };
   uLayerWrapClamp: { value: THREE.Vector4 };
 
   // x=heightBlendEnabled(1/0), y=transition, z=strength, w=parallaxMode(0=NONE,1=PARALLAX,2=POM)
@@ -542,6 +558,7 @@ export interface AdmMaterialShaderUniforms {
 
   uLayerRoughness: { value: THREE.Vector4 };
   uLayerMetallic: { value: THREE.Vector4 };
+  uLayerNormalStrength: { value: THREE.Vector4 };
 
   uColor1Strength: { value: THREE.Vector4 };
   uColor1Op: { value: THREE.Vector4 };
@@ -592,6 +609,8 @@ export interface AdmMaterialShaderUniforms {
   uProfileParams1: { value: THREE.Vector4 };
   uProfileColor0: { value: THREE.Vector3 };
   uProfileColor1: { value: THREE.Vector3 };
+  uFiberDetailTex: { value: THREE.Texture };
+  uFiberDetailParams: { value: THREE.Vector2 };
 
   // adm.pbr.metallic_roughness@2.1.0 Edge Wear & Dirt Test Harness uniforms
   // x=wear_amount [0..1], y=dirt_amount [0..1], z=isV21Active (1/0), w=debugViewCode (0..6)
@@ -613,8 +632,11 @@ export interface AdmMaterialShaderUniforms {
   _macroNormalOwner: DecodedTextureInfo | null;
   _blendMaskCacheKey: string;
   _blendMaskOwner: DecodedTextureInfo | null;
+  _materialSystemWarnings: Set<string>;
   _paletteCacheKey: string;
   _paletteOwner: DecodedTextureInfo | null;
+  _fiberDetailCacheKey: string;
+  _fiberDetailOwner: DecodedTextureInfo | null;
 }
 
 export function createAdmMaterialShaderUniforms(): AdmMaterialShaderUniforms {
@@ -624,6 +646,9 @@ export function createAdmMaterialShaderUniforms(): AdmMaterialShaderUniforms {
     uShaderKind: { value: 0 },
     uShaderVersion: { value: 1 },
     uLayerCount: { value: 4 },
+    uMaterialSystemEnabled: { value: 0 },
+    uSystemWeightSources: { value: new THREE.Vector4(-1, -1, -1, -1) },
+    uSystemWeightPolicy: { value: new THREE.Vector2(0, 0) },
     uVertexPreviewMode: { value: 0 },
     uEvalTime: { value: 0.0 },
 
@@ -650,6 +675,7 @@ export function createAdmMaterialShaderUniforms(): AdmMaterialShaderUniforms {
     uLayerAoWrap: { value: new THREE.Vector4(0, 0, 0, 0) },
     uLayerEmissiveWrap: { value: new THREE.Vector4(0, 0, 0, 0) },
     uLayerUvScale: { value: new THREE.Vector4(1, 1, 1, 1) },
+    uLayerUvScaleV: { value: new THREE.Vector4(1, 1, 1, 1) },
     uLayerWrapClamp: { value: new THREE.Vector4(0, 0, 0, 0) },
 
     uHeightBlendParams: { value: new THREE.Vector4(0, 0.2, 1.0, 0) },
@@ -667,6 +693,7 @@ export function createAdmMaterialShaderUniforms(): AdmMaterialShaderUniforms {
 
     uLayerRoughness: { value: new THREE.Vector4(0.8, 0.8, 0.8, 0.8) },
     uLayerMetallic: { value: new THREE.Vector4(0.0, 0.0, 0.0, 0.0) },
+    uLayerNormalStrength: { value: new THREE.Vector4(1, 1, 1, 1) },
 
     uColor1Strength: { value: new THREE.Vector4(1, 1, 1, 1) },
     uColor1Op: { value: new THREE.Vector4(0, 0, 0, 0) },
@@ -704,6 +731,8 @@ export function createAdmMaterialShaderUniforms(): AdmMaterialShaderUniforms {
     uProfileParams1: { value: new THREE.Vector4(0, 0, 0, 0) },
     uProfileColor0: { value: new THREE.Vector3(1, 1, 1) },
     uProfileColor1: { value: new THREE.Vector3(1, 1, 1) },
+    uFiberDetailTex: { value: WHITE_2X2_SRGB },
+    uFiberDetailParams: { value: new THREE.Vector2(0, 0) },
 
     uWearHarnessIntensities: { value: new THREE.Vector4(0.65, 0.35, 0.0, 0.0) },
     uWearHarnessEdgeParams: { value: new THREE.Vector4(1.0, 0.12, 1.0, 0.02) },
@@ -719,8 +748,11 @@ export function createAdmMaterialShaderUniforms(): AdmMaterialShaderUniforms {
     _macroNormalOwner: null,
     _blendMaskCacheKey: '',
     _blendMaskOwner: null,
+    _materialSystemWarnings: new Set<string>(),
     _paletteCacheKey: '',
     _paletteOwner: null,
+    _fiberDetailCacheKey: '',
+    _fiberDetailOwner: null,
   };
 }
 
@@ -738,6 +770,7 @@ export function disposeAdmMaterialShaderUniforms(u: AdmMaterialShaderUniforms): 
   disposeMacroNormalTexture(u);
   disposeBlendMaskTexture(u);
   disposePaletteTexture(u);
+  disposeFiberDetailTexture(u);
 }
 
 function resolveDecodedImage(
@@ -841,6 +874,19 @@ function disposeMacroColorTexture(u: AdmMaterialShaderUniforms): void {
   u.uTerrainMacroColorTex.value = WHITE_2X2_SRGB;
   u._macroColorOwner = null;
   u._macroColorCacheKey = '';
+}
+
+function disposeFiberDetailTexture(u: AdmMaterialShaderUniforms): void {
+  const texture = u.uFiberDetailTex.value;
+  if (texture !== WHITE_2X2_SRGB) {
+    const clones = u._fiberDetailOwner?.clonedTextures;
+    const index = clones?.indexOf(texture) ?? -1;
+    if (clones && index >= 0) clones.splice(index, 1);
+    texture.dispose();
+  }
+  u.uFiberDetailTex.value = WHITE_2X2_SRGB;
+  u._fiberDetailOwner = null;
+  u._fiberDetailCacheKey = '';
 }
 
 function createSourceTexture(
@@ -948,6 +994,25 @@ interface LayerSlotSpec {
   aoInv?: boolean;
   aoStrength?: number;
   emissiveRef?: AdmTextureRef | undefined | null;
+}
+
+function isTextureRef(value: unknown): value is AdmTextureRef {
+  return typeof value === 'object'
+    && value !== null
+    && 'index' in value
+    && typeof value.index === 'number'
+    && Number.isInteger(value.index);
+}
+
+function asTextureRef(value: unknown): AdmTextureRef | null {
+  return isTextureRef(value) ? value : null;
+}
+
+function asNumberArray(value: unknown, fallback: number[]): number[] {
+  return Array.isArray(value)
+    && value.every((component) => typeof component === 'number' && Number.isFinite(component))
+    ? value
+    : fallback;
 }
 
 /**
@@ -1258,9 +1323,15 @@ function mapColor1EffectOp(spec: { op: string; target?: string } | undefined): n
 
 export function attachAdmShaderToMaterial(
   mat: THREE.MeshStandardMaterial,
-  uniforms: AdmMaterialShaderUniforms
+  uniforms: AdmMaterialShaderUniforms,
+  admMat?: AdmMaterial
 ): void {
-  mat.customProgramCacheKey = () => 'adm_pbr_shader_v2_1_height_pom_terrain_macro';
+  const profileKind = admMat?.shader
+    ? OFFICIAL_SHADERS_MAP.get(`${admMat.shader.id}@${admMat.shader.version}`)?.kind
+    : undefined;
+  const hasFiberLobe = profileKind === 'FUR' || profileKind === 'FABRIC';
+  mat.customProgramCacheKey = () =>
+    `adm_pbr_shader_v2_2_${hasFiberLobe ? 'fiber' : 'base'}`;
   mat.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, {
       uShowTextures: uniforms.uShowTextures,
@@ -1268,6 +1339,9 @@ export function attachAdmShaderToMaterial(
       uShaderKind: uniforms.uShaderKind,
       uShaderVersion: uniforms.uShaderVersion,
       uLayerCount: uniforms.uLayerCount,
+      uMaterialSystemEnabled: uniforms.uMaterialSystemEnabled,
+      uSystemWeightSources: uniforms.uSystemWeightSources,
+      uSystemWeightPolicy: uniforms.uSystemWeightPolicy,
       uVertexPreviewMode: uniforms.uVertexPreviewMode,
       uEvalTime: uniforms.uEvalTime,
       uLayerAlbedoAtlas: uniforms.uLayerAlbedoAtlas,
@@ -1292,6 +1366,7 @@ export function attachAdmShaderToMaterial(
       uLayerAoWrap: uniforms.uLayerAoWrap,
       uLayerEmissiveWrap: uniforms.uLayerEmissiveWrap,
       uLayerUvScale: uniforms.uLayerUvScale,
+      uLayerUvScaleV: uniforms.uLayerUvScaleV,
       uLayerWrapClamp: uniforms.uLayerWrapClamp,
       uHeightBlendParams: uniforms.uHeightBlendParams,
       uParallaxParams: uniforms.uParallaxParams,
@@ -1305,6 +1380,7 @@ export function attachAdmShaderToMaterial(
       uLayerEmissive3: uniforms.uLayerEmissive3,
       uLayerRoughness: uniforms.uLayerRoughness,
       uLayerMetallic: uniforms.uLayerMetallic,
+      uLayerNormalStrength: uniforms.uLayerNormalStrength,
       uColor1Strength: uniforms.uColor1Strength,
       uColor1Op: uniforms.uColor1Op,
       uColor1Value: uniforms.uColor1Value,
@@ -1335,6 +1411,8 @@ export function attachAdmShaderToMaterial(
       uProfileParams1: uniforms.uProfileParams1,
       uProfileColor0: uniforms.uProfileColor0,
       uProfileColor1: uniforms.uProfileColor1,
+      uFiberDetailTex: uniforms.uFiberDetailTex,
+      uFiberDetailParams: uniforms.uFiberDetailParams,
       uWearHarnessIntensities: uniforms.uWearHarnessIntensities,
       uWearHarnessEdgeParams: uniforms.uWearHarnessEdgeParams,
       uWearHarnessDirtParams: uniforms.uWearHarnessDirtParams,
@@ -1348,11 +1426,13 @@ attribute vec4 aAdmColor0;
 attribute vec4 aAdmColor1;
 attribute vec2 aAdmUv0;
 attribute vec2 aAdmUv1;
+${hasFiberLobe ? 'attribute vec4 aAdmFiberTangent;' : ''}
 attribute vec3 aAdmCurvature;
 varying vec4 vAdmColor0;
 varying vec4 vAdmColor1;
 varying vec2 vAdmUv0;
 varying vec2 vAdmUv1;
+${hasFiberLobe ? 'varying vec3 vAdmFiberTangent;' : ''}
 varying vec3 vAdmObjPos;
 varying vec3 vAdmObjNormal;
 varying vec3 vAdmWorldPos;
@@ -1367,6 +1447,15 @@ vAdmColor0 = aAdmColor0;
 vAdmColor1 = aAdmColor1;
 vAdmUv0 = aAdmUv0;
 vAdmUv1 = aAdmUv1;
+${hasFiberLobe ? `  #ifdef USE_TANGENT
+vAdmFiberTangent = vTangent;
+  #else
+    #ifdef USE_SKINNING
+vAdmFiberTangent = vec3(0.0);
+    #else
+vAdmFiberTangent = mat3(modelViewMatrix) * aAdmFiberTangent.xyz;
+    #endif
+  #endif` : ''}
 vAdmObjPos = position;
 vAdmObjNormal = normal;
 vec4 admWorldPos4 = modelMatrix * vec4(position, 1.0);
@@ -1382,6 +1471,7 @@ varying vec4 vAdmColor0;
 varying vec4 vAdmColor1;
 varying vec2 vAdmUv0;
 varying vec2 vAdmUv1;
+${hasFiberLobe ? 'varying vec3 vAdmFiberTangent;' : ''}
 varying vec3 vAdmObjPos;
 varying vec3 vAdmObjNormal;
 varying vec3 vAdmWorldPos;
@@ -1393,6 +1483,9 @@ uniform float uForceFallback;
 uniform int uShaderKind;
 uniform int uShaderVersion;
 uniform int uLayerCount;
+uniform float uMaterialSystemEnabled;
+uniform vec4 uSystemWeightSources;
+uniform vec2 uSystemWeightPolicy;
 uniform int uVertexPreviewMode;
 uniform float uEvalTime;
 
@@ -1419,6 +1512,7 @@ uniform vec4 uLayerHeightWrap;
 uniform vec4 uLayerAoWrap;
 uniform vec4 uLayerEmissiveWrap;
 uniform vec4 uLayerUvScale;
+uniform vec4 uLayerUvScaleV;
 uniform vec4 uLayerWrapClamp;
 
 uniform vec4 uHeightBlendParams;
@@ -1436,6 +1530,7 @@ uniform vec3 uLayerEmissive3;
 
 uniform vec4 uLayerRoughness;
 uniform vec4 uLayerMetallic;
+uniform vec4 uLayerNormalStrength;
 
 uniform vec4 uColor1Strength;
 uniform vec4 uColor1Op;
@@ -1473,6 +1568,8 @@ uniform vec4 uProfileParams0;
 uniform vec4 uProfileParams1;
 uniform vec3 uProfileColor0;
 uniform vec3 uProfileColor1;
+${hasFiberLobe ? `uniform sampler2D uFiberDetailTex;
+uniform vec2 uFiberDetailParams;` : ''}
 
 uniform vec4 uWearHarnessIntensities;
 uniform vec4 uWearHarnessEdgeParams;
@@ -1551,6 +1648,42 @@ vec4 admNormalizeWeights4(vec4 rawW) {
   vec4 c = max(rawW, vec4(0.0));
   float s = c.x + c.y + c.z + c.w;
   return (s > 0.0) ? (c / s) : vec4(1.0, 0.0, 0.0, 0.0);
+}
+
+float admSystemVertexWeight(float source) {
+  int sourceIndex = int(floor(source + 0.5));
+  if (sourceIndex < 0 || sourceIndex > 7) return 0.0;
+  vec4 values = (sourceIndex < 4) ? vAdmColor0 : vAdmColor1;
+  int channel = (sourceIndex < 4) ? sourceIndex : sourceIndex - 4;
+  if (channel == 0) return values.r;
+  if (channel == 1) return values.g;
+  if (channel == 2) return values.b;
+  return values.a;
+}
+
+vec4 admSystemVertexWeights() {
+  return vec4(
+    admSystemVertexWeight(uSystemWeightSources.x),
+    admSystemVertexWeight(uSystemWeightSources.y),
+    admSystemVertexWeight(uSystemWeightSources.z),
+    admSystemVertexWeight(uSystemWeightSources.w)
+  );
+}
+
+vec4 admNormalizeSystemWeights4(vec4 rawW) {
+  vec4 activeLayerMask = vec4(0.0);
+  if (uLayerCount > 0) activeLayerMask.x = 1.0;
+  if (uLayerCount > 1) activeLayerMask.y = 1.0;
+  if (uLayerCount > 2) activeLayerMask.z = 1.0;
+  if (uLayerCount > 3) activeLayerMask.w = 1.0;
+  vec4 weights = max(rawW, vec4(0.0)) * activeLayerMask;
+  if (uSystemWeightPolicy.x > 0.5) weights = min(weights, vec4(1.0));
+  float sum = dot(weights, vec4(1.0));
+  if (sum > 1e-8) return weights / sum;
+  if (uSystemWeightPolicy.y > 0.5) {
+    return activeLayerMask / max(float(uLayerCount), 1.0);
+  }
+  return vec4(1.0, 0.0, 0.0, 0.0);
 }
 
 float admPickChannel4(vec4 v, float idxFloat) {
@@ -1841,7 +1974,7 @@ vec3 admGetLayerEmissive(int idx) {
             vec2 maskUv = (uBlendMaskUvChannel > 0.5) ? vAdmUv1 : vAdmUv0;
             vec4 w = vec4(1.0, 0.0, 0.0, 0.0);
             int ctrlMode = int(floor(uTerrainControlParams0.x + 0.5));
-            if (uLayerCount == 2) {
+            if (uLayerCount == 2 && uMaterialSystemEnabled < 0.5) {
               float blend = 0.0;
               if (uHasBlendMask > 0.5 && uShowTextures > 0.5) {
                 blend = clamp(texture2D(uBlendMaskTex, maskUv).r, 0.0, 1.0);
@@ -1851,10 +1984,14 @@ vec3 admGetLayerEmissive(int idx) {
               w = vec4(1.0 - blend, blend, 0.0, 0.0);
             } else if (ctrlMode > 0) {
               // ADM_terrain_control_map_v1 (ADM-TERRAIN-CONTROL-MAP-1)
-              vec4 vRaw = (uShaderVersion >= 2)
-                ? clamp(vAdmColor1 * uColor1Strength, 0.0, 1.0)
-                : clamp(vAdmColor1, 0.0, 1.0);
-              vec4 vWeights = admNormalizeWeights4(vRaw);
+              vec4 vRaw = (uMaterialSystemEnabled > 0.5)
+                ? admSystemVertexWeights()
+                : ((uShaderVersion >= 2)
+                  ? clamp(vAdmColor1 * uColor1Strength, 0.0, 1.0)
+                  : clamp(vAdmColor1, 0.0, 1.0));
+              vec4 vWeights = (uMaterialSystemEnabled > 0.5)
+                ? admNormalizeSystemWeights4(vRaw)
+                : admNormalizeWeights4(vRaw);
               if (ctrlMode == 1 || uTerrainControlOffsetUv.z < 0.5 || uShowTextures < 0.5) {
                 // VERTEX_ONLY (or texture disabled)
                 w = vWeights;
@@ -1869,32 +2006,55 @@ vec3 admGetLayerEmissive(int idx) {
                       baseCtrlUv.x * uTerrainControlTransform.z + uTerrainControlOffsetUv.x,
                       baseCtrlUv.y * uTerrainControlTransform.w + uTerrainControlOffsetUv.y
                     );
+
                 vec4 ctrlSample = clamp(texture2D(uBlendMaskTex, ctrlUv), 0.0, 1.0);
-                vec4 canonicalTex = (ctrlMode == 3)
-                  ? vec4(max(0.0, 1.0 - (ctrlSample.r + ctrlSample.g + ctrlSample.b)), ctrlSample.r, ctrlSample.g, ctrlSample.b)
-                  : ctrlSample;
-                vec4 tWeights = admNormalizeWeights4(vec4(
+                vec4 canonicalTex = ctrlSample;
+                if (ctrlMode == 3) {
+                  canonicalTex = (uMaterialSystemEnabled > 0.5)
+                    ? vec4(ctrlSample.rgb, max(0.0, 1.0 - (ctrlSample.r + ctrlSample.g + ctrlSample.b)))
+                    : vec4(max(0.0, 1.0 - (ctrlSample.r + ctrlSample.g + ctrlSample.b)), ctrlSample.r, ctrlSample.g, ctrlSample.b);
+                }
+                vec4 rawTextureWeights = vec4(
                   admPickChannel4(canonicalTex, uTerrainControlChOrder.x),
                   admPickChannel4(canonicalTex, uTerrainControlChOrder.y),
                   admPickChannel4(canonicalTex, uTerrainControlChOrder.z),
                   admPickChannel4(canonicalTex, uTerrainControlChOrder.w)
-                ));
+                );
+                vec4 tWeights = (uMaterialSystemEnabled > 0.5)
+                  ? admNormalizeSystemWeights4(rawTextureWeights)
+                  : admNormalizeWeights4(rawTextureWeights);
 
                 float ctrlStrength = clamp(uTerrainControlParams0.z, 0.0, 1.0);
                 if (ctrlMode == 2 || ctrlMode == 3) {
                   // TEXTURE_RGBA or TEXTURE_RGB_IMPLICIT
-                  w = admNormalizeWeights4(mix(vWeights, tWeights, ctrlStrength));
+                  vec4 combined = mix(vWeights, tWeights, ctrlStrength);
+                  w = (uMaterialSystemEnabled > 0.5)
+                    ? admNormalizeSystemWeights4(combined)
+                    : admNormalizeWeights4(combined);
                 } else if (ctrlMode == 4) {
                   // VERTEX_MULTIPLY
-                  vec4 mulW = admNormalizeWeights4(vWeights * tWeights);
-                  w = admNormalizeWeights4(mix(vWeights, mulW, ctrlStrength));
+                  vec4 mulW = (uMaterialSystemEnabled > 0.5)
+                    ? admNormalizeSystemWeights4(vWeights * tWeights)
+                    : admNormalizeWeights4(vWeights * tWeights);
+                  vec4 combined = mix(vWeights, mulW, ctrlStrength);
+                  w = (uMaterialSystemEnabled > 0.5)
+                    ? admNormalizeSystemWeights4(combined)
+                    : admNormalizeWeights4(combined);
                 } else if (ctrlMode == 5) {
                   // VERTEX_OVERRIDE
-                  w = admNormalizeWeights4(mix(vWeights, tWeights,
-                    clamp(uTerrainControlOverrideMask * ctrlStrength, 0.0, 1.0)));
+                  vec4 combined = mix(vWeights, tWeights,
+                    clamp(uTerrainControlOverrideMask * ctrlStrength, 0.0, 1.0));
+                  w = (uMaterialSystemEnabled > 0.5)
+                    ? admNormalizeSystemWeights4(combined)
+                    : admNormalizeWeights4(combined);
                 } else if (ctrlMode == 6) {
                   // VERTEX_MODULATE
-                  w = admNormalizeWeights4(vWeights * max(vec4(0.0), vec4(1.0 - ctrlStrength) + (tWeights * (4.0 * ctrlStrength))));
+                  float layerScale = (uMaterialSystemEnabled > 0.5) ? float(uLayerCount) : 4.0;
+                  vec4 modulated = vWeights * max(vec4(0.0),
+                    vec4(1.0 - ctrlStrength) + (tWeights * (layerScale * ctrlStrength)));
+                  w = (uMaterialSystemEnabled > 0.5)
+                    ? admNormalizeSystemWeights4(modulated)
+                    : admNormalizeWeights4(modulated);
                 }
               }
             } else {
@@ -1914,10 +2074,10 @@ vec3 admGetLayerEmissive(int idx) {
 
             // Tangent-space view direction for Parallax / POM evaluation
             vec3 admViewDirEye = normalize(vViewPosition);
-            vec2 layerUvs0 = ((uLayerUvChannel.x > 0.5) ? vAdmUv1 : vAdmUv0) * uLayerUvScale.x;
-            vec2 layerUvs1 = ((uLayerUvChannel.y > 0.5) ? vAdmUv1 : vAdmUv0) * uLayerUvScale.y;
-            vec2 layerUvs2 = ((uLayerUvChannel.z > 0.5) ? vAdmUv1 : vAdmUv0) * uLayerUvScale.z;
-            vec2 layerUvs3 = ((uLayerUvChannel.w > 0.5) ? vAdmUv1 : vAdmUv0) * uLayerUvScale.w;
+            vec2 layerUvs0 = ((uLayerUvChannel.x > 0.5) ? vAdmUv1 : vAdmUv0) * vec2(uLayerUvScale.x, uLayerUvScaleV.x);
+            vec2 layerUvs1 = ((uLayerUvChannel.y > 0.5) ? vAdmUv1 : vAdmUv0) * vec2(uLayerUvScale.y, uLayerUvScaleV.y);
+            vec2 layerUvs2 = ((uLayerUvChannel.z > 0.5) ? vAdmUv1 : vAdmUv0) * vec2(uLayerUvScale.z, uLayerUvScaleV.z);
+            vec2 layerUvs3 = ((uLayerUvChannel.w > 0.5) ? vAdmUv1 : vAdmUv0) * vec2(uLayerUvScale.w, uLayerUvScaleV.w);
             vec3 parallaxNormal = normalize(nonPerturbedNormal);
             vec3 layerView0 = admLayerViewTan(admViewDirEye, admMacroTangentFrame(-vViewPosition, parallaxNormal, layerUvs0));
             vec3 layerView1 = admLayerViewTan(admViewDirEye, admMacroTangentFrame(-vViewPosition, parallaxNormal, layerUvs1));
@@ -1987,13 +2147,13 @@ vec3 admGetLayerEmissive(int idx) {
             mat3 layerFrame3 = mat3(1.0);
             vec3 geomNormal = normalize(nonPerturbedNormal);
             mat3 microFrame0 = admMacroTangentFrame(-vViewPosition, geomNormal,
-              (uLayerNormalUvChannel.x > 0.5 ? vAdmUv1 : vAdmUv0) * uLayerUvScale.x);
+              (uLayerNormalUvChannel.x > 0.5 ? vAdmUv1 : vAdmUv0) * vec2(uLayerUvScale.x, uLayerUvScaleV.x));
             mat3 microFrame1 = admMacroTangentFrame(-vViewPosition, geomNormal,
-              (uLayerNormalUvChannel.y > 0.5 ? vAdmUv1 : vAdmUv0) * uLayerUvScale.y);
+              (uLayerNormalUvChannel.y > 0.5 ? vAdmUv1 : vAdmUv0) * vec2(uLayerUvScale.y, uLayerUvScaleV.y));
             mat3 microFrame2 = admMacroTangentFrame(-vViewPosition, geomNormal,
-              (uLayerNormalUvChannel.z > 0.5 ? vAdmUv1 : vAdmUv0) * uLayerUvScale.z);
+              (uLayerNormalUvChannel.z > 0.5 ? vAdmUv1 : vAdmUv0) * vec2(uLayerUvScale.z, uLayerUvScaleV.z));
             mat3 microFrame3 = admMacroTangentFrame(-vViewPosition, geomNormal,
-              (uLayerNormalUvChannel.w > 0.5 ? vAdmUv1 : vAdmUv0) * uLayerUvScale.w);
+              (uLayerNormalUvChannel.w > 0.5 ? vAdmUv1 : vAdmUv0) * vec2(uLayerUvScale.w, uLayerUvScaleV.w));
             if (hasMacroNorm) {
               vec3 faceNormal = cross(dFdx(-vViewPosition), dFdy(-vViewPosition));
               if (length(faceNormal) > 1e-12) {
@@ -2009,13 +2169,13 @@ vec3 admGetLayerEmissive(int idx) {
               macroFrame = admMacroTangentFrame(-vViewPosition, geomNormal, macroNrmUv);
               // Derivatives inside the layer loop can yield an incorrect tangent frame.
               layerFrame0 = admMacroTangentFrame(-vViewPosition, geomNormal,
-                (uLayerNormalUvChannel.x > 0.5 ? vAdmUv1 : vAdmUv0) * uLayerUvScale.x);
+                (uLayerNormalUvChannel.x > 0.5 ? vAdmUv1 : vAdmUv0) * vec2(uLayerUvScale.x, uLayerUvScaleV.x));
               layerFrame1 = admMacroTangentFrame(-vViewPosition, geomNormal,
-                (uLayerNormalUvChannel.y > 0.5 ? vAdmUv1 : vAdmUv0) * uLayerUvScale.y);
+                (uLayerNormalUvChannel.y > 0.5 ? vAdmUv1 : vAdmUv0) * vec2(uLayerUvScale.y, uLayerUvScaleV.y));
               layerFrame2 = admMacroTangentFrame(-vViewPosition, geomNormal,
-                (uLayerNormalUvChannel.z > 0.5 ? vAdmUv1 : vAdmUv0) * uLayerUvScale.z);
+                (uLayerNormalUvChannel.z > 0.5 ? vAdmUv1 : vAdmUv0) * vec2(uLayerUvScale.z, uLayerUvScaleV.z));
               layerFrame3 = admMacroTangentFrame(-vViewPosition, geomNormal,
-                (uLayerNormalUvChannel.w > 0.5 ? vAdmUv1 : vAdmUv0) * uLayerUvScale.w);
+                (uLayerNormalUvChannel.w > 0.5 ? vAdmUv1 : vAdmUv0) * vec2(uLayerUvScale.w, uLayerUvScaleV.w));
             }
 
             for (int li = 0; li < 4; li++) {
@@ -2034,8 +2194,12 @@ vec3 admGetLayerEmissive(int idx) {
               }
               vec4 nrmSample = (uShowTextures > 0.5) ? admSampleNRM(li, lUv) : vec4(0.5, 0.5, 1.0, 1.0);
               if (uShowTextures > 0.5) {
-                float uvScale = (li == 0) ? uLayerUvScale.x : (li == 1) ? uLayerUvScale.y
-                              : (li == 2) ? uLayerUvScale.z : uLayerUvScale.w;
+                vec2 uvScale = vec2(
+                  (li == 0) ? uLayerUvScale.x : (li == 1) ? uLayerUvScale.y
+                    : (li == 2) ? uLayerUvScale.z : uLayerUvScale.w,
+                  (li == 0) ? uLayerUvScaleV.x : (li == 1) ? uLayerUvScaleV.y
+                    : (li == 2) ? uLayerUvScaleV.z : uLayerUvScaleV.w
+                );
                 float baseChannel = (li == 0) ? uLayerUvChannel.x : (li == 1) ? uLayerUvChannel.y
                                   : (li == 2) ? uLayerUvChannel.z : uLayerUvChannel.w;
                 float normalChannel = (li == 0) ? uLayerNormalUvChannel.x : (li == 1) ? uLayerNormalUvChannel.y
@@ -2067,7 +2231,10 @@ vec3 admGetLayerEmissive(int idx) {
               float lMetal = clamp(mFac * nrmSample.a, 0.0, 1.0);
               float lAo = clamp(haoeSample.g, 0.0, 1.0);
               vec3 lEmisTex = (uShowTextures > 0.5) ? admSampleEmissive(li, lUv) : vec3(1.0);
-              vec3 lNorm = vec3((nrmSample.rg * 2.0 - 1.0) * admNormMult, 0.0);
+              float layerNormalStrength = (li == 0) ? uLayerNormalStrength.x
+                : (li == 1) ? uLayerNormalStrength.y
+                : (li == 2) ? uLayerNormalStrength.z : uLayerNormalStrength.w;
+              vec3 lNorm = vec3((nrmSample.rg * 2.0 - 1.0) * admNormMult * layerNormalStrength, 0.0);
               lNorm.z = sqrt(max(0.0, 1.0 - dot(lNorm.xy, lNorm.xy)));
               float hasNormal = (li == 0) ? uLayerHasNorm.x : (li == 1) ? uLayerHasNorm.y
                               : (li == 2) ? uLayerHasNorm.z : uLayerHasNorm.w;
@@ -2149,6 +2316,15 @@ vec3 admGetLayerEmissive(int idx) {
             } else if (hasMicroNorm) {
               normal = length(accNorm) > 1e-8 ? normalize(accNorm) : normalize(nonPerturbedNormal);
             }
+          } else if (uShaderKind == 8 || uShaderKind == 9) {
+            float glassIor = clamp(uProfileParams0.y, 1.0, 2.5);
+            float glassF0 = pow((glassIor - 1.0) / (glassIor + 1.0), 2.0);
+            float glassCosine = clamp(abs(dot(normalize(normal), normalize(vViewPosition))), 0.0, 1.0);
+            float glassFresnel = glassF0 + (1.0 - glassF0) * pow(1.0 - glassCosine, 5.0);
+            vec3 glassTint = uProfileColor0;
+            vec3 glassReflectionTint = uShaderKind == 8 ? uProfileColor1 : vec3(1.0);
+            diffuseColor.rgb = mix(glassTint, glassReflectionTint, glassFresnel);
+            diffuseColor.a *= 1.0 - clamp(uProfileParams0.x, 0.0, 1.0) * (1.0 - glassFresnel);
           } else if (uShaderKind == 1) {
             // LAYERED v1.0.0 (ADM_material_layers_v1)
             vec2 maskUv = (uBlendMaskUvChannel > 0.5) ? vAdmUv1 : vAdmUv0;
@@ -2553,6 +2729,13 @@ vec3 admGetLayerEmissive(int idx) {
         }
       }
       #include <lights_physical_fragment>
+      if (uShaderKind == 15) {
+        float admScalesF0Value = mix(0.04, 0.08, clamp(uProfileParams0.y, 0.0, 1.0));
+        vec3 admScalesF0 = vec3(admScalesF0Value);
+        material.specularColor = admScalesF0;
+        material.specularColorBlended = mix(admScalesF0, diffuseColor.rgb, metalnessFactor);
+        material.specularF90 = 1.0;
+      }
       // Apply ADM_vertex_control_v1 (COLOR_0.B * reflectionMultiplier & COLOR_0.A + wetnessOffset)
       // to dielectric & metallic F0/F90 reflectance, matching adm_blender/blender/shader_preview.py::_apply_vertex_controls
       if (!admIsInteractiveUnlitActive && uVertexControlEnabled > 0.5) {
@@ -2650,6 +2833,79 @@ vec3 admGetLayerEmissive(int idx) {
       }
       #include <tonemapping_fragment>`
     );
+
+    if (hasFiberLobe) {
+      const directLightCall =
+        'RE_Direct( directLight, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );';
+      const fiberDirectLight = `
+        if (uForceFallback < 0.5 && (uShaderKind == 12 || uShaderKind == 13)) {
+          float fiberWeight = uShaderKind == 12
+            ? clamp(uProfileParams0.y, 0.0, 1.0) * (1.0 - clamp(uProfileParams0.x, 0.0, 1.0))
+            : clamp(uProfileParams0.x, 0.0, 1.0) * clamp(uProfileParams0.y, 0.0, 1.0);
+          if (fiberWeight > 0.0) {
+            vec3 fiberNormal = normalize(geometryNormal);
+            vec3 fiberTangent = vAdmFiberTangent -
+              fiberNormal * dot(vAdmFiberTangent, fiberNormal);
+            if (length(fiberTangent) <= 1e-6) {
+              fiberTangent = admGetTangentFrame(-vViewPosition, fiberNormal, vAdmUv0)[0];
+            }
+            if (length(fiberTangent) > 1e-6) {
+              fiberTangent = normalize(fiberTangent);
+              vec3 fiberBitangent = normalize(cross(fiberNormal, fiberTangent));
+              vec3 fiberLight = normalize(directLight.direction);
+              vec3 fiberView = normalize(geometryViewDir);
+              vec3 fiberHalf = normalize(fiberLight + fiberView);
+              float fiberNdotL = max(dot(fiberNormal, fiberLight), 0.0);
+              float fiberNdotV = max(dot(fiberNormal, fiberView), 1e-4);
+              float fiberNdotH = max(dot(fiberNormal, fiberHalf), 0.0);
+              float fiberRoughness = uShaderKind == 12
+                ? clamp(uProfileParams0.x, 0.0, 1.0)
+                : clamp(roughnessFactor, 0.0, 1.0);
+              float fiberAnisotropy = clamp(uProfileParams0.y, 0.0, 1.0);
+              float fiberAlpha = max(fiberRoughness * fiberRoughness, 0.0025);
+              float fiberAlphaT = mix(fiberAlpha, max(0.0025, fiberAlpha * 0.2), fiberAnisotropy);
+              float fiberAlphaB = fiberAlpha;
+              float fiberH = pow(dot(fiberTangent, fiberHalf) / fiberAlphaT, 2.0) +
+                pow(dot(fiberBitangent, fiberHalf) / fiberAlphaB, 2.0) +
+                fiberNdotH * fiberNdotH;
+              float fiberD = 1.0 / max(3.14159265 * fiberAlphaT * fiberAlphaB * fiberH * fiberH, 1e-6);
+              float fiberViewT = dot(fiberTangent, fiberView);
+              float fiberViewB = dot(fiberBitangent, fiberView);
+              float fiberLightT = dot(fiberTangent, fiberLight);
+              float fiberLightB = dot(fiberBitangent, fiberLight);
+              float fiberLambdaV = 0.5 * (sqrt(1.0 +
+                ((fiberAlphaT * fiberViewT) * (fiberAlphaT * fiberViewT) +
+                 (fiberAlphaB * fiberViewB) * (fiberAlphaB * fiberViewB)) /
+                max(fiberNdotV * fiberNdotV, 1e-6)) - 1.0);
+              float fiberLambdaL = 0.5 * (sqrt(1.0 +
+                ((fiberAlphaT * fiberLightT) * (fiberAlphaT * fiberLightT) +
+                 (fiberAlphaB * fiberLightB) * (fiberAlphaB * fiberLightB)) /
+                max(fiberNdotL * fiberNdotL, 1e-6)) - 1.0);
+              float fiberG = 1.0 / (1.0 + fiberLambdaV + fiberLambdaL);
+              float fiberDetail = 1.0;
+              if (uShowTextures > 0.5 && uFiberDetailParams.x > 0.5) {
+                vec2 fiberUv = uFiberDetailParams.y > 0.5 ? vAdmUv1 : vAdmUv0;
+                fiberDetail = texture2D(uFiberDetailTex, fiberUv).r;
+              }
+              vec3 fiberTint = uProfileColor0 * fiberDetail;
+              vec3 fiberFresnel = fiberTint +
+                (vec3(1.0) - fiberTint) * pow(1.0 - max(dot(fiberView, fiberHalf), 0.0), 5.0);
+              float fiberBrdf = fiberWeight * fiberD * fiberG /
+                max(4.0 * fiberNdotV, 1e-6);
+              reflectedLight.directSpecular += directLight.color *
+                fiberNdotL * fiberFresnel * fiberBrdf;
+            }
+          }
+        }`;
+      const lightsFragmentBegin = THREE.ShaderChunk.lights_fragment_begin;
+      if (!lightsFragmentBegin.includes(directLightCall)) {
+        throw new Error('Three.js direct-light shader chunk changed; cannot add ADM fiber response');
+      }
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <lights_fragment_begin>',
+        lightsFragmentBegin.split(directLightCall).join(`${directLightCall}${fiberDirectLight}`)
+      );
+    }
   };
 }
 
@@ -2672,6 +2928,7 @@ export function updateAdmMaterialShaderUniforms(params: {
   wetnessOffset: number;
   layerFactorOverride?: number;
   animatedLayerFactor?: number;
+  materialSystemAnimationOverrides?: readonly MaterialSystemAnimationOverride[];
   interactiveRuntimeTexture?: THREE.Texture | null;
   interactiveBindingTexCoord?: number;
   wearDirtHarness?: EdgeWearDirtHarnessSettings;
@@ -2695,6 +2952,7 @@ export function updateAdmMaterialShaderUniforms(params: {
     wetnessOffset,
     layerFactorOverride,
     animatedLayerFactor,
+    materialSystemAnimationOverrides,
     interactiveRuntimeTexture,
     interactiveBindingTexCoord,
     wearDirtHarness = DEFAULT_EDGE_WEAR_DIRT_HARNESS_SETTINGS,
@@ -2709,6 +2967,16 @@ export function updateAdmMaterialShaderUniforms(params: {
   const isEffectiveV21 =
     shaderVer === SHADER_PROFILE_V2_1 ||
     (wearDirtHarness.forceV21OnAllCoreMaterials && kind === 'CORE');
+  const materialSystem = applyMaterialSystemAnimationOverrides(
+    admMat.extensions?.ADM_material_system_v1,
+    materialSystemAnimationOverrides
+  );
+  const systemLayers = materialSystem?.version === '1.0.0'
+    && materialSystem.family.id === 'adm.family.layered_surface'
+    && materialSystem.family.version === '1.0.0'
+    ? materialSystem.family.layers ?? []
+    : [];
+  const isSystemLayeredSurface = [1, 2, 4].includes(systemLayers.length);
 
   u.uShowTextures.value = showTextures ? 1.0 : 0.0;
   u.uForceFallback.value = forceShaderFallback ? 1.0 : 0.0;
@@ -2716,7 +2984,7 @@ export function updateAdmMaterialShaderUniforms(params: {
     shaderVer === SHADER_PROFILE_V2_1 ? 21 : isV2ShaderVersion(shaderVer) ? 2 : 1;
   u.uVertexPreviewMode.value = VERTEX_PREVIEW_CODE[vertexPreviewMode] ?? 0;
   u.uEvalTime.value = evalTime;
-  u.uHasVertexColor0Attr.value = hasVertexColor0Attr ? 1.0 : 0.0;
+  u.uHasVertexColor0Attr.value = hasVertexColor0Attr && !isSystemLayeredSurface ? 1.0 : 0.0;
 
   // Populate Edge Wear & Dirt Test Harness uniforms
   u.uWearHarnessIntensities.value.set(
@@ -2767,8 +3035,14 @@ export function updateAdmMaterialShaderUniforms(params: {
   if (kind === 'LAYERED' && isV2ShaderVersion(shaderVer)) {
     kindCode = 2; // 4-layer weighted mode in v2.0.0
   }
+  if (isSystemLayeredSurface) kindCode = 2;
   u.uShaderKind.value = kindCode;
-  u.uLayerCount.value = kind === 'TWO_LAYER' ? 2 : 4;
+  u.uLayerCount.value = isSystemLayeredSurface
+    ? systemLayers.length
+    : kind === 'TWO_LAYER' ? 2 : 4;
+  u.uMaterialSystemEnabled.value = isSystemLayeredSurface ? 1.0 : 0.0;
+  u.uSystemWeightSources.value.set(-1, -1, -1, -1);
+  u.uSystemWeightPolicy.value.set(0, 0);
 
   const emptySlot = (): LayerSlotSpec => ({
     albedoRef: null,
@@ -2886,6 +3160,7 @@ export function updateAdmMaterialShaderUniforms(params: {
   u.uLayerAoWrap.value.set(0, 0, 0, 0);
   u.uLayerEmissiveWrap.value.set(0, 0, 0, 0);
   u.uLayerParallaxScale.value.set(0, 0, 0, 0);
+  u.uLayerNormalStrength.value.set(1, 1, 1, 1);
   u.uLayerWrapClamp.value.set(0, 0, 0, 0);
   u.uHeightBlendParams.value.set(0, 0.2, 1.0, 0);
   u.uParallaxParams.value.set(0.5, 8, 32, 0);
@@ -2903,6 +3178,225 @@ export function updateAdmMaterialShaderUniforms(params: {
   u.uTerrainMacroNormalTransform.value.set(0, 0, 0.01, 0.01);
   u.uTerrainMacroNormalOffsetUv.value.set(0, 0, 0, 0);
   u.uTerrainMacroNormalInfluence.value.set(1, 1, 1, 1);
+
+  if (isSystemLayeredSurface && materialSystem) {
+    const warnMaterialSystem = (code: string, message: string) => {
+      if (u._materialSystemWarnings.has(code)) return;
+      console.warn(message);
+      u._materialSystemWarnings.add(code);
+    };
+    const channelIndexByName: Record<string, number> = { R: 0, G: 1, B: 2, A: 3 };
+    const weightSources = [-1, -1, -1, -1];
+    for (const binding of materialSystem.vertexBindings) {
+      if (binding.semantic !== 'LAYER_WEIGHT' || !binding.layerId) {
+        warnMaterialSystem(
+          `binding:${binding.semantic}`,
+          `ADM Studio: material-system ${binding.semantic} vertex bindings are not rendered by the Layered Surface viewport path.`
+        );
+        continue;
+      }
+      const layerIndex = systemLayers.findIndex((layer) => layer.id === binding.layerId);
+      const channelIndex = channelIndexByName[binding.channel];
+      if (layerIndex < 0 || channelIndex === undefined) continue;
+      weightSources[layerIndex] = (binding.attribute === 'COLOR_1' ? 4 : 0) + channelIndex;
+    }
+    u.uSystemWeightSources.value.set(
+      weightSources[0], weightSources[1], weightSources[2], weightSources[3]
+    );
+
+    const weightFeature = materialSystem.features.find(
+      (feature) => feature.id === 'adm.feature.vertex_masks'
+    );
+    const heightBlendFeature = materialSystem.features.find(
+      (feature) => feature.id === 'adm.feature.height_blending'
+    );
+    const parallaxFeature = materialSystem.features.find(
+      (feature) => feature.id === 'adm.feature.parallax_mapping'
+    );
+    const weightParameters = weightFeature?.parameters ?? {};
+    const weightMode = weightParameters.weight_mode ?? 'VERTEX_ONLY';
+    const modeCodes: Record<string, number> = {
+      VERTEX_ONLY: 1,
+      TEXTURE_RGBA: 2,
+      TEXTURE_RGB_IMPLICIT: 3,
+      VERTEX_MULTIPLY: 4,
+      VERTEX_OVERRIDE: 5,
+      VERTEX_MODULATE: 6,
+    };
+    const modeCode = modeCodes[String(weightMode)] ?? 1;
+    const weightTexture = isTextureRef(weightParameters.weight_texture)
+      ? weightParameters.weight_texture
+      : null;
+    const strength = typeof weightParameters.strength === 'number'
+      ? THREE.MathUtils.clamp(weightParameters.strength, 0, 1)
+      : 1;
+    const overrideMask = Array.isArray(weightParameters.override_mask)
+      ? weightParameters.override_mask
+      : [1, 1, 1, 1];
+    u.uTerrainControlParams0.value.set(modeCode, 0, strength, 0);
+    u.uTerrainControlOverrideMask.value.set(
+      Number(overrideMask[0] ?? 1),
+      Number(overrideMask[1] ?? 1),
+      Number(overrideMask[2] ?? 1),
+      Number(overrideMask[3] ?? 1)
+    );
+    u.uTerrainControlTransform.value.set(0, 0, 1, 1);
+    u.uTerrainControlChOrder.value.set(0, 1, 2, 3);
+    const textureUvAvailable = !weightTexture || weightTexture.texCoord === undefined
+      || weightTexture.texCoord <= 1;
+    setBlendMask(textureUvAvailable ? weightTexture : null, true);
+    if (!textureUvAvailable) {
+      warnMaterialSystem(
+        'weight_texture_uv',
+        'ADM Studio: material-system weight texture uses a UV set beyond TEXCOORD_1; using vertex weights.'
+      );
+    } else if (modeCode > 1 && !weightTexture) {
+      warnMaterialSystem(
+        'missing_weight_texture',
+        'ADM Studio: material-system texture-weight mode has no weight texture; using vertex weights.'
+      );
+    }
+    u.uTerrainControlOffsetUv.value.set(
+      0,
+      0,
+      weightTexture && textureUvAvailable ? u.uHasBlendMask.value : 0,
+      weightTexture?.texCoord === 1 ? 1 : 0
+    );
+    u.uSystemWeightPolicy.value.set(
+      weightParameters.normalization === 'CLAMP' ? 1 : 0,
+      weightParameters.zero_sum_behavior === 'UNWEIGHTED' ? 1 : 0
+    );
+    const heightBlendParameters = heightBlendFeature?.parameters ?? {};
+    const parallaxParameters = parallaxFeature?.parameters ?? {};
+    for (const feature of materialSystem.features) {
+      if (!RENDERED_LAYERED_SYSTEM_FEATURES.has(feature.id)) {
+        warnMaterialSystem(
+          `feature:${feature.id}@${feature.version}`,
+          `ADM Studio: material-system feature ${feature.id}@${feature.version} is not rendered by the Layered Surface viewport path.`
+        );
+      }
+    }
+    const parallaxMode = parallaxParameters.mode === 'PARALLAX_OCCLUSION' ? 2
+      : parallaxFeature ? 1 : 0;
+    u.uHeightBlendParams.value.set(
+      heightBlendParameters.enabled === true ? 1 : 0,
+      THREE.MathUtils.clamp(Number(heightBlendParameters.transition ?? 0.2), 0.001, 1),
+      THREE.MathUtils.clamp(Number(heightBlendParameters.strength ?? 1), 0, 1),
+      parallaxMode
+    );
+    u.uParallaxParams.value.set(
+      THREE.MathUtils.clamp(Number(parallaxParameters.reference_height ?? 0.5), 0, 1),
+      THREE.MathUtils.clamp(Number(parallaxParameters.min_steps ?? 8), 1, 256),
+      THREE.MathUtils.clamp(Number(parallaxParameters.max_steps ?? 32), 1, 256),
+      0
+    );
+
+    const layerColors = [u.uLayerColor0, u.uLayerColor1, u.uLayerColor2, u.uLayerColor3];
+    const layerEmissives = [u.uLayerEmissive0, u.uLayerEmissive1, u.uLayerEmissive2, u.uLayerEmissive3];
+    const uvScaleU: number[] = [1, 1, 1, 1];
+    for (let li = 0; li < systemLayers.length; li++) {
+      const slot = li as 0 | 1 | 2 | 3;
+      const layerParameters = systemLayers[li].parameters;
+      const baseColor = asNumberArray(layerParameters.base_color_factor, [1, 1, 1, 1]);
+      const emissive = asNumberArray(layerParameters.emissive_factor, [0, 0, 0]);
+      const uvScale = asNumberArray(layerParameters.uv_scale, [1, 1]);
+      if (typeof layerParameters.blend_softness === 'number' && layerParameters.blend_softness !== 1) {
+        warnMaterialSystem(
+          'layer_blend_softness',
+          'ADM Studio: material-system layer blend_softness is not implemented; using unmodified layer weights.'
+        );
+      }
+      const baseColorTexture = asTextureRef(layerParameters.base_color_texture);
+      const normalTexture = asTextureRef(layerParameters.normal_texture);
+      const roughnessTexture = asTextureRef(layerParameters.roughness_texture);
+      const metallicTexture = asTextureRef(layerParameters.metallic_texture);
+      const emissiveTexture = asTextureRef(layerParameters.emissive_texture);
+      const occlusionTexture = asTextureRef(layerParameters.occlusion_texture);
+      const heightTexture = asTextureRef(layerParameters.height_texture);
+      layerColors[slot].value.set(
+        baseColor[0] ?? 1, baseColor[1] ?? 1, baseColor[2] ?? 1, baseColor[3] ?? 1
+      );
+      layerEmissives[slot].value.set(emissive[0] ?? 0, emissive[1] ?? 0, emissive[2] ?? 0);
+      u.uLayerRoughness.value.setComponent(
+        slot,
+        THREE.MathUtils.clamp(Number(layerParameters.roughness_factor ?? 0.8), 0, 1)
+      );
+      u.uLayerMetallic.value.setComponent(
+        slot,
+        THREE.MathUtils.clamp(Number(layerParameters.metallic_factor ?? 0), 0, 1)
+      );
+      u.uLayerNormalStrength.value.setComponent(
+        slot,
+        THREE.MathUtils.clamp(Number(layerParameters.normal_strength ?? 1), 0, 4)
+      );
+      u.uLayerParallaxScale.value.setComponent(
+        slot,
+        heightTexture
+          ? THREE.MathUtils.clamp(Number(parallaxParameters.scale ?? 0), 0, 1)
+          : 0
+      );
+      uvScaleU[slot] = Math.max(0.001, Number(uvScale[0] ?? 1));
+      assignSlot(
+        slot,
+        baseColorTexture,
+        normalTexture,
+        roughnessTexture,
+        0,
+        false,
+        metallicTexture,
+        0,
+        false
+      );
+      slots[slot].emissiveRef = emissiveTexture;
+      slots[slot].aoRef = occlusionTexture;
+      slots[slot].heightRef = heightTexture;
+      slots[slot].heightCh = 0;
+      slots[slot].heightScale = 1;
+      slots[slot].heightBias = 0;
+      slots[slot].aoCh = 0;
+      slots[slot].aoStrength = 1;
+      const firstTexture = [
+        baseColorTexture, normalTexture, roughnessTexture, metallicTexture,
+        emissiveTexture, occlusionTexture, heightTexture,
+      ].find((ref) => ref != null);
+      u.uLayerUvChannel.value.setComponent(slot, firstTexture?.texCoord === 1 ? 1 : 0);
+      u.uLayerHeightWrap.value.setComponent(
+        slot,
+        wrapCode(resolveDecodedImage(doc, decodedImages, heightTexture)?.sampler)
+      );
+      u.uLayerAoWrap.value.setComponent(
+        slot,
+        wrapCode(resolveDecodedImage(doc, decodedImages, occlusionTexture)?.sampler)
+      );
+      u.uLayerEmissiveWrap.value.setComponent(
+        slot,
+        wrapCode(resolveDecodedImage(doc, decodedImages, emissiveTexture)?.sampler)
+      );
+      const heightImage = resolveDecodedImage(doc, decodedImages, heightTexture);
+      u.uLayerHasHeight.value.setComponent(
+        slot,
+        heightImage && Boolean(heightImage.imgInfo.rgbaPixels) ? 1 : 0
+      );
+      for (const ref of [baseColorTexture, normalTexture, roughnessTexture, metallicTexture,
+        emissiveTexture, occlusionTexture, heightTexture]) {
+        if (ref && ref.texCoord !== undefined && ref.texCoord > 1) {
+          warnMaterialSystem(
+            `layer_texture_uv:${ref.texCoord}`,
+            `ADM Studio: material-system layer textures using UV set ${ref.texCoord} are not supported; sampling TEXCOORD_0.`
+          );
+        }
+      }
+    }
+    u.uLayerUvScale.value.set(uvScaleU[0], uvScaleU[1], uvScaleU[2], uvScaleU[3]);
+    const uvScaleV = [1, 1, 1, 1];
+    for (let li = 0; li < systemLayers.length; li++) {
+      uvScaleV[li] = Math.max(
+        0.001,
+        Number(asNumberArray(systemLayers[li].parameters.uv_scale, [1, 1])[1] ?? 1)
+      );
+    }
+    u.uLayerUvScaleV.value.set(uvScaleV[0], uvScaleV[1], uvScaleV[2], uvScaleV[3]);
+  }
 
   if (kindCode === 17) {
     // INTERACTIVE (adm.surface.interactive@1.0.0)
@@ -2923,7 +3417,7 @@ export function updateAdmMaterialShaderUniforms(params: {
     } else {
       u.uHasBlendMask.value = 0.0;
     }
-  } else if (kindCode === 2) {
+  } else if (kindCode === 2 && !isSystemLayeredSurface) {
     // TERRAIN_4 (@1.0.0, @1.1.0, @2.0.0, @2.1.0), TWO_LAYER (@1.0.0, @1.1.0), or LAYERED (@2.0.0, @2.1.0)
     const uvScale = getParam('uv_scale', [1, 1, 1, 1]);
     u.uLayerUvScale.value.set(
@@ -2932,6 +3426,7 @@ export function updateAdmMaterialShaderUniforms(params: {
       Number(uvScale[2] ?? 1),
       Number(uvScale[3] ?? 1)
     );
+    u.uLayerUvScaleV.value.copy(u.uLayerUvScale.value);
     u.uColor1Strength.value.set(
       THREE.MathUtils.clamp(Number(getParam('color1_r_strength', 1.0)), 0, 1),
       THREE.MathUtils.clamp(Number(getParam('color1_g_strength', 1.0)), 0, 1),
@@ -3069,7 +3564,7 @@ export function updateAdmMaterialShaderUniforms(params: {
         chMap[String(chOrd[2] ?? 2)] ?? 2,
         chMap[String(chOrd[3] ?? 3)] ?? 3
       );
-    } else {
+    } else if (!isSystemLayeredSurface) {
       setBlendMask(getParam('blend_mask', null));
     }
 
@@ -3263,7 +3758,36 @@ export function updateAdmMaterialShaderUniforms(params: {
       u.uProfileParams0.value.set(sStr, 0, 0, 0);
       u.uProfileColor0.value.set(sCol[0] ?? 1, sCol[1] ?? 0.5, sCol[2] ?? 0.35);
       assignSlot(0, null, getParam('detail_normal', null), null, 0, false, null, 0, false);
+    } else if (kind === 'GLASS') {
+      const transparency = Number(getParam('transparency', 0.9));
+      const ior = Number(getParam('ior', 1.5));
+      const glassTint = getParam('glass_tint', [0.8, 0.9, 1.0]);
+      const reflectionTint = getParam('reflection_tint', [1.0, 1.0, 1.0]);
+      u.uProfileParams0.value.set(transparency, ior, 0, 0);
+      u.uProfileColor0.value.set(glassTint[0] ?? 0.8, glassTint[1] ?? 0.9, glassTint[2] ?? 1.0);
+      u.uProfileColor1.value.set(
+        reflectionTint[0] ?? 1.0, reflectionTint[1] ?? 1.0, reflectionTint[2] ?? 1.0
+      );
+    } else if (kind === 'WATER') {
+      const transparency = Number(getParam('transparency', 0.8));
+      const ior = Number(getParam('ior', 1.333));
+      const waterTint = getParam('water_tint', [0.05, 0.25, 0.35]);
+      u.uProfileParams0.value.set(transparency, ior, 0, 0);
+      u.uProfileColor0.value.set(waterTint[0] ?? 0.05, waterTint[1] ?? 0.25, waterTint[2] ?? 0.35);
+      u.uProfileColor1.value.set(1, 1, 1);
+    } else if (kind === 'FUR') {
+      const fiberRoughness = THREE.MathUtils.clamp(Number(getParam('fiber_roughness', 0.35)), 0, 1);
+      const anisotropy = THREE.MathUtils.clamp(Number(getParam('anisotropy', 0.35)), 0, 1);
+      const fiberTint = getParam('fiber_tint', [0.8, 0.7, 0.6]);
+      u.uProfileParams0.value.set(fiberRoughness, anisotropy, 0, 0);
+      u.uProfileColor0.value.set(fiberTint[0] ?? 0.8, fiberTint[1] ?? 0.7, fiberTint[2] ?? 0.6);
+      assignSlot(0, null, null, null, 0, false, null, 0, false);
     } else if (kind === 'FABRIC') {
+      const fiberStrength = THREE.MathUtils.clamp(Number(getParam('fiber_strength', 0.25)), 0, 1);
+      const anisotropy = THREE.MathUtils.clamp(Number(getParam('anisotropy', 0.4)), 0, 1);
+      const fiberTint = getParam('fiber_tint', [0.9, 0.85, 0.8]);
+      u.uProfileParams0.value.set(fiberStrength, anisotropy, 0, 0);
+      u.uProfileColor0.value.set(fiberTint[0] ?? 0.9, fiberTint[1] ?? 0.85, fiberTint[2] ?? 0.8);
       assignSlot(0, null, getParam('detail_normal', null), null, 0, false, null, 0, false);
     } else if (kind === 'FEATHER') {
       const shStr = Number(getParam('sheen_strength', 0.3));
@@ -3273,7 +3797,8 @@ export function updateAdmMaterialShaderUniforms(params: {
       assignSlot(0, null, getParam('detail_normal', null), null, 0, false, null, 0, false);
     } else if (kind === 'SCALES') {
       const sMetal = Number(getParam('scale_metallic', 0.0));
-      u.uProfileParams0.value.set(sMetal, 0, 0, 0);
+      const specularStrength = Number(getParam('specular_strength', 0.5));
+      u.uProfileParams0.value.set(sMetal, specularStrength, 0, 0);
       assignSlot(
         0,
         getParam('detail_texture', null),
@@ -3291,6 +3816,33 @@ export function updateAdmMaterialShaderUniforms(params: {
       u.uProfileParams0.value.set(trans, 0, 0, 0);
       u.uProfileColor0.value.set(bfTint[0] ?? 0.75, bfTint[1] ?? 0.9, bfTint[2] ?? 0.65);
     }
+
+    const fiberDetailRef = kind === 'FUR'
+      ? getParam('fur_detail', null)
+      : kind === 'FABRIC'
+        ? getParam('fiber_detail', null)
+        : null;
+    const fiberDetailRes = resolveDecodedImage(doc, decodedImages, fiberDetailRef);
+    const fiberDetailKey = fiberDetailRes
+      ? JSON.stringify([
+          atlasSourceKey(fiberDetailRes),
+          fiberDetailRes.sampler.wrapS,
+          fiberDetailRes.sampler.wrapT,
+          fiberDetailRes.sampler.magFilter,
+          fiberDetailRes.sampler.minFilter,
+        ])
+      : 'none';
+    if (u._fiberDetailCacheKey !== fiberDetailKey) {
+      const detailTexture = fiberDetailRes ? createSourceTexture(fiberDetailRes, 'data') : null;
+      disposeFiberDetailTexture(u);
+      u.uFiberDetailTex.value = detailTexture?.texture ?? WHITE_2X2_SRGB;
+      u._fiberDetailOwner = detailTexture?.owner ?? null;
+      u._fiberDetailCacheKey = fiberDetailKey;
+    }
+    u.uFiberDetailParams.value.set(
+      fiberDetailRes ? 1 : 0,
+      fiberDetailRef?.texCoord === 1 ? 1 : 0
+    );
 
     // Populate v2.0.0 / v2.1.0 COLOR_1 channel effects (R, G, B, A)
     const c1Contract = isEffectiveV21

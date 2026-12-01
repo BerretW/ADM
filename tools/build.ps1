@@ -414,6 +414,7 @@ try {
             "adm_blender.tests.test_container", "adm_blender.tests.test_draft4",
             "adm_blender.tests.test_gputex", "adm_blender.tests.test_bvh",
             "adm_blender.tests.test_shader_math", "adm_blender.tests.test_material_math",
+            "adm_blender.tests.test_material_system",
             "adm_blender.tests.test_terrain_partition",
             "adm_blender.tests.test_external_asset_catalog", "adm_blender.tests.test_qa_metrics",
             "adm_blender.tests.test_qa_property_diff", "-v") },
@@ -430,6 +431,10 @@ try {
         @{ Name = "Terrain triplanar reference math"; Args = @(".\adm-standard\tools\test_terrain_triplanar.py") },
         @{ Name = "Terrain detail-map reference math"; Args = @(".\adm-standard\tools\test_terrain_detail_maps.py") },
         @{ Name = "Independent conformance"; Args = @(".\adm-standard\tools\test_independent_conformance.py") },
+        @{ Name = "Material registry generation"; Args = @(
+            ".\adm-standard\tools\build_material_registry.py", "--check") },
+        @{ Name = "Material registry schema tests"; Args = @(
+            ".\adm-standard\tools\test_material_registry.py") },
         @{ Name = "Shader registry and development changes"; Args = @(
             ".\adm-standard\tools\build_shader_registry.py", "--check") },
         @{ Name = "Shader registry development-change records"; Args = @(
@@ -461,6 +466,7 @@ try {
         "test_texture_formats.py",
         "test_bc5_normal_import_blender.py",
         "test_material_height_blender.py",
+        "test_material_system_animation_blender.py",
         "test_component_animation_blender.py",
         "test_mixamo_animation_blender.py",
         "test_bvh_blender.py",

@@ -12,6 +12,10 @@ import numpy as np
 
 from ..core import constants as K
 from ..core import gputex
+from ..core.material_system import (
+    material_system_requires_extension, material_texture_parameter_details,
+    validate_material_payload,
+)
 from ..core.png import encode_png
 from ..core.validate import ANIMATION_ID_RE, param_value_error, shader_registry
 
@@ -29,6 +33,8 @@ MATERIAL_MACRO_COLOR_SAMPLER = "_adm_terrain_macro_color_sampler_json"
 MATERIAL_MACRO_NORMAL_DATA = "_adm_terrain_macro_normal_json"
 MATERIAL_MACRO_NORMAL_SAMPLER = "_adm_terrain_macro_normal_sampler_json"
 MATERIAL_TERRAIN_DETAIL_DATA = "_adm_terrain_detail_maps_json"
+MATERIAL_SYSTEM_DATA = "_adm_material_system_json"
+MATERIAL_SYSTEM_TEXTURE_IMPORTING = "_adm_material_system_texture_importing"
 MATERIAL_UNKNOWN_EXTENSIONS = "_adm_unknown_material_extensions_json"
 MATERIAL_TERRAIN_SURFACE = "_adm_terrain_surface_json"
 MATERIAL_UNKNOWN_SHADER = "_adm_unknown_shader_json"
@@ -643,6 +649,12 @@ class MaterialExporter:
             key, image.name, image, color_role, compression_override=compression_override)
         return self._texture(entry, None)
 
+    def texture_from_material_system(self, image, sampler, color_role):
+        entry = self._add_image(
+            self._image_key(image, color_role), image.name, image, color_role)
+        sampler_index = self._preserved_sampler_index(sampler)
+        return self._texture(entry, sampler_index)
+
     def texture_from_palette(self, image):
         pixels = self._pixels(image, True)
         if not 1 <= pixels.shape[0] <= K.TINT_PALETTE_MAX_HEIGHT or pixels.shape[1] < 1:
@@ -761,6 +773,46 @@ class MaterialExporter:
                 self.extensions_used.update(unknown)
                 self.warn(f"material '{mat.name}': unknown material extensions are preserved, "
                           "but their internal references cannot be remapped")
+        if MATERIAL_SYSTEM_DATA in mat:
+            try:
+                material_system = json.loads(mat[MATERIAL_SYSTEM_DATA])
+                validate_material_payload(material_system)
+            except (TypeError, ValueError) as exc:
+                raise ShaderExportError(
+                    f"material '{mat.name}': cannot preserve {K.MATERIAL_SYSTEM_EXT}: {exc}"
+                ) from exc
+            for path, ref, color_space in material_texture_parameter_details(material_system):
+                texture = next(
+                    (item for item in mat.adm.material_system_textures
+                     if item.parameter_path == path),
+                    None,
+                )
+                if texture is None or texture.image is None:
+                    raise ShaderExportError(
+                        f"material '{mat.name}': image for {K.MATERIAL_SYSTEM_EXT} "
+                        f"texture parameter '{path}' is missing"
+                    )
+                try:
+                    sampler = json.loads(texture.sampler_json) if texture.sampler_json else None
+                except (TypeError, ValueError) as exc:
+                    raise ShaderExportError(
+                        f"material '{mat.name}': invalid sampler for texture parameter "
+                        f"'{path}': {exc}"
+                    ) from exc
+                if sampler is not None and not isinstance(sampler, dict):
+                    raise ShaderExportError(
+                        f"material '{mat.name}': invalid sampler for texture parameter '{path}'"
+                    )
+                ref["index"] = self.texture_from_material_system(
+                    texture.image, sampler, color_space == "SRGB")
+                if texture.tex_coord:
+                    ref["texCoord"] = texture.tex_coord
+                else:
+                    ref.pop("texCoord", None)
+            out.setdefault("extensions", {})[K.MATERIAL_SYSTEM_EXT] = material_system
+            self.extensions_used.add(K.MATERIAL_SYSTEM_EXT)
+            if material_system_requires_extension(material_system):
+                self.extensions_required.add(K.MATERIAL_SYSTEM_EXT)
         macro_color_active = (MATERIAL_MACRO_COLOR_DATA in mat or mat.adm.macro_color_enabled)
         macro_normal_active = (MATERIAL_MACRO_NORMAL_DATA in mat or mat.adm.macro_normal_enabled)
         triplanar_active = mat.adm.terrain_triplanar_preview_enabled
@@ -2275,6 +2327,39 @@ def build_material(m, resolve_texture, resolve_normal_texture):
     if unknown:
         mat[MATERIAL_UNKNOWN_EXTENSIONS] = json.dumps(unknown, ensure_ascii=False)
     missing_textures = []
+    material_system = (m.get("extensions") or {}).get(K.MATERIAL_SYSTEM_EXT)
+    if material_system is not None:
+        mat[MATERIAL_SYSTEM_DATA] = json.dumps(
+            material_system, ensure_ascii=False, allow_nan=False)
+        mat[MATERIAL_SYSTEM_TEXTURE_IMPORTING] = True
+        image_cache = {}
+        try:
+            for path, ref, color_space in material_texture_parameter_details(material_system):
+                source_image, sampler = resolve_texture(ref)
+                image = None
+                if source_image is not None:
+                    image_key = (
+                        source_image.name,
+                        source_image.library.filepath if source_image.library else "",
+                        color_space,
+                    )
+                    image = image_cache.get(image_key)
+                    if image is None:
+                        image = source_image.copy()
+                        image.name = f"{source_image.name}_ADM_{color_space}"
+                        image.colorspace_settings.name = (
+                            "sRGB" if color_space == "SRGB" else "Non-Color"
+                        )
+                        image_cache[image_key] = image
+                record = mat.adm.material_system_textures.add()
+                record.parameter_path = path
+                record.image = image
+                record.sampler_json = json.dumps(
+                    sampler, ensure_ascii=False, allow_nan=False)
+                record.color_space = color_space
+                record.tex_coord = ref.get("texCoord", 0)
+        finally:
+            del mat[MATERIAL_SYSTEM_TEXTURE_IMPORTING]
     terrain_surface = (m.get("extensions") or {}).get(K.TERRAIN_SURFACE_EXT)
     if terrain_surface is not None:
         mat[MATERIAL_TERRAIN_SURFACE] = json.dumps(terrain_surface, ensure_ascii=False, allow_nan=False)
@@ -3177,11 +3262,20 @@ def refresh_shader_preview(mat):
     """Rebuild the viewport preview for the material's selected ADM shader.
 
     Version 1 keeps the original fallback and layered preview. Version 2 uses the registered
-    COLOR_1 profile graph; custom shader definitions keep their portable PBR fallback.
+    COLOR_1 profile graph. Supported material-system families take precedence; other payloads retain
+    the existing shader preview and portable PBR fallback.
     """
     if mat is None or mat.node_tree is None:
         return
     remove_shader_preview(mat)
+    if MATERIAL_SYSTEM_DATA in mat and mat.adm.shader == "CORE":
+        from . import shader_preview
+        if shader_preview.build_material_system_preview(mat) is not None:
+            return
+    elif MATERIAL_SYSTEM_DATA in mat:
+        mat["_adm_material_system_preview_diagnostic"] = (
+            "material-system preview is not composed with the selected shader profile"
+        )
     window = bpy.context.window_manager.adm if bpy.context.window_manager else None
     mask_preview = window is not None and window.vertex_color_preview
     if mat.adm.shader == "CORE":

@@ -444,6 +444,49 @@ def _preview_update(self, context):
         refresh_shader_preview(mat)
 
 
+def _material_system_texture_update(self, context):
+    mat = self.id_data
+    if isinstance(mat, bpy.types.Material) and not mat.get(
+            "_adm_material_system_texture_importing"):
+        from .materials import refresh_shader_preview
+        refresh_shader_preview(mat)
+
+
+def _material_system_animation_value_update(self, context):
+    mat = self.id_data
+    if isinstance(mat, bpy.types.Material):
+        from .materials import refresh_shader_preview
+        refresh_shader_preview(mat)
+
+
+def _material_system_animation_enum_items(self, context):
+    if not self.target_json:
+        return []
+    from .material_anim import material_system_animation_parameter_definition
+    target = json.loads(self.target_json)
+    definition = material_system_animation_parameter_definition(target)
+    return [
+        (value, value.replace("_", " ").title(), "", index)
+        for index, value in enumerate(definition.get("values", []))
+    ]
+
+
+def _material_system_animation_enum_get(self):
+    return int(round(self.value_f))
+
+
+def _material_system_animation_enum_set(self, value):
+    self.value_f = float(value)
+
+
+def _material_system_animation_bool_get(self):
+    return self.value_f >= 0.5
+
+
+def _material_system_animation_bool_set(self, value):
+    self.value_f = 1.0 if value else 0.0
+
+
 def _control_map_image_update(self, context):
     source = self.control_map_image
     self.control_map_preview_image = None
@@ -718,6 +761,29 @@ class ADMMaterialDistanceLodBand(bpy.types.PropertyGroup):
         name="Preferred Features", default="",
         description="Comma-separated ordered feature IDs (highest priority first), e.g. POM, SELF_SHADOW, MACRO_COLOR",
     )
+
+
+class ADMMaterialSystemTexture(PropertyGroup):
+    parameter_path: StringProperty(options={"HIDDEN"})
+    image: PointerProperty(
+        name="Image", type=bpy.types.Image, update=_material_system_texture_update)
+    sampler_json: StringProperty(options={"HIDDEN"})
+    color_space: StringProperty(options={"HIDDEN"})
+    tex_coord: IntProperty(name="UV Map", min=0, max=7,
+                           update=_material_system_texture_update)
+
+
+class ADMMaterialSystemAnimationValue(PropertyGroup):
+    name: StringProperty(options={"HIDDEN"})
+    target_json: StringProperty(options={"HIDDEN"})
+    value_type: StringProperty(options={"HIDDEN"})
+    value_f: FloatProperty(update=_material_system_animation_value_update)
+    value_vec: FloatVectorProperty(size=4, update=_material_system_animation_value_update)
+    value_bool: BoolProperty(
+        name="Value", get=_material_system_animation_bool_get, set=_material_system_animation_bool_set)
+    value_enum: EnumProperty(
+        name="Value", items=_material_system_animation_enum_items,
+        get=_material_system_animation_enum_get, set=_material_system_animation_enum_set)
 
 
 # --- materials -------------------------------------------------------------------------------------
@@ -1197,6 +1263,10 @@ class ADMMaterialProps(PropertyGroup):
     wetness_offset: FloatProperty(name="Wetness Offset", default=0.0, min=-1.0, max=1.0)
     params: CollectionProperty(type=ADMShaderParamValue)
     archived_params: CollectionProperty(type=ADMShaderParamValue, options={"HIDDEN"})
+    material_system_textures: CollectionProperty(
+        type=ADMMaterialSystemTexture, options={"HIDDEN"})
+    material_system_animation_values: CollectionProperty(
+        type=ADMMaterialSystemAnimationValue, options={"HIDDEN"})
     params_shader_id: StringProperty(options={"HIDDEN"})
     active_param: IntProperty()
 
@@ -1371,7 +1441,9 @@ CLASSES = (
     ADMPhysicalMaterial, ADMModelComponent, ADMHitbox, ADMObjectProps,
     ADMBoneProps, ADMIKChain, ADMSkeletonProps,
     ADMShaderParamDef, ADMShaderDef, ADMShaderParamValue, ADMTintPaletteEntry, ADMLayerRecord,
-    ADMTerrainDetailLayer, ADMMaterialDistanceLodBand, ADMMaterialProps,
+    ADMTerrainDetailLayer, ADMMaterialDistanceLodBand, ADMMaterialSystemTexture,
+    ADMMaterialSystemAnimationValue,
+    ADMMaterialProps,
     ADMAnimEvent, ADMAnimClip, ADMAnimLibrary, ADMSceneProps,
     ADMReportItem, ADMRoleName, ADMWindowProps, ADMHumanoidWizardState,
 )

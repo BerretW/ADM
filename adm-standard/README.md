@@ -35,6 +35,10 @@ record instead of freezing published entries.
   published fixtures; it does not certify full semantic conformance.
 - `tools/test_shader_vertex_masks.py`: independent numerical vectors and v2 profile-channel checks;
   it does not import Blender's implementation.
+- `materials/registry.json`: canonical material families, feature modules, presets, and compatibility
+  shader-profile data.
+- `tools/build_material_registry.py`: generates the Blender and Studio material registries.
+- `tools/test_material_registry.py`: validates material registry schemas, references, and payloads.
 - `tools/test_terrain_layer_porosity.py`: ordered per-layer descriptive metadata vectors.
 - `tools/test_parallax_self_shadow.py`: bounded POM/light-ray visibility vectors.
 - `tools/test_material_displacement.py`: signed meter offsets, conservative
@@ -59,6 +63,7 @@ python3 tools/run_tests.py
 python3 tools/test_profiles.py
 python3 tools/test_independent_conformance.py
 python3 tools/test_shader_vertex_masks.py
+python3 tools/test_material_registry.py
 python3 tools/test_shader_registry.py
 python3 tools/check_shader_registry_changes.py
 python3 tools/test_reference_catalog.py
@@ -74,6 +79,41 @@ python3 tools/container.py fixtures/valid/triangle.adm
 ```
 
 `tools/run_tests.py` uses Python 3.9+ standard library. It is the container-kit test only; it does not test renderer equivalence, full animation evaluation, complete semantic/IK conformance, ARKit52 or full Blender round-trip. Additional reference toolkit tests are recorded in `TEST-RESULTS.md`.
+
+## Update the material registry
+
+From the repository root, update `materials/registry.json` as the canonical source for material
+families, modules, presets, legacy shader profiles, and color-texture roles. The generators write
+the Blender and Studio registries and the compatibility shader registry.
+
+Before you begin, install Python 3.11 or later and the schema-test dependency:
+
+```bash
+python -m pip install -r adm-standard/requirements-test.txt
+```
+
+To regenerate and validate the registries, run:
+
+```bash
+python adm-standard/tools/build_material_registry.py
+python adm-standard/tools/build_shader_registry.py
+python adm-standard/tools/test_material_registry.py
+python adm-standard/tools/test_shader_registry.py
+```
+
+To verify that generated files match the source without rewriting them, run:
+
+```bash
+python adm-standard/tools/build_material_registry.py --check
+python adm-standard/tools/build_shader_registry.py --check
+```
+
+CI performs these checks and both registry test suites.
+
+## What's next
+
+See [the material system extension](extensions/ADM_material_system_v1.md) for the serialized
+material payload contract.
 
 ## Versioning policy
 

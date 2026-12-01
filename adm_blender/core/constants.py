@@ -3,6 +3,14 @@
 import json
 from pathlib import Path
 
+from .material_registry_generated import (
+    LEGACY_COLOR_TEXTURE_PARAMETERS,
+    LEGACY_SHADER_CAPABILITIES,
+    LEGACY_SHADER_KINDS,
+    LEGACY_SHADER_PROFILES,
+    MATERIAL_REGISTRY,
+)
+
 
 ADM_MAGIC = b"ADM0"
 ANIM_MAGIC = b"AMA0"
@@ -120,6 +128,7 @@ SHADER_MASK_CHANNELS = ("R", "G", "B", "A")
 LAYERS_EXT = "ADM_material_layers_v1"
 VERTEX_CONTROL_EXT = "ADM_vertex_control_v1"
 MATERIAL_HEIGHT_EXT = "ADM_material_height_v1"
+MATERIAL_SYSTEM_EXT = "ADM_material_system_v1"
 MATERIAL_HEIGHT_FIELDS = frozenset(("version", "heightTexture", "channel", "invert", "scale", "bias",
                                     "referenceHeight", "parallaxMode", "parallaxScale",
                                     "pomMinSteps", "pomMaxSteps", "extras", "extensions"))
@@ -170,6 +179,7 @@ ANIMATION_TIMING_EXT = "ADM_animation_timing_v1"
 ANIMATION_TIMING_VERSION = "1.1.0"
 ANIMATION_TIMING_CAPABILITY = "ADM-ANIMATION-TIMING-1"
 SUPPORTED_EXTENSIONS = (LAYERS_EXT, VERTEX_CONTROL_EXT, MATERIAL_HEIGHT_EXT, EXTERNAL_IMAGES_EXT,
+                        MATERIAL_SYSTEM_EXT,
                         PHYSICAL_SURFACES_EXT, PHYSICAL_SURFACE_TYPES_EXT, TERRAIN_SURFACE_EXT,
                         TERRAIN_CONTROL_MAP_EXT, TERRAIN_MACRO_COLOR_EXT, TERRAIN_MACRO_NORMAL_EXT,
                         TERRAIN_DETAIL_MAPS_EXT, TERRAIN_LAYER_NORMAL_STRENGTH_EXT,
@@ -703,6 +713,15 @@ OFFICIAL_SHADERS[_terrain_blend_softness_key] = [
 ]
 OFFICIAL_SHADER_KINDS[_terrain_blend_softness_key] = "TERRAIN_4"
 
+OFFICIAL_SHADERS = LEGACY_SHADER_PROFILES
+OFFICIAL_SHADER_KINDS = LEGACY_SHADER_KINDS
+OFFICIAL_SHADER_KEYS = {
+    profile["materialKind"]: (profile["id"], profile["version"])
+    for profile in MATERIAL_REGISTRY["legacyShaderProfiles"]
+    if profile["version"] == "1.0.0"
+}
+SHADER_COLOR_TEXTURES = LEGACY_COLOR_TEXTURE_PARAMETERS
+
 SHADER_LAYERED_HEIGHT_COUNTS = {
     (SHADER_TERRAIN_4[0], SHADER_PROFILE_LAYERED_HEIGHT_V1): 4,
     (SHADER_TERRAIN_4[0], SHADER_PROFILE_LAYERED_HEIGHT_V2): 4,
@@ -720,7 +739,7 @@ TERRAIN_BLEND_SOFTNESS_PROFILES = frozenset({
     (SHADER_TERRAIN_4[0], SHADER_PROFILE_LAYERED_HEIGHT_V3),
 })
 SHADER_PROFILE_CAPABILITIES = {
-    key: "ADM-SHADER-LAYERED-HEIGHT-1" for key in SHADER_LAYERED_HEIGHT_COUNTS
+    key: capability for key, capability in LEGACY_SHADER_CAPABILITIES.items()
 }
 
 OFFICIAL_SHADER_IDS = {kind: key[0] for key, kind in OFFICIAL_SHADER_KINDS.items()}

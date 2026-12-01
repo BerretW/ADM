@@ -120,6 +120,226 @@ def blend_normals(
     return tuple(component / length for component in result)
 
 
+def blend_layer_surface(
+    weights: Sequence[float],
+    base_colors: Sequence[Sequence[float]],
+    metallic: Sequence[float],
+    roughness: Sequence[float],
+    emissive: Sequence[Sequence[float]],
+) -> dict[str, float | tuple[float, ...]]:
+    """Return weighted linear PBR factors for layers with matching array positions."""
+    count = len(weights)
+    if count == 0:
+        raise ValueError("at least one layer weight is required")
+    if any(len(values) != count for values in (base_colors, metallic, roughness, emissive)):
+        raise ValueError("layer surface properties must match the weight count")
+
+    normalized = _normalized_weights(weights)
+
+    def blend_scalar(values: Sequence[float], name: str) -> float:
+        return sum(weight * _finite(value, name) for weight, value in zip(normalized, values))
+
+    def blend_vector(values: Sequence[Sequence[float]], size: int, name: str) -> tuple[float, ...]:
+        if any(len(value) != size for value in values):
+            raise ValueError(f"{name} values must have {size} components")
+        return tuple(
+            sum(weight * _finite(value[axis], name) for weight, value in zip(normalized, values))
+            for axis in range(size)
+        )
+
+    return {
+        "base_color": blend_vector(base_colors, 4, "base color"),
+        "metallic": blend_scalar(metallic, "metallic"),
+        "roughness": blend_scalar(roughness, "roughness"),
+        "emissive": blend_vector(emissive, 3, "emissive"),
+    }
+
+
+def evaluate_standard_pbr(
+    base_color: Sequence[float],
+    metallic: float,
+    roughness: float,
+    emissive: Sequence[float] = (0.0, 0.0, 0.0),
+    alpha_mode: str = "OPAQUE",
+    alpha_cutoff: float = 0.5,
+) -> dict[str, float | tuple[float, ...]]:
+    """Resolve core PBR factors and alpha coverage without renderer-specific state."""
+    if len(base_color) != 4 or len(emissive) != 3:
+        raise ValueError("base color must be RGBA and emissive must be RGB")
+    color = tuple(_unit(value, "base color") for value in base_color)
+    emission = tuple(_finite(value, "emissive factor") for value in emissive)
+    if any(value < 0.0 for value in emission):
+        raise ValueError("emissive factors must be non-negative")
+    metallic = _unit(metallic, "metallic factor")
+    roughness = _unit(roughness, "roughness factor")
+    cutoff = _unit(alpha_cutoff, "alpha cutoff")
+    if alpha_mode not in ("OPAQUE", "MASK", "BLEND"):
+        raise ValueError("alpha mode must be OPAQUE, MASK, or BLEND")
+    alpha = color[3]
+    coverage = 1.0 if alpha_mode == "OPAQUE" else (
+        float(alpha >= cutoff) if alpha_mode == "MASK" else alpha
+    )
+    return {
+        "base_color": color,
+        "metallic": metallic,
+        "roughness": roughness,
+        "emissive": emission,
+        "alpha": alpha,
+        "coverage": coverage,
+    }
+
+
+def evaluate_transmission(
+    *,
+    mode: str,
+    transmission: float,
+    ior: float,
+    thickness_m: float,
+    absorption_color: Sequence[float],
+    surface_tint: Sequence[float],
+    view_cosine: float,
+) -> dict[str, float | tuple[float, ...]]:
+    """Return Schlick Fresnel and one-meter-reference Beer-Lambert transmission."""
+    if mode not in ("THIN", "SOLID"):
+        raise ValueError("transmission mode must be THIN or SOLID")
+    if len(absorption_color) != 3 or len(surface_tint) != 3:
+        raise ValueError("transmission colors must have three components")
+    transmission = _unit(transmission, "transmission")
+    ior = _finite(ior, "index of refraction")
+    if not 1.0 <= ior <= 2.5:
+        raise ValueError("index of refraction must be in 1..2.5")
+    thickness = _finite(thickness_m, "transmission thickness")
+    if not 0.0 <= thickness <= 100.0:
+        raise ValueError("transmission thickness must be in 0..100 meters")
+    cosine = _unit(abs(_finite(view_cosine, "view cosine")), "view cosine")
+    absorption = tuple(_unit(value, "absorption color") for value in absorption_color)
+    tint = tuple(_unit(value, "surface tint") for value in surface_tint)
+    f0 = ((ior - 1.0) / (ior + 1.0)) ** 2
+    fresnel = f0 + (1.0 - f0) * (1.0 - cosine) ** 5
+    optical_distance = thickness if mode == "THIN" else thickness / max(cosine, 1e-3)
+    attenuation = tuple(value ** optical_distance for value in absorption)
+    transmitted = tuple(
+        transmission * (1.0 - fresnel) * retained * color
+        for retained, color in zip(attenuation, tint)
+    )
+    return {
+        "fresnel": fresnel,
+        "optical_distance_m": optical_distance,
+        "attenuation": attenuation,
+        "transmitted_color": transmitted,
+    }
+
+
+def evaluate_organic_transport(
+    *,
+    scattering_strength: float,
+    subsurface_color: Sequence[float],
+    thickness_m: float,
+    light_cosine: float,
+) -> tuple[float, float, float]:
+    """Return a bounded diffuse-wrap subsurface reference response."""
+    if len(subsurface_color) != 3:
+        raise ValueError("subsurface color must have three components")
+    strength = _unit(scattering_strength, "scattering strength")
+    color = tuple(_unit(value, "subsurface color") for value in subsurface_color)
+    thickness = _finite(thickness_m, "subsurface thickness")
+    if thickness < 0.0:
+        raise ValueError("subsurface thickness must be non-negative")
+    cosine = _finite(light_cosine, "light cosine")
+    if not -1.0 <= cosine <= 1.0:
+        raise ValueError("light cosine must be in -1..1")
+    backlight = max(0.0, (cosine + 0.5) / 1.5)
+    transport = strength * (1.0 - math.exp(-thickness)) * backlight
+    return tuple(channel * transport for channel in color)
+
+
+def evaluate_fiber_response(
+    tangent: Sequence[float],
+    half_vector: Sequence[float],
+    fiber_tint: Sequence[float],
+    roughness: float,
+    anisotropy_strength: float,
+) -> tuple[float, float, float]:
+    """Return an anisotropic fiber-lobe reference color in the tangent direction."""
+    if len(fiber_tint) != 3:
+        raise ValueError("fiber tint must have three components")
+    tangent_normalized = _normalized_normal(tangent, "fiber tangent")
+    half_normalized = _normalized_normal(half_vector, "half vector")
+    tint = tuple(_unit(value, "fiber tint") for value in fiber_tint)
+    roughness = _unit(roughness, "fiber roughness")
+    anisotropy = _unit(anisotropy_strength, "anisotropy strength")
+    alignment = abs(sum(a * b for a, b in zip(tangent_normalized, half_normalized)))
+    exponent = 2.0 / max(roughness * roughness, 1e-4) - 2.0
+    directional = (1.0 - alignment) ** exponent
+    response = (1.0 - anisotropy) + anisotropy * directional
+    return tuple(channel * response for channel in tint)
+
+
+def evaluate_water_depth(
+    depth_m: float | None,
+    clarity_m: float,
+    water_tint: Sequence[float],
+) -> dict[str, float | tuple[float, ...] | bool]:
+    """Return depth attenuation; missing scene depth uses the shallow-water tint."""
+    if len(water_tint) != 3:
+        raise ValueError("water tint must have three components")
+    tint = tuple(_unit(value, "water tint") for value in water_tint)
+    clarity = _finite(clarity_m, "water clarity")
+    if not 0.01 <= clarity <= 10000.0:
+        raise ValueError("water clarity must be in 0.01..10000 meters")
+    if depth_m is None:
+        return {
+            "depth_tint": tint,
+            "transmittance": 1.0,
+            "used_depth_fallback": True,
+        }
+    depth = _finite(depth_m, "scene depth")
+    if depth < 0.0:
+        raise ValueError("scene depth must be non-negative")
+    transmittance = math.exp(-depth / clarity)
+    depth_tint = tuple(channel * (1.0 - transmittance) for channel in tint)
+    return {
+        "depth_tint": depth_tint,
+        "transmittance": transmittance,
+        "used_depth_fallback": False,
+    }
+
+
+def evaluate_interactive_surface(
+    runtime_color: Sequence[float] | None,
+    static_color: Sequence[float],
+    *,
+    enabled: bool,
+    runtime_available: bool,
+    brightness: float = 1.0,
+    emission_strength: float = 1.0,
+    shading_mode: str = "UNLIT",
+) -> dict[str, float | tuple[float, ...] | str]:
+    """Select dynamic or static RGBA input and resolve its declared display mode."""
+    if type(enabled) is not bool or type(runtime_available) is not bool:
+        raise ValueError("enabled and runtime_available must be booleans")
+    if len(static_color) != 4 or (
+        runtime_color is not None and len(runtime_color) != 4
+    ):
+        raise ValueError("interactive colors must be RGBA")
+    brightness = _finite(brightness, "brightness")
+    emission_strength = _finite(emission_strength, "emission strength")
+    if not 0.0 <= brightness <= 16.0 or not 0.0 <= emission_strength <= 16.0:
+        raise ValueError("brightness and emission strength must be in 0..16")
+    if shading_mode not in ("LIT", "UNLIT"):
+        raise ValueError("shading mode must be LIT or UNLIT")
+    use_runtime = enabled and runtime_available and runtime_color is not None
+    source_color = runtime_color if use_runtime else static_color
+    rgba = tuple(_unit(value, "interactive color") for value in source_color)
+    color = tuple(channel * brightness for channel in rgba[:3]) + (rgba[3],)
+    return {
+        "color": color,
+        "source": "RUNTIME" if use_runtime else "STATIC",
+        "shading_mode": shading_mode,
+        "emission_strength": emission_strength if shading_mode == "UNLIT" else 0.0,
+    }
+
+
 def _normalized_weights(weights: Sequence[float]) -> list[float]:
     if not weights:
         raise ValueError("at least one layer weight is required")
@@ -130,6 +350,89 @@ def _normalized_weights(weights: Sequence[float]) -> list[float]:
     if total <= 0.0:
         return [1.0] + [0.0] * (len(values) - 1)
     return [value / total for value in values]
+
+
+def material_layer_weights(
+    vertex_weights: Sequence[float],
+    texture_sample: Sequence[float] | None,
+    mode: str = "VERTEX_ONLY",
+    strength: float = 1.0,
+    override_mask: Sequence[float] = (1.0, 1.0, 1.0, 1.0),
+    normalization: str = "NORMALIZE_SUM",
+    zero_sum_behavior: str = "FIRST_STABLE_LAYER",
+) -> list[float]:
+    """Resolve one to four stable layer weights from vertex and texture inputs."""
+    modes = {
+        "VERTEX_ONLY",
+        "TEXTURE_RGBA",
+        "TEXTURE_RGB_IMPLICIT",
+        "VERTEX_MULTIPLY",
+        "VERTEX_OVERRIDE",
+        "VERTEX_MODULATE",
+    }
+    if mode not in modes:
+        raise ValueError("unsupported layer weight mode")
+    if len(vertex_weights) not in (1, 2, 4):
+        raise ValueError("layer weights require one, two, or four layers")
+    if normalization not in ("CLAMP", "NORMALIZE_SUM"):
+        raise ValueError("unsupported layer weight normalization")
+    if zero_sum_behavior not in ("FIRST_STABLE_LAYER", "UNWEIGHTED"):
+        raise ValueError("unsupported zero-sum behavior")
+    strength = _unit(strength, "layer weight strength")
+    if len(override_mask) != 4:
+        raise ValueError("layer weight override mask must have four components")
+    mask = [_unit(value, "layer weight override mask") for value in override_mask]
+
+    def normalize(values: Sequence[float]) -> list[float]:
+        weights = [_finite(value, "layer weight") for value in values]
+        if any(value < 0.0 for value in weights):
+            raise ValueError("layer weights must be non-negative")
+        if normalization == "CLAMP":
+            weights = [min(1.0, value) for value in weights]
+        total = sum(weights)
+        if total <= 0.0:
+            if zero_sum_behavior == "UNWEIGHTED":
+                return [1.0 / len(weights)] * len(weights)
+            return [1.0] + [0.0] * (len(weights) - 1)
+        return [value / total for value in weights]
+
+    count = len(vertex_weights)
+    base = normalize(vertex_weights)
+    if mode == "VERTEX_ONLY" or texture_sample is None:
+        return base
+
+    sample = [_unit(value, "layer weight texture sample") for value in texture_sample]
+    if mode == "TEXTURE_RGB_IMPLICIT":
+        if len(sample) != 3:
+            raise ValueError("TEXTURE_RGB_IMPLICIT requires three sampled channels")
+        sample = [*sample, max(0.0, 1.0 - sum(sample))]
+    elif len(sample) != 4:
+        raise ValueError("layer weight texture sample must have four channels")
+    control = normalize(sample[:count])
+
+    if mode in ("TEXTURE_RGBA", "TEXTURE_RGB_IMPLICIT"):
+        result = [
+            (1.0 - strength) * old + strength * new
+            for old, new in zip(base, control)
+        ]
+    elif mode == "VERTEX_MULTIPLY":
+        multiplied = normalize([old * new for old, new in zip(base, control)])
+        result = [
+            (1.0 - strength) * old + strength * new
+            for old, new in zip(base, multiplied)
+        ]
+    elif mode == "VERTEX_OVERRIDE":
+        result = [
+            old * (1.0 - strength * mask[index])
+            + new * strength * mask[index]
+            for index, (old, new) in enumerate(zip(base, control))
+        ]
+    else:
+        result = [
+            old * (1.0 - strength + strength * count * new)
+            for old, new in zip(base, control)
+        ]
+    return normalize(result)
 
 
 def terrain_control_map_uv(

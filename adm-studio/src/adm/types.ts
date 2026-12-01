@@ -15,7 +15,14 @@ export type AdmRootMotionMode = 'IN_PLACE' | 'EXTRACT' | 'IGNORE';
 export type AdmBindingMode = 'SEMANTIC' | 'EXACT';
 export type AdmInterpolation = 'STEP' | 'LINEAR' | 'CUBICSPLINE';
 export type AdmChannelPath = 'translation' | 'rotation' | 'scale' | 'weight' | 'value';
-export type AdmTargetKind = 'bone' | 'component' | 'morph' | 'expression' | 'shaderParameter' | 'pbrParameter';
+export type AdmTargetKind =
+  | 'bone'
+  | 'component'
+  | 'morph'
+  | 'expression'
+  | 'shaderParameter'
+  | 'pbrParameter'
+  | 'materialSystemParameter';
 export type AdmFilterMode = 'NEAREST' | 'LINEAR';
 export type AdmWrapMode = 'REPEAT' | 'CLAMP_TO_EDGE' | 'MIRRORED_REPEAT';
 
@@ -280,6 +287,49 @@ export interface AdmMaterialDisplacementExt {
   [key: string]: unknown;
 }
 
+export type AdmMaterialSystemParameter =
+  | number
+  | boolean
+  | string
+  | number[]
+  | AdmTextureRef
+  | null;
+
+export interface AdmMaterialSystemLayer {
+  id: string;
+  parameters: Record<string, AdmMaterialSystemParameter>;
+  physicalSurfaceId?: string;
+}
+
+export interface AdmMaterialSystemFeature {
+  id: string;
+  version: string;
+  instanceId: string;
+  required: boolean;
+  parameters?: Record<string, AdmMaterialSystemParameter>;
+}
+
+export interface AdmMaterialSystemVertexBinding {
+  attribute: 'COLOR_0' | 'COLOR_1';
+  channel: 'R' | 'G' | 'B' | 'A';
+  semantic: string;
+  layerId?: string;
+  featureInstanceId?: string;
+  parameterId?: string;
+}
+
+export interface AdmMaterialSystemExt {
+  version: string;
+  family: {
+    id: string;
+    version: string;
+    parameters: Record<string, AdmMaterialSystemParameter>;
+    layers?: AdmMaterialSystemLayer[];
+  };
+  features: AdmMaterialSystemFeature[];
+  vertexBindings: AdmMaterialSystemVertexBinding[];
+}
+
 export interface AdmMaterial {
   name?: string;
   animationId?: string;
@@ -310,6 +360,7 @@ export interface AdmMaterial {
     ADM_terrain_macro_normal_v1?: AdmTerrainMacroNormalExt;
     ADM_terrain_detail_maps_v1?: AdmTerrainDetailMapsExt;
     ADM_material_displacement_v1?: AdmMaterialDisplacementExt;
+    ADM_material_system_v1?: AdmMaterialSystemExt;
     [key: string]: any;
   };
 }
@@ -615,6 +666,14 @@ export interface AdmAnimChannelTarget {
   shaderId?: string;
   shaderVersion?: string;
   parameter?: string;
+  scope?: 'family' | 'layer' | 'feature';
+  familyId?: string;
+  familyVersion?: string;
+  layerId?: string;
+  featureId?: string;
+  featureVersion?: string;
+  instanceId?: string;
+  parameterId?: string;
 }
 
 export interface AdmAnimChannel {

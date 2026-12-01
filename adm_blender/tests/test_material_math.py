@@ -1,10 +1,15 @@
 import itertools
+import json
 import math
 import unittest
+from pathlib import Path
 
 import numpy as np
 
-from adm_blender.core.material_math import (blend_normals, combine_ao, effective_height, evaluate_layer_ao,
+from adm_blender.core.material_math import (blend_layer_surface, blend_normals, combine_ao, effective_height, evaluate_layer_ao,
+                                            evaluate_fiber_response, evaluate_interactive_surface,
+                                            evaluate_organic_transport, evaluate_standard_pbr,
+                                            evaluate_transmission, evaluate_water_depth,
                                             height_blend_weights, parallax_occlusion, parallax_offset,
                                             parallax_self_shadow,
                                             normal_from_macro_frame, normal_to_macro_frame,
@@ -17,10 +22,122 @@ from adm_blender.core.material_math import (blend_normals, combine_ao, effective
                                             material_displacement_meters, displace_position,
                                             displaced_geometry_bounds, displaced_triangle_count,
                                             material_distance_lod_weights,
-                                            terrain_layer_normals)
+                                            terrain_layer_normals, material_layer_weights)
 
 
 class MaterialMathTest(unittest.TestCase):
+    def test_standard_pbr_factors_and_alpha_modes(self):
+        masked = evaluate_standard_pbr(
+            (0.2, 0.4, 0.8, 0.49), 0.3, 0.6, alpha_mode="MASK", alpha_cutoff=0.5
+        )
+        self.assertEqual(masked["coverage"], 0.0)
+        blended = evaluate_standard_pbr(
+            (0.2, 0.4, 0.8, 0.49), 0.3, 0.6, alpha_mode="BLEND"
+        )
+        self.assertEqual(blended["coverage"], 0.49)
+        opaque = evaluate_standard_pbr(
+            (0.2, 0.4, 0.8, 0.49), 0.3, 0.6, alpha_mode="OPAQUE"
+        )
+        self.assertEqual(opaque["coverage"], 1.0)
+        with self.assertRaises(ValueError):
+            evaluate_standard_pbr((1.0, 1.0, 1.0), 0.0, 0.5)
+
+    def test_transmission_separates_thin_and_solid_attenuation(self):
+        common = {
+            "transmission": 1.0,
+            "ior": 1.5,
+            "thickness_m": 0.5,
+            "absorption_color": (0.25, 0.81, 1.0),
+            "surface_tint": (1.0, 1.0, 1.0),
+            "view_cosine": 0.5,
+        }
+        thin = evaluate_transmission(mode="THIN", **common)
+        solid = evaluate_transmission(mode="SOLID", **common)
+        self.assertAlmostEqual(thin["fresnel"], 0.07)
+        self.assertEqual(thin["optical_distance_m"], 0.5)
+        self.assertEqual(solid["optical_distance_m"], 1.0)
+        np.testing.assert_allclose(thin["attenuation"], (0.5, 0.9, 1.0))
+        np.testing.assert_allclose(solid["attenuation"], (0.25, 0.81, 1.0))
+        with self.assertRaises(ValueError):
+            evaluate_transmission(mode="GLASS", **common)
+
+    def test_organic_fiber_water_and_interactive_reference_behaviors(self):
+        front = evaluate_organic_transport(
+            scattering_strength=1.0,
+            subsurface_color=(1.0, 0.5, 0.25),
+            thickness_m=1.0,
+            light_cosine=1.0,
+        )
+        back = evaluate_organic_transport(
+            scattering_strength=1.0,
+            subsurface_color=(1.0, 0.5, 0.25),
+            thickness_m=1.0,
+            light_cosine=-1.0,
+        )
+        self.assertGreater(front[0], back[0])
+
+        along_tangent = evaluate_fiber_response(
+            (1.0, 0.0, 0.0), (1.0, 0.0, 0.0),
+            (1.0, 1.0, 1.0), 0.5, 1.0,
+        )
+        across_tangent = evaluate_fiber_response(
+            (1.0, 0.0, 0.0), (0.0, 1.0, 0.0),
+            (1.0, 1.0, 1.0), 0.5, 1.0,
+        )
+        self.assertNotEqual(along_tangent, across_tangent)
+
+        shallow = evaluate_water_depth(0.0, 5.0, (0.1, 0.3, 0.6))
+        deep = evaluate_water_depth(5.0, 5.0, (0.1, 0.3, 0.6))
+        fallback = evaluate_water_depth(None, 5.0, (0.1, 0.3, 0.6))
+        self.assertEqual(shallow["depth_tint"], (0.0, 0.0, 0.0))
+        self.assertLess(deep["transmittance"], 1.0)
+        self.assertTrue(fallback["used_depth_fallback"])
+
+        interactive = evaluate_interactive_surface(
+            (0.2, 0.4, 0.6, 1.0),
+            (0.8, 0.7, 0.6, 1.0),
+            enabled=True,
+            runtime_available=False,
+            brightness=2.0,
+        )
+        self.assertEqual(interactive["source"], "STATIC")
+        self.assertEqual(interactive["color"], (1.6, 1.4, 1.2, 1.0))
+
+    def test_layer_surface_reference_vectors(self):
+        fixture_path = (
+            Path(__file__).resolve().parents[2]
+            / "adm-standard"
+            / "fixtures"
+            / "expectations"
+            / "material_layer_blending_v1.json"
+        )
+        fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+        self.assertEqual(fixture["extension"], "ADM_material_system_v1.reference_math@1.0.0")
+        for case in fixture["cases"]:
+            with self.subTest(case=case["name"]):
+                result = blend_layer_surface(
+                    case["weights"],
+                    case["baseColors"],
+                    case["metallic"],
+                    case["roughness"],
+                    case["emissive"],
+                )
+                for property_name, expected in case["expected"].items():
+                    np.testing.assert_allclose(result[property_name], expected, atol=1e-14)
+
+    def test_layer_surface_rejects_mismatched_and_invalid_inputs(self):
+        valid = ([[1.0, 1.0, 1.0, 1.0]], [0.0], [0.5], [[0.0, 0.0, 0.0]])
+        with self.assertRaises(ValueError):
+            blend_layer_surface([], *valid)
+        with self.assertRaises(ValueError):
+            blend_layer_surface([-1.0], *valid)
+        with self.assertRaises(ValueError):
+            blend_layer_surface([1.0, 1.0], *valid)
+        with self.assertRaises(ValueError):
+            blend_layer_surface([1.0], [[1.0, 1.0, 1.0]], [0.0], [0.5], [[0.0, 0.0, 0.0]])
+        with self.assertRaises(ValueError):
+            blend_layer_surface([1.0], [[math.nan, 1.0, 1.0, 1.0]], [0.0], [0.5], [[0.0, 0.0, 0.0]])
+
     def test_channel_selection_inversion_and_missing_height(self):
         self.assertEqual(select_channel((0.2, 0.6, 0.8, 1.0), 2), 0.8)
         self.assertAlmostEqual(select_channel((0.2, 0.6), 1, True), 0.4)
@@ -367,6 +484,50 @@ class MaterialMathTest(unittest.TestCase):
         self.assertEqual(terrain_control_map_weights(base, (0, 0, 0, 0), "TEXTURE_RGBA"),
                          [1.0, 0.0, 0.0, 0.0])
         self.assertEqual(terrain_control_map_weights(base, (0.25,) * 4, "VERTEX_MODULATE"), list(base))
+
+    def test_material_layer_weight_modes_normalization_and_fallbacks(self):
+        vertex = (0.75, 0.25)
+        texture = (0.0, 1.0, 0.0, 0.0)
+        self.assertEqual(
+            material_layer_weights(vertex, texture, "TEXTURE_RGBA", strength=0.5),
+            [0.375, 0.625],
+        )
+        self.assertEqual(
+            material_layer_weights(vertex, texture, "VERTEX_MULTIPLY", strength=0.5),
+            [0.375, 0.625],
+        )
+        overridden = material_layer_weights(
+            vertex,
+            texture,
+            "VERTEX_OVERRIDE",
+            strength=0.5,
+            override_mask=(0.5, 1.0, 1.0, 1.0),
+        )
+        np.testing.assert_allclose(overridden, (9.0 / 19.0, 10.0 / 19.0), atol=1e-12)
+        self.assertEqual(
+            material_layer_weights(vertex, texture, "VERTEX_MODULATE", strength=0.5),
+            [0.5, 0.5],
+        )
+        self.assertEqual(
+            material_layer_weights(
+                (0.0, 0.0), None, zero_sum_behavior="UNWEIGHTED"
+            ),
+            [0.5, 0.5],
+        )
+        self.assertEqual(
+            material_layer_weights(
+                (2.0, 1.0), None, normalization="CLAMP"
+            ),
+            [0.5, 0.5],
+        )
+        self.assertEqual(
+            material_layer_weights(
+                (0.25, 0.25, 0.5, 0.0),
+                (0.25, 0.25, 0.5),
+                "TEXTURE_RGB_IMPLICIT",
+            ),
+            [0.25, 0.25, 0.5, 0.0],
+        )
 
     def test_macro_color_modes_use_linearized_samples_and_layer_influence(self):
         colors = ((0.8, 0.2, 0.1), (0.1, 0.5, 0.4), (0.2, 0.3, 0.4), (0.9, 0.9, 0.9))

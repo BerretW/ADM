@@ -27,9 +27,11 @@ from .export_adm import (UNKNOWN_MESH_EXTENSIONS_PROPERTY, UNKNOWN_NODE_EXTENSIO
                          UNKNOWN_PRIMITIVE_ATTRIBUTE, UNKNOWN_PRIMITIVE_EXTENSIONS_PROPERTY,
                          UNSUPPORTED_EXTENSIONS_PROPERTY, rest_fingerprint)
 from .materials import (MATERIAL_HEIGHT_DATA, MATERIAL_HEIGHT_IMAGE, MATERIAL_HEIGHT_SAMPLER,
+                        MATERIAL_SYSTEM_DATA,
                         MATERIAL_UNKNOWN_SHADER, MATERIAL_UNKNOWN_SHADER_IMAGE,
                         UV_NAMES, apply_shader, build_material, has_profile_preview,
-                        import_shader_definitions, mark_gpu_source_clean, preserve_gpu_source)
+                        import_shader_definitions, mark_gpu_source_clean, preserve_gpu_source,
+                        refresh_shader_preview)
 from .props import SKELETON_PROFILES
 
 
@@ -336,6 +338,13 @@ class ModelImporter:
             if missing_image_uris:
                 mat["adm_incomplete_textures"] = sorted(set(missing_image_uris))
             apply_shader(mat, m, self.context.scene, resolve_image, resolve_normal_image)
+            if MATERIAL_SYSTEM_DATA in mat:
+                refresh_shader_preview(mat)
+                diagnostic = mat.get("_adm_material_system_preview_diagnostic")
+                if diagnostic:
+                    self.warn(
+                        f"MATERIAL_SYSTEM_PREVIEW_LIMITATION: material '{mat.name}': {diagnostic}"
+                    )
             shader = m.get("shader", {})
             key = (shader.get("id"), shader.get("version")) if isinstance(shader, dict) else (None, None)
             if mat.adm.shader == "CUSTOM" and isinstance(key[0], str) and key[0].startswith("adm.") \
@@ -374,7 +383,6 @@ class ModelImporter:
             self.materials.append(mat)
         self.plan_armatures()
         self.create_objects()
-        from .materials import refresh_shader_preview
         for mat in self.materials:
             if mat.adm.vertex_controls_enabled or mat.adm.displacement_authored:
                 refresh_shader_preview(mat)

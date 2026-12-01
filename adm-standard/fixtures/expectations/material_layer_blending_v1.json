@@ -1,0 +1,71 @@
+{
+  "extension": "ADM_material_system_v1.reference_math@1.0.0",
+  "cases": [
+    {
+      "name": "two-layer linear composition",
+      "weights": [0.25, 0.75],
+      "baseColors": [[1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 0.5]],
+      "metallic": [0.2, 0.8],
+      "roughness": [0.9, 0.3],
+      "emissive": [[1.0, 0.0, 0.0], [0.0, 2.0, 4.0]],
+      "expected": {
+        "base_color": [0.25, 0.0, 0.75, 0.625],
+        "metallic": 0.65,
+        "roughness": 0.45,
+        "emissive": [0.25, 1.5, 3.0]
+      }
+    },
+    {
+      "name": "four-layer composition",
+      "weights": [0.1, 0.2, 0.3, 0.4],
+      "baseColors": [
+        [0.0, 0.1, 0.2, 1.0],
+        [0.2, 0.3, 0.4, 0.8],
+        [0.4, 0.5, 0.6, 0.6],
+        [0.6, 0.7, 0.8, 0.4]
+      ],
+      "metallic": [0.0, 0.25, 0.5, 1.0],
+      "roughness": [1.0, 0.75, 0.5, 0.0],
+      "emissive": [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 2.0, 0.0],
+        [0.0, 0.0, 3.0]
+      ],
+      "expected": {
+        "base_color": [0.4, 0.5, 0.6, 0.6],
+        "metallic": 0.6,
+        "roughness": 0.4,
+        "emissive": [0.2, 0.6, 1.2]
+      }
+    },
+    {
+      "name": "zero-sum weights use the first stable layer",
+      "weights": [0.0, 0.0],
+      "baseColors": [[0.2, 0.4, 0.6, 0.8], [0.8, 0.6, 0.4, 0.2]],
+      "metallic": [0.1, 0.9],
+      "roughness": [0.2, 0.8],
+      "emissive": [[2.0, 4.0, 6.0], [8.0, 6.0, 4.0]],
+      "expected": {
+        "base_color": [0.2, 0.4, 0.6, 0.8],
+        "metallic": 0.1,
+        "roughness": 0.2,
+        "emissive": [2.0, 4.0, 6.0]
+      }
+    },
+    {
+      "name": "single layer preserves linear factors",
+      "weights": [3.0],
+      "baseColors": [[0.3, 0.4, 0.5, 0.6]],
+      "metallic": [0.7],
+      "roughness": [0.25],
+      "emissive": [[1.0, 2.0, 3.0]],
+      "expected": {
+        "base_color": [0.3, 0.4, 0.5, 0.6],
+        "metallic": 0.7,
+        "roughness": 0.25,
+        "emissive": [1.0, 2.0, 3.0]
+      }
+    }
+  ]
+}

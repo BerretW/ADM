@@ -4,30 +4,18 @@ import pathlib
 import sys
 
 root = pathlib.Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(root))
-from adm_blender.core import constants as K
-
-contracts = {
-    K.SHADER_CORE: "../ADM-1.0-SPEC.md#83-required-core-shader-and-reference-parameter-table",
-    K.SHADER_LAYERED: "../ADM-1.0-SPEC.md#84-standard-optional-layered-shader-adm-shader-layered-1",
-    (K.SHADER_CORE[0], K.SHADER_PROFILE_EDGE_WEAR): "ADM_shader_vertex_masks_v2_1.md",
-}
-contracts.update({key: "ADM_layered_height_profiles_v1.md" for key in K.SHADER_LAYERED_HEIGHT_COUNTS})
-contracts[(K.SHADER_TERRAIN_4[0], K.SHADER_PROFILE_LAYERED_HEIGHT_V3)] = (
-    "../extensions/ADM_terrain_layer_blend_softness_v1.md"
-)
-for key in K.OFFICIAL_SHADERS:
-    if key not in contracts:
-        contracts[key] = "ADM_shader_vertex_masks_v2.md" if key[1] == K.SHADER_PROFILE_V2 \
-            else f"{key[0]}.v1.md"
-
+source_path = root / "adm-standard" / "materials" / "registry.json"
+source = json.loads(source_path.read_text(encoding="utf-8"))
 shaders = []
-for sid, version in K.OFFICIAL_SHADERS:
-    key = (sid, version)
-    entry = {"id": sid, "version": version, "parameters": K.OFFICIAL_SHADERS[key],
-             "contract": contracts[key]}
-    if key in K.SHADER_PROFILE_CAPABILITIES:
-        entry["capability"] = K.SHADER_PROFILE_CAPABILITIES[key]
+for profile in source["legacyShaderProfiles"]:
+    entry = {
+        "id": profile["id"],
+        "version": profile["version"],
+        "parameters": profile["parameters"],
+        "contract": profile["contract"],
+    }
+    if "capability" in profile:
+        entry["capability"] = profile["capability"]
     shaders.append(entry)
 data = {"shaders": shaders}
 path = root / "adm-standard" / "shaders" / "registry.json"

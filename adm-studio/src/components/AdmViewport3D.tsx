@@ -16,6 +16,12 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { ParsedBvhData, evaluateBvhFrameWorldPose } from '../adm/bvhConverter';
 import { decodeAccessorFlat } from '../adm/container';
+import { sampleTrackValue } from '../adm/animationSampling';
+import {
+  decodeMaterialSystemAnimationValue,
+  MaterialSystemAnimationOverride,
+  MaterialSystemAnimationTarget,
+} from '../adm/materialSystemAnimation';
 import {
   EmissiveThemeId,
   IkRoomPositionPreset,
@@ -35,17 +41,21 @@ import {
 } from '../adm/ikTestRoom';
 import {
   OFFICIAL_SHADERS_MAP,
-  evalGlass,
   instanceDirtAmount,
 } from '../adm/shaders';
+import {
+  AdmPbrTextureMaps,
+  applyAdmPbrAlphaMode,
+  applyAdmPbrMaterialSystemAnimation,
+  applyAdmWaterUvAnimation,
+  buildAdmPbrMaterial,
+} from '../adm/pbrMaterial';
 import { DecodedTextureInfo, decodeAllAdmModelImages } from '../adm/textures';
 import {
   AdmAnimClip,
   AdmAnimDocument,
   AdmMaterial,
   AdmModelDocument,
-  AdmSampler,
-  AdmTextureRef,
   ParsedAdmContainer,
 } from '../adm/types';
 import {
@@ -74,17 +84,6 @@ export interface ViewportVisibilityState {
   showGrid: boolean;
   forceShaderFallback: boolean;
   activeLodIndex: number; // -1 = Auto / LOD 0, 0 = LOD 0, 1 = LOD 1, 2 = LOD 2
-}
-
-interface MaterialTextureMaps {
-  map: THREE.Texture | null;
-  roughnessMap: THREE.Texture | null;
-  metalnessMap: THREE.Texture | null;
-  normalMap: THREE.Texture | null;
-  normalScale: number;
-  aoMap: THREE.Texture | null;
-  aoMapIntensity: number;
-  emissiveMap: THREE.Texture | null;
 }
 
 export interface MaterialRuntimeOverride {
@@ -131,8 +130,6 @@ interface AdmViewport3DProps {
 // Reusable module-scope math objects to avoid GC in animation loop
 const _vec3A = new THREE.Vector3();
 const _vec3B = new THREE.Vector3();
-const _quatA = new THREE.Quaternion();
-const _quatB = new THREE.Quaternion();
 const _colorA = new THREE.Color();
 
 const isSoftwareGl = (() => {
@@ -146,55 +143,7 @@ const isSoftwareGl = (() => {
   return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
 })();
 
-function sampleTrackValue(
-  times: ArrayLike<number>,
-  values: ArrayLike<number>,
-  itemSize: number,
-  interpolation: string,
-  t: number,
-  isQuaternion = false
-): number[] {
-  const n = times.length;
-  if (n === 0) return [];
-  if (t <= times[0] || n === 1) {
-    return Array.from({ length: itemSize }, (_, i) => values[i]);
-  }
-  if (t >= times[n - 1]) {
-    const base = (n - 1) * itemSize;
-    return Array.from({ length: itemSize }, (_, i) => values[base + i]);
-  }
-
-  let k = 0;
-  for (let i = 0; i < n - 1; i++) {
-    if (t >= times[i] && t <= times[i + 1]) {
-      k = i;
-      break;
-    }
-  }
-
-  const t0 = times[k];
-  const t1 = times[k + 1];
-  const alpha = interpolation === 'STEP' || t1 <= t0 ? 0 : (t - t0) / (t1 - t0);
-  const b0 = k * itemSize;
-  const b1 = (k + 1) * itemSize;
-
-  if (isQuaternion && itemSize === 4) {
-    _quatA.set(values[b0], values[b0 + 1], values[b0 + 2], values[b0 + 3]);
-    _quatB.set(values[b1], values[b1 + 1], values[b1 + 3 - 1], values[b1 + 3]);
-    if (interpolation !== 'STEP') {
-      _quatA.slerp(_quatB, alpha);
-    }
-    return [_quatA.x, _quatA.y, _quatA.z, _quatA.w];
-  }
-
-  const out: number[] = [];
-  for (let i = 0; i < itemSize; i++) {
-    const v0 = values[b0 + i];
-    const v1 = values[b1 + i];
-    out.push(v0 + (v1 - v0) * alpha);
-  }
-  return out;
-}
+const materialSystemAnimationWarnings = new Set<string>();
 
 export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
   modelContainer,
@@ -399,7 +348,7 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
     }[];
     threeMaterials: THREE.MeshStandardMaterial[];
     admMaterials: AdmMaterial[];
-    materialTextureMaps: MaterialTextureMaps[];
+    materialTextureMaps: AdmPbrTextureMaps[];
     materialShaderUniforms: AdmMaterialShaderUniforms[];
     decodedImages: DecodedTextureInfo[];
     boneLines: { line: THREE.Line; parentIdx: number; childIdx: number; localTail?: THREE.Vector3 }[];
@@ -1464,6 +1413,10 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
         const animatedLayerFactors = new Map<number, number>();
         const animatedShaderParams = new Map<number, Record<string, any>>();
         const animatedPbrProps = new Map<number, Record<string, any>>();
+        const animatedMaterialSystemParams = new Map<
+          number,
+          MaterialSystemAnimationOverride[]
+        >();
 
         // Evaluate active animation clip channels
         if (clip && animDoc && st.animContainer) {
@@ -1636,6 +1589,56 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
                 prev[t.parameter] = sampled.length === 1 ? sampled[0] : sampled;
                 animatedPbrProps.set(matIdx, prev);
               }
+            } else if (t.kind === 'materialSystemParameter') {
+              try {
+                if (ch.path !== 'value') {
+                  throw new Error('material animation channels must target the value path');
+                }
+                if (!t.materialId) {
+                  throw new Error('material animation target is missing its material binding');
+                }
+                const matIdx = matAnimIdMap.get(t.materialId);
+                if (matIdx === undefined) {
+                  throw new Error(`material animation ID ${t.materialId} does not resolve`);
+                }
+                const materialSystem =
+                  docModel?.materials?.[matIdx]?.extensions?.ADM_material_system_v1;
+                if (!materialSystem) {
+                  throw new Error(`material ${t.materialId} has no material-system payload`);
+                }
+                if (!t.scope || !t.familyId || !t.familyVersion || !t.parameterId) {
+                  throw new Error('material animation target is missing stable identity fields');
+                }
+                const target: MaterialSystemAnimationTarget = {
+                  kind: 'materialSystemParameter',
+                  materialId: t.materialId,
+                  scope: t.scope,
+                  familyId: t.familyId,
+                  familyVersion: t.familyVersion,
+                  parameterId: t.parameterId,
+                  layerId: t.layerId,
+                  featureId: t.featureId,
+                  featureVersion: t.featureVersion,
+                  instanceId: t.instanceId,
+                };
+                const value = decodeMaterialSystemAnimationValue(
+                  materialSystem,
+                  target,
+                  sampled,
+                  sampler.interpolation || 'LINEAR'
+                );
+                const overrides = animatedMaterialSystemParams.get(matIdx) || [];
+                overrides.push({ target, value });
+                animatedMaterialSystemParams.set(matIdx, overrides);
+              } catch (error) {
+                const warningKey = `${t.materialId}:${ch.sampler}:${String(error)}`;
+                if (!materialSystemAnimationWarnings.has(warningKey)) {
+                  materialSystemAnimationWarnings.add(warningKey);
+                  console.error(
+                    `ADM Studio: material-system animation channel rejected: ${String(error)}`
+                  );
+                }
+              }
             }
           }
 
@@ -1788,34 +1791,32 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
           } else {
             threeMat.emissive.setRGB(emissive[0], emissive[1], emissive[2]);
           }
-          const hasEmissive =
-            Boolean(threeMat.emissiveMap) || emissive[0] > 0 || emissive[1] > 0 || emissive[2] > 0;
-          threeMat.opacity =
-            admMat.alphaMode === 'BLEND' && hasEmissive
-              ? Math.max(baseColor[3] ?? 1.0, 0.72)
-              : baseColor[3] ?? 1.0;
+          applyAdmPbrAlphaMode(threeMat, admMat, baseColor[3] ?? 1.0);
+          applyAdmPbrMaterialSystemAnimation(
+            threeMat,
+            admMat,
+            animatedMaterialSystemParams.get(idx),
+            texMaps ?? null,
+            st.visibility.showTextures && previewMode === 'OFF'
+          );
 
           if (!st.visibility.forceShaderFallback && official && previewMode === 'OFF') {
             if (official.kind === 'GLASS') {
-              const gTint = getParam('glass_tint', [0.8, 0.9, 1.0]);
-              const rTint = getParam('reflection_tint', [1.0, 1.0, 1.0]);
-              const transp = Number(getParam('transparency', 0.9));
-              const ior = Number(getParam('ior', 1.5));
-              const gEval = evalGlass(0.65, ior, transp, gTint, rTint);
-              threeMat.color.setRGB(gEval.color[0], gEval.color[1], gEval.color[2]);
               threeMat.transparent = true;
-              threeMat.opacity = gEval.alpha * (baseColor[3] ?? 1.0);
             } else if (official.kind === 'WATER') {
-              const wTint = getParam('water_tint', [0.05, 0.25, 0.35]);
-              const transp = Number(getParam('transparency', 0.8));
-              const ior = Number(getParam('ior', 1.333));
               const vel = getParam('uv_velocity', [0.0, 0.0]);
-              const wEval = evalGlass(0.65, ior, transp, wTint, [1.0, 1.0, 1.0]);
-              threeMat.color.setRGB(wEval.color[0], wEval.color[1], wEval.color[2]);
               threeMat.transparent = true;
-              threeMat.opacity = wEval.alpha;
-              if (threeMat.map && Array.isArray(vel) && vel.length >= 2) {
-                threeMat.map.offset.set((vel[0] * evalTime) % 1, (vel[1] * evalTime) % 1);
+              if (
+                Array.isArray(vel) &&
+                vel.length >= 2 &&
+                Number.isFinite(Number(vel[0])) &&
+                Number.isFinite(Number(vel[1]))
+              ) {
+                applyAdmWaterUvAnimation(
+                  threeMat,
+                  [Number(vel[0]), Number(vel[1])],
+                  evalTime
+                );
               }
             } else if (official.kind === 'INTERACTIVE') {
               // Evaluated per-pixel in viewportShader.ts (uShaderKind == 17)
@@ -1884,6 +1885,7 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
               wetnessOffset: wetOff,
               layerFactorOverride: override.layerFactor,
               animatedLayerFactor: animatedLayerFactors.get(idx),
+              materialSystemAnimationOverrides: animatedMaterialSystemParams.get(idx),
               interactiveRuntimeTexture: texMaps?.map || null,
               interactiveBindingTexCoord: admMat.baseColorTexture?.texCoord ?? 0,
               wearDirtHarness: st.wearDirtHarness,
@@ -2189,6 +2191,7 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
               doc: activeDoc,
               admMat,
               decodedImages: objs.decodedImages,
+              materialSystemAnimationOverrides: animatedMaterialSystemParams.get(ib.matIdx),
               getParam,
               showTextures: st.visibility.showTextures,
               forceShaderFallback: st.visibility.forceShaderFallback,
@@ -2555,110 +2558,24 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
     });
     objs.decodedImages = decodedImages;
 
-    const wrapToThree = (mode?: string): THREE.Wrapping => {
-      if (mode === 'CLAMP_TO_EDGE') return THREE.ClampToEdgeWrapping;
-      if (mode === 'MIRRORED_REPEAT') return THREE.MirroredRepeatWrapping;
-      return THREE.RepeatWrapping;
-    };
-
-    const resolveTextureSlot = (
-      ref: AdmTextureRef | undefined,
-      colorSpace: THREE.ColorSpace
-    ): THREE.Texture | null => {
-      if (!ref || typeof ref.index !== 'number') return null;
-      const texDef = doc.textures?.[ref.index];
-      if (!texDef) return null;
-      // Match adm_blender/blender/import_adm.py::resolve_texture: prefer lossless fallbackSource when available
-      let imgInfo =
-        texDef.fallbackSource !== undefined && decodedImages[texDef.fallbackSource]?.previewUrl
-          ? decodedImages[texDef.fallbackSource]
-          : decodedImages[texDef.source];
-      if ((!imgInfo || !imgInfo.previewUrl) && texDef.fallbackSource !== undefined) {
-        imgInfo = decodedImages[texDef.fallbackSource] || imgInfo;
-      }
-      if (!imgInfo || !imgInfo.threeTexture) return null;
-
-      const sampler: AdmSampler =
-        (texDef.sampler !== undefined ? doc.samplers?.[texDef.sampler] : undefined) || {};
-      const tex = imgInfo.threeTexture.clone();
-      tex.image = imgInfo.threeTexture.image;
-      // ADM 1.0 (like glTF 2.0) uses top-left UV origin (0, 0), so flipY must be false
-      tex.flipY = false;
-      tex.colorSpace = colorSpace;
-      tex.wrapS = wrapToThree(sampler.wrapS);
-      tex.wrapT = wrapToThree(sampler.wrapT);
-      tex.magFilter = sampler.magFilter === 'NEAREST' ? THREE.NearestFilter : THREE.LinearFilter;
-      tex.minFilter = sampler.minFilter === 'NEAREST' ? THREE.NearestFilter : THREE.LinearFilter;
-      tex.channel = ref.texCoord === 1 ? 1 : 0;
-      if (
-        tex.image &&
-        (!(typeof HTMLImageElement !== 'undefined' && tex.image instanceof HTMLImageElement) ||
-          (tex.image.complete && tex.image.naturalWidth > 0))
-      ) {
-        tex.needsUpdate = true;
-      }
-      if (imgInfo.clonedTextures) {
-        imgInfo.clonedTextures.push(tex);
-      }
-      return tex;
-    };
-
     // Build Materials & bind all 5 ADM PBR Texture Slots + Per-Pixel ADM GLSL Shader
     const admMats = Array.isArray(doc.materials) && doc.materials.length > 0 ? doc.materials : [{}];
     objs.admMaterials = admMats;
     objs.materialTextureMaps = [];
     objs.materialShaderUniforms = [];
     objs.threeMaterials = admMats.map((m) => {
-      const isUnauthoredEmptyMat = Object.keys(m).length === 0;
-      const base =
-        m.baseColorFactor || (isUnauthoredEmptyMat ? [0.75, 0.78, 0.82, 1.0] : [1.0, 1.0, 1.0, 1.0]);
-      const em = m.emissiveFactor || [0, 0, 0];
-
-      const map = resolveTextureSlot(m.baseColorTexture, THREE.SRGBColorSpace);
-      // ADM §8: metallicRoughnessTexture has G = roughness, B = metallic (same as glTF/Three.js!)
-      const mrTex = resolveTextureSlot(m.metallicRoughnessTexture, THREE.NoColorSpace);
-      const normalMap = resolveTextureSlot(m.normalTexture, THREE.NoColorSpace);
-      const normalScale = m.normalTexture?.scale ?? 1.0;
-      const aoMap = resolveTextureSlot(m.occlusionTexture, THREE.NoColorSpace);
-      const aoMapIntensity = m.occlusionTexture?.strength ?? 1.0;
-      const emissiveMap = resolveTextureSlot(m.emissiveTexture, THREE.SRGBColorSpace);
-
-      const texMaps: MaterialTextureMaps = {
-        map,
-        roughnessMap: mrTex,
-        metalnessMap: mrTex,
-        normalMap,
-        normalScale,
-        aoMap,
-        aoMapIntensity,
-        emissiveMap,
-      };
-      objs.materialTextureMaps.push(texMaps);
-
-      const showTex = stateRef.current.visibility.showTextures;
-      const mat = new THREE.MeshStandardMaterial({
-        color: new THREE.Color(base[0], base[1], base[2]),
-        metalness: m.metallicFactor ?? (isUnauthoredEmptyMat ? 0.35 : 0.0),
-        roughness: m.roughnessFactor ?? (isUnauthoredEmptyMat ? 0.55 : 0.8),
-        emissive: new THREE.Color(em[0], em[1], em[2]),
-        emissiveIntensity: 1.0,
-        map: showTex ? map : null,
-        roughnessMap: showTex ? mrTex : null,
-        metalnessMap: showTex ? mrTex : null,
-        normalMap: showTex ? normalMap : null,
-        normalScale: new THREE.Vector2(normalScale, normalScale),
-        aoMap: showTex ? aoMap : null,
-        aoMapIntensity,
-        emissiveMap: showTex ? emissiveMap : null,
-        transparent: m.alphaMode === 'BLEND',
-        alphaTest: m.alphaMode === 'MASK' ? m.alphaCutoff ?? 0.5 : 0,
-        side: THREE.DoubleSide,
-      });
+      const { material, textureMaps } = buildAdmPbrMaterial(
+        m,
+        doc,
+        decodedImages,
+        stateRef.current.visibility.showTextures
+      );
+      objs.materialTextureMaps.push(textureMaps);
 
       const shaderUniforms = createAdmMaterialShaderUniforms();
-      attachAdmShaderToMaterial(mat, shaderUniforms);
+      attachAdmShaderToMaterial(material, shaderUniforms, m);
       objs.materialShaderUniforms.push(shaderUniforms);
-      return mat;
+      return material;
     });
 
     // Identify joint indices for THREE.Bone creation when skins are present
@@ -2836,7 +2753,9 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
         if (prim.attributes.TANGENT !== undefined) {
           const tanDecoded = decodeAccessorFlat(doc, modelContainer.chunks, prim.attributes.TANGENT);
           if (tanDecoded) {
-            geometry.setAttribute('tangent', new THREE.BufferAttribute(new Float32Array(tanDecoded.array), 4));
+            const tangent = new THREE.BufferAttribute(new Float32Array(tanDecoded.array), 4);
+            geometry.setAttribute('tangent', tangent);
+            geometry.setAttribute('aAdmFiberTangent', tangent);
           }
         }
 
@@ -3030,7 +2949,11 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
         if (matchedIntSurf) {
           const clonedMat = mat.clone();
           const clonedUniforms = createAdmMaterialShaderUniforms();
-          attachAdmShaderToMaterial(clonedMat, clonedUniforms);
+          attachAdmShaderToMaterial(
+            clonedMat,
+            clonedUniforms,
+            admMats[prim.material ?? 0] || admMats[0]
+          );
           const rtCanvas = document.createElement('canvas');
           rtCanvas.width = 256;
           rtCanvas.height = 256;

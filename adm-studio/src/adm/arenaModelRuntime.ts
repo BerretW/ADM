@@ -10,14 +10,13 @@ import {
   updateWorldColliderFromNode,
 } from './arenaCollision';
 import { DecodedTextureInfo, decodeAllAdmModelImages } from './textures';
+import { buildAdmPbrMaterial } from './pbrMaterial';
 import { OFFICIAL_SHADERS_MAP } from './shaders';
 import {
   AdmAnimClip,
   AdmAnimDocument,
   AdmMaterial,
   AdmModelDocument,
-  AdmSampler,
-  AdmTextureRef,
   ParsedAdmContainer,
 } from './types';
 import {
@@ -401,50 +400,6 @@ export async function instantiateArenaAdmModel(
         onOwnAsyncImageLoaded?.();
       });
 
-  const wrapToThree = (mode?: string): THREE.Wrapping => {
-    if (mode === 'CLAMP_TO_EDGE') return THREE.ClampToEdgeWrapping;
-    if (mode === 'MIRRORED_REPEAT') return THREE.MirroredRepeatWrapping;
-    return THREE.RepeatWrapping;
-  };
-
-  const resolveTextureSlot = (
-    ref: AdmTextureRef | undefined,
-    colorSpace: THREE.ColorSpace
-  ): THREE.Texture | null => {
-    if (!ref || typeof ref.index !== 'number') return null;
-    const texDef = doc.textures?.[ref.index];
-    if (!texDef) return null;
-    let imgInfo =
-      texDef.fallbackSource !== undefined && decodedImages[texDef.fallbackSource]?.previewUrl
-        ? decodedImages[texDef.fallbackSource]
-        : decodedImages[texDef.source];
-    if ((!imgInfo || !imgInfo.previewUrl) && texDef.fallbackSource !== undefined) {
-      imgInfo = decodedImages[texDef.fallbackSource] || imgInfo;
-    }
-    if (!imgInfo || !imgInfo.threeTexture) return null;
-
-    const sampler: AdmSampler =
-      (texDef.sampler !== undefined ? doc.samplers?.[texDef.sampler] : undefined) || {};
-    const tex = imgInfo.threeTexture.clone();
-    tex.image = imgInfo.threeTexture.image;
-    tex.flipY = false;
-    tex.colorSpace = colorSpace;
-    tex.wrapS = wrapToThree(sampler.wrapS);
-    tex.wrapT = wrapToThree(sampler.wrapT);
-    tex.magFilter = sampler.magFilter === 'NEAREST' ? THREE.NearestFilter : THREE.LinearFilter;
-    tex.minFilter = sampler.minFilter === 'NEAREST' ? THREE.NearestFilter : THREE.LinearFilter;
-    tex.channel = ref.texCoord === 1 ? 1 : 0;
-    if (
-      tex.image &&
-      (!(typeof HTMLImageElement !== 'undefined' && tex.image instanceof HTMLImageElement) ||
-        (tex.image.complete && tex.image.naturalWidth > 0))
-    ) {
-      tex.needsUpdate = true;
-    }
-    imgInfo.clonedTextures?.push(tex);
-    return tex;
-  };
-
   const admMats: AdmMaterial[] =
     Array.isArray(doc.materials) && doc.materials.length > 0 ? doc.materials : [{}];
   const shaderUniformsList: AdmMaterialShaderUniforms[] = [];
@@ -452,44 +407,19 @@ export async function instantiateArenaAdmModel(
   const hasColor0ByMatIdx: boolean[] = new Array(admMats.length).fill(false);
 
   const materials: THREE.MeshStandardMaterial[] = admMats.map((m) => {
-    const isUnauthored = Object.keys(m).length === 0;
-    const base =
-      m.baseColorFactor || (isUnauthored ? [0.75, 0.78, 0.82, 1.0] : [1.0, 1.0, 1.0, 1.0]);
-    const em = m.emissiveFactor || [0, 0, 0];
-
-    const map = resolveTextureSlot(m.baseColorTexture, THREE.SRGBColorSpace);
-    const mrTex = resolveTextureSlot(m.metallicRoughnessTexture, THREE.NoColorSpace);
-    const normalMap = resolveTextureSlot(m.normalTexture, THREE.NoColorSpace);
-    const normalScale = m.normalTexture?.scale ?? 1.0;
-    const aoMap = resolveTextureSlot(m.occlusionTexture, THREE.NoColorSpace);
-    const aoMapIntensity = m.occlusionTexture?.strength ?? 1.0;
-    const emissiveMap = resolveTextureSlot(m.emissiveTexture, THREE.SRGBColorSpace);
-
-    materialBaseMaps.push({ map, mrTex, normalMap, aoMap, emissiveMap });
-
-    const mat = new THREE.MeshStandardMaterial({
-      color: new THREE.Color(base[0], base[1], base[2]),
-      metalness: m.metallicFactor ?? (isUnauthored ? 0.35 : 0.0),
-      roughness: m.roughnessFactor ?? (isUnauthored ? 0.55 : 0.8),
-      emissive: new THREE.Color(em[0], em[1], em[2]),
-      emissiveIntensity: 1.0,
-      map,
-      roughnessMap: mrTex,
-      metalnessMap: mrTex,
-      normalMap,
-      normalScale: new THREE.Vector2(normalScale, normalScale),
-      aoMap,
-      aoMapIntensity,
-      emissiveMap,
-      transparent: m.alphaMode === 'BLEND',
-      alphaTest: m.alphaMode === 'MASK' ? m.alphaCutoff ?? 0.5 : 0,
-      side: THREE.DoubleSide,
+    const { material, textureMaps } = buildAdmPbrMaterial(m, doc, decodedImages);
+    materialBaseMaps.push({
+      map: textureMaps.map,
+      mrTex: textureMaps.roughnessMap,
+      normalMap: textureMaps.normalMap,
+      aoMap: textureMaps.aoMap,
+      emissiveMap: textureMaps.emissiveMap,
     });
 
     const su = createAdmMaterialShaderUniforms();
-    attachAdmShaderToMaterial(mat, su);
+    attachAdmShaderToMaterial(material, su, m);
     shaderUniformsList.push(su);
-    return mat;
+    return material;
   });
 
   const allSkinJoints = new Set<number>();

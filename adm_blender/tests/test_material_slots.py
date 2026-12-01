@@ -208,8 +208,9 @@ def main(tmp):
     print("== remove slots")
     bsdf = M.principled_of(mat)
     mr = M.slot_texture_node(mat, "METALLIC_ROUGHNESS")
+    mr_name = mr.name
     check(bpy.ops.adm.material_texture_clear(slot="METALLIC_ROUGHNESS") == {"FINISHED"}, "clear metallic-roughness")
-    check(mr.name not in [n.name for n in mat.node_tree.nodes] and
+    check(mr_name not in [n.name for n in mat.node_tree.nodes] and
           not any(n.type == "SEPARATE_COLOR" for n in mat.node_tree.nodes), "MR texture and separate node removed")
     check(not bsdf.inputs["Roughness"].is_linked and abs(bsdf.inputs["Roughness"].default_value - 1.0) < 1e-6,
           "roughness keeps factor 1.0")

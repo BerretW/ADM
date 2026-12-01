@@ -422,15 +422,35 @@ class AnimImporter:
 
     # ----------------------------------------------------------------------------------------------
     # ----------------------------------------------------------------------------------------------
-    def _material_targets(self, mat, tgt, ncomp, clip_id):
+    def _material_targets(self, mat, tgt, ncomp, clip_id, optional=False):
         """Write targets for a material channel, or None (with a warning) when the binding is impossible."""
-        p = tgt["parameter"]
+        p = tgt.get("parameter", tgt.get("parameterId", ""))
         if tgt["kind"] == "pbrParameter":
             targets = mat_anim.pbr_write_targets(mat, p)
             if not targets:
                 self.warn(f"clip '{clip_id}': material '{mat.name}' cannot express PBR parameter '{p}' "
                           f"(needs a Principled BSDF{' with a Normal Map node' if p == 'normalScale' else ''}); skipped")
             return targets
+        if tgt["kind"] == "materialSystemParameter":
+            try:
+                entry, definition = mat_anim.ensure_material_system_animation_value(mat, tgt)
+                accessor, _discrete = mat_anim.material_system_animation_accessor(definition)
+            except (TypeError, ValueError, KeyError) as exc:
+                message = (f"clip '{clip_id}': material '{mat.name}' cannot bind material-system parameter "
+                           f"'{tgt.get('parameterId', '')}': {exc}; skipped")
+                if not optional:
+                    raise ImportError_(message) from exc
+                self.warn(message)
+                return None
+            expected_components = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4}[accessor]
+            if ncomp != expected_components:
+                self.warn(f"clip '{clip_id}': material-system parameter '{p}' needs {expected_components} "
+                          f"components, channel has {ncomp}; skipped")
+                return None
+            path = f'adm.material_system_animation_values["{entry.name}"].'
+            field = "value_f" if accessor == "SCALAR" else "value_vec"
+            return [("MATERIAL", path + field, index, index, 1.0)
+                    for index in range(expected_components)]
         key = (tgt["shaderId"], tgt["shaderVersion"])
         if mat.adm.shader_key() != key:
             sk = mat.adm.shader_key()
@@ -674,18 +694,26 @@ class AnimImporter:
                     fc = fcurve(cb, f'key_blocks["{bpy.utils.escape_identifier(kb_name)}"].value', 0, "Shape Keys")
                     _fill(fc, f0 + t * fps, v[:, 0] * scale, None if tin is None else tin[:, 0] * scale,
                           None if tout is None else tout[:, 0] * scale, interp, fps)
-            elif kind in ("pbrParameter", "shaderParameter"):
+            elif kind in ("pbrParameter", "shaderParameter", "materialSystemParameter"):
                 mat = self.materials.get(tgt["materialId"])
                 if mat is None:
+                    if kind == "materialSystemParameter" and not ch.get("optional"):
+                        raise ImportError_(f"clip '{clip['id']}': no material with animationId "
+                                           f"{tgt['materialId']!r}")
+                    if kind == "materialSystemParameter" and ch.get("optional"):
+                        self.warn(f"clip '{clip['id']}': optional material-system target "
+                                  f"{tgt['materialId']!r} is absent")
                     if not ch.get("optional"):
                         missing.append(f"material {tgt['materialId']!r}")
                     continue
-                targets = self._material_targets(mat, tgt, v.shape[1], clip["id"])
+                targets = self._material_targets(
+                    mat, tgt, v.shape[1], clip["id"], optional=ch.get("optional", False))
                 if targets is None:
                     continue
                 frames = f0 + t * fps
                 for id_kind, dpath, idx, comp, scale in targets:
-                    fc = fcurve(mat_cb(mat, id_kind), dpath, idx, "ADM " + tgt["parameter"])
+                    parameter_name = tgt.get("parameter", tgt.get("parameterId", ""))
+                    fc = fcurve(mat_cb(mat, id_kind), dpath, idx, "ADM " + parameter_name)
                     _fill(fc, frames, v[:, comp] * scale, None if tin is None else tin[:, comp] * scale,
                           None if tout is None else tout[:, comp] * scale, interp, fps)
             elif kind == "component":

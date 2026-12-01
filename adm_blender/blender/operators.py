@@ -2570,6 +2570,54 @@ class ADM_OT_material_key_param(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class ADM_OT_material_key_system_param(bpy.types.Operator):
+    """Insert a representable ADM_ANIM key for a material-system parameter"""
+    bl_idname = "adm.material_key_system_param"
+    bl_label = "Key Material-System Parameter"
+    bl_options = {"REGISTER", "UNDO"}
+
+    target_json: StringProperty(options={"HIDDEN"})
+
+    @classmethod
+    def poll(cls, context):
+        return _active_material(context) is not None
+
+    def execute(self, context):
+        mat = _active_material(context)
+        try:
+            from . import material_anim as mat_anim
+            target = json.loads(self.target_json)
+            entry, definition = mat_anim.ensure_material_system_animation_value(mat, target)
+            accessor, discrete = mat_anim.material_system_animation_accessor(definition)
+        except (TypeError, ValueError, KeyError, json.JSONDecodeError) as exc:
+            self.report({"ERROR"}, f"Cannot key material-system parameter: {exc}")
+            return {"CANCELLED"}
+
+        field = "value_f" if accessor == "SCALAR" else "value_vec"
+        path = f'adm.material_system_animation_values["{entry.name}"].{field}'
+        component_indices = range(1 if accessor == "SCALAR" else int(accessor[-1]))
+        frame = context.scene.frame_current
+        for index in component_indices:
+            options = {"index": index} if accessor != "SCALAR" else {}
+            if not mat.keyframe_insert(data_path=path, frame=frame, **options):
+                self.report({"ERROR"}, f"Could not key material-system parameter '{target['parameterId']}'")
+                return {"CANCELLED"}
+
+        animation_data = mat.animation_data
+        action = animation_data.action if animation_data else None
+        slot = animation_data.action_slot if animation_data and action else None
+        if action is not None and slot is not None:
+            from bpy_extras import anim_utils
+            channelbag = anim_utils.action_get_channelbag_for_slot(action, slot)
+            if channelbag is not None:
+                interpolation = "CONSTANT" if discrete else "LINEAR"
+                for curve in channelbag.fcurves:
+                    if curve.data_path == path and curve.array_index in component_indices:
+                        for point in curve.keyframe_points:
+                            point.interpolation = interpolation
+        return {"FINISHED"}
+
+
 class ADM_OT_material_set_map_factor(bpy.types.Operator):
     """Set a scalar map's factor to one so the map has its full effect"""
     bl_idname = "adm.material_set_map_factor"
@@ -2734,7 +2782,8 @@ CLASSES = (
     ADM_OT_material_texture_clear, ADM_OT_material_texture_adopt,
     ADM_OT_material_texture_uv,
     ADM_OT_material_texture_alpha,
-    ADM_OT_material_link_clip, ADM_OT_material_key_param, ADM_OT_material_set_map_factor,
+    ADM_OT_material_link_clip, ADM_OT_material_key_param, ADM_OT_material_key_system_param,
+    ADM_OT_material_set_map_factor,
     ADM_OT_material_distance_lod_band_add, ADM_OT_material_distance_lod_band_remove,
     ADM_OT_create_terrain_heightmap, ADM_OT_terrain_preview_fixed_grid,
     ADM_OT_terrain_apply_tiling, ADM_OT_terrain_sync_borders,

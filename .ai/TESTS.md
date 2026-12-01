@@ -1,262 +1,635 @@
 # Mission verification record
 
-Record exact commands, environment, outcomes, skips and artifact paths. A skip
-is not evidence that a requirement passed.
+Record exact commands, environment, outcomes, skips, and evidence paths. A
+skipped test does not verify a requirement.
 
-## Baseline and environment
-- Intake checkout: Windows, `main`, `1f5c7638bd014bbe7d24e347d5600fdcdedffe46`.
-- The prior `.ai/FINAL_REPORT.md` records historical checks for Blender 5.2.3
-  and World Tile with VTK 9.7.2; those checks precede this mission and do not
-  establish current mission conformance.
-- Current branch subsequently received mission setup commit
-  `b39da3da5d766c081f8dc84873fe25a7b0685e35`; no source-code changes were
-  present in that commit.
-- Python 3.14.7 and Blender 5.2.3 LTS are available. World Tile declared
-  dependencies except `tifffile` were importable at intake.
-- `.\build.bat -CheckOnly`: **PASS**, 35 steps, 2,150 cases passed, 0 failed,
-  10 skipped because optional external files, permissions, or a binding target
-  were unavailable. Report: `dist/check-report-1.24.45.txt`; QA JSON:
-  `dist/qa-report-1.24.45.json`. The build did not bump versions or package.
-- The check-only matrix does not cover World Tile; its baseline remains
-  separate.
-- From `appartus_world_tile`, with its absolute path in `PYTHONPATH`,
-  `python -m unittest discover -s tests`: **131 passed**, 0 failed, 0 skipped
-  (108.461 s). `tifffile` was installed because two test errors exercised its
-  declared project dependency. One existing PyVista `extract_surface`
-  future-warning was emitted. Initial run without `tifffile` and `PYTHONPATH`
-  failed (4 errors, 1 failure); this is diagnostic context, not the final
-  baseline result.
+## Intake baseline
+- Repository: Windows, branch `main`, commit
+  `4828a6f22b8ef62da1baa38a21d177caf265e793`.
+- Python: 3.14.7, as reported by the running build matrix.
+- Add-on manifest version: 1.24.48.
+- `.\build.bat -CheckOnly`: **PASS**, 43 steps, 2,361 passed cases, 0
+  failures, 10 skips. Packaging was skipped and the add-on version remained
+  1.24.48. Report: `dist/check-report-1.24.48.txt`.
+- From `appartus_world_tile`, with the app directory in `PYTHONPATH`,
+  `python -m pytest tests -q`: **PASS**, 266 passed, 5 existing PyVista
+  future warnings, 244.05 s. The process exited successfully; Python emitted
+  an ignored PyVista deallocator traceback during interpreter shutdown.
+- ADM Studio baseline: **PASS** for `npm run lint`, `npm test` (35 tests),
+  `npm run test:renderer` (5 tests), `npm run test:interop` (15 tests), and
+  `npm run build`. Vite reported existing configuration and large-chunk
+  warnings.
+- After making the ADM Studio validation-panel counts derive from its shader
+  registry: `npm run lint`, `npm test` (35 passed), and `npm run build` all
+  **PASS**. The build retains the existing Vite configuration and large-chunk
+  warnings.
+- Feature-matrix version inventory: **PASS**, a direct comparison confirmed
+  all 48 `(shader ID, version)` pairs across 22 IDs match the generated JSON
+  registry.
+- ADM Studio mirror parity: **PASS**, all 48 TypeScript `(shader ID, version)`
+  entries exactly match the generated JSON registry.
+- After adding a test for Studio profile/version and machine-readable parameter
+  parity (excluding descriptions) and contract references: `npm test`
+  **PASS**, 35 tests; `npm run lint` **PASS**; `npm run build` **PASS**. The
+  test compares every parameter field except descriptions, plus profile
+  contracts, with the generated registry. Vite emitted its existing
+  config-loader and large-chunk warnings.
+- No material-system implementation changes have been made; these remain
+  baseline runs, with the separate ADM Studio profile-count copy correction
+  verified above.
 
-## New mission runs
+## Required mission tests
+- Full per-family and per-feature lit-render-difference tests: not
+  implemented. Blender Cycles socket-sensitivity checks cover selected
+  family parameters but do not establish lit-render conformance.
+- Blender/Studio/World Tile cross-implementation comparisons: not implemented.
+- Material Laboratory: not implemented.
+- Vulkan resource and performance measurements: not implemented.
 
-| Date | Command / artifact | Environment | Result | Notes |
-|---|---|---|---|---|
-| 2026-11-27 | Rebuild `reference_project/advanced_reference.awtp` to a temporary output; run strict and approximate export | Windows, Python 3.14.7 | **PASS** | Rebuilt geometry reports 54 conflicts in `x000_y001` (18 per LOD). Strict mode rejects before writing tile files. Approximate mode affects 100 vertex instances; mean total-variation error is 1.243%, maximum 3.922%. Decoded weights at matching world positions across all tiles and LODs stay within 1% total-variation error. The checked-in prebuilt PLYs do not reproduce the current AWTP rules and are not valid conflict evidence. |
-| 2026-11-27 | `python -m unittest tests.test_export.ExportTest.test_reference_project_palette_conflicts_and_measured_reduction` | From `appartus_world_tile`, app path in `PYTHONPATH` | **PASS**, 1 test (5.087 s) | Exercises rebuild, strict preflight, approximate metrics, and cross-tile/LOD decoded weights. |
-| 2026-11-27 | `python -m unittest discover -s tests` | From `appartus_world_tile`, app path in `PYTHONPATH`; Python 3.14.7 | **PASS**, 135 tests (115.481 s) | Covers stable surface IDs, preset/project migration, conflict details and the rebuilt reference. Render regressions cover two/four/five surfaces, height blending, POM, slot permutations, mixed LOD, curved irregular tiles and disjoint biomes. One existing PyVista `extract_surface` future warning. |
-| 2026-11-27 | Blender `test_material_height_blender.py` | Blender 5.2.3 LTS, headless | **PASS** | Includes optional terrain surface identity preservation through import, export, save and reload. |
-| 2026-11-27 | `python -m unittest adm_blender.tests.test_draft4` | Python 3.14.7 | **PASS**, 33 tests; 1 skipped | Includes terrain surface extension validation and scope checks. |
-| 2026-11-27 | Focused World Tile identity/export tests | From `appartus_world_tile`, app path in `PYTHONPATH` | **PASS**, 3 tests | Rechecked surface-ID stability and UTF-8 byte limit, legacy project migration, and ADM material-slot identity export after the final ID validation edit. |
-| 2026-11-27 | Rebuilt-reference conflict diagnostics | From `appartus_world_tile`, app path in `PYTHONPATH` | **PASS**, 1 test | Rechecked strict preflight details and the deterministic, bounded 20-triangle sample after parallel aggregation. |
-| 2026-11-27 | One-off palette strategy experiment | Windows, Python 3.14.7; rebuilt `reference_project/advanced_reference.awtp` | **MEASURED** | Compared face-mask packing with spatial regions binned at 4/8/16 m. Current: 9 material palettes, 1.243% mean and 3.922% max affected-vertex error. Region: 27/26/22 palettes, about 2.21% mean and 9.80% max; all retained dominant surfaces on this fixture. Region variants were not rendered and are not shipped. |
-| 2026-11-27 | `C:\Python314\python.exe -m pytest -q appartus_world_tile\tests\test_terrain_wizard.py::TerrainWizardTest::test_over_four_surface_approximation_preserves_rendered_shared_edge` | Windows, Python 3.14.7; World Tile path in `PYTHONPATH` | **PASS**, 1 test (1.98 s) | Renders adjacent conflicting five-surface palettes with height blending and POM. Seam-consistent weights keep the measured median shared-edge jump at or below 10; reversing each primitive's local slot order keeps pixels within 3 intensity levels. Disabling POM changes more than 100 pixel components by over 5 levels. |
-| 2026-11-27 | `python -m unittest adm_blender.tests.test_draft4` | Python 3.14.7 | **PASS**, 36 tests; 1 skipped | Covers the physical type registry, built-in/custom IDs, subtype/tag constraints, extension declaration, bounded descriptions and unknown-type fallback. |
-| 2026-11-27 | `python -m unittest adm_blender.tests.test_draft4` | Python 3.14.7 | **PASS**, 37 tests; 1 skipped | Adds reference-query coverage for per-triangle override, collider default fallback, and out-of-range triangle handling. |
-| 2026-11-27 | `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_material_height_blender.py' 240` | Windows, Blender 5.2.3 LTS | **PASS** | Verifies known and custom unknown physical type/subtype/tag metadata through ADM import/export and Blender save/reload; rejects a non-array tag value. Blender reported existing dependency-cycle warnings and a `Material.use_nodes` deprecation warning. |
-| 2026-11-27 | `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_workflow.py' 240` | Windows, Blender 5.2.3 LTS | **PASS** | Verifies collider-level physical material defaults and stable per-triangle IDs through triangulation, export, import and re-export. Existing Blender dependency-cycle and `Material.use_nodes` warnings remain. |
-| 2026-11-27 | `.\build.bat -CheckOnly` | Windows, Blender 5.2.3 LTS | **PASS**, 35 steps; 2,154 cases; 0 failed; 10 skipped | Includes ADM validator tests and Blender workflow/material-height tests. Reports: `dist/check-report-1.24.45.txt`, `dist/qa-report-1.24.45.json`, and `dist/qa-report-1.24.45.md`. Check-only left the version unchanged and skipped packaging. |
-| 2026-11-27 | `.\build.bat -CheckOnly` | Windows, Blender 5.2.3 LTS | **PASS**, 35 steps; 2,165 cases; 2,155 passed; 10 skipped; 0 failed | Includes the physical query tests and Blender integration checks. Reports: `dist/check-report-1.24.45.txt`, `dist/qa-report-1.24.45.json`, and `dist/qa-report-1.24.45.md`. Check-only left the version unchanged and skipped packaging. |
-| 2026-11-27 | `.\build.bat -CheckOnly` | Windows, Blender 5.2.3 LTS | **PASS**, 35 steps; 2,151 cases; 0 failed; 10 skipped | Report: `dist/check-report-1.24.45.txt`; QA JSON: `dist/qa-report-1.24.45.json`. Skips include unavailable external assets, symlink permissions, and a binding test without a compatible target. Check-only left the version unchanged and did not package. |
-| 2026-11-27 | `git diff --check` | Windows | **PASS** | No whitespace errors. |
-| 2026-11-27 | `python -m unittest discover -s tests -p 'test_pipeline.py'` | From `appartus_world_tile`; Python 3.14.7 | **PASS**, 22 tests | Covers independent collision error bounds, per-tile triangle caps, render LOD invariance, shared horizontal/vertical boundary vertices, invalid limits, and v2 manifest loading. |
-| 2026-11-27 | `python -m unittest discover -s tests -p 'test_export.py'` | From `appartus_world_tile`; Python 3.14.7 | **PASS**, 42 tests | Validates separate ADM MESH collider export, collider mesh accessors, collision fingerprint inclusion, malicious path rejection, and incomplete collision-record rejection. |
-| 2026-11-27 | `python -m unittest discover -s tests -p 'test_terrain_wizard.py'` | From `appartus_world_tile`, app path in `PYTHONPATH`; Python 3.14.7 | **PASS**, 59 tests | Verifies AWTP v9 collision controls persist and restore. One existing PyVista future warning. Without `PYTHONPATH`, one subprocess import test fails from repository-root cwd; the exact rerun with the app path passes. |
-| 2026-11-27 | `python -m awt build --help` | From `appartus_world_tile` | **PASS** | Confirms `--collision-error` and `--collision-max-triangles` are exposed. |
-| 2026-11-27 | `git diff --check` | Windows | **PASS** | Final check after collision implementation and mission-record updates. |
-| 2026-11-27 | `python -m pytest appartus_world_tile\tests\test_export.py appartus_world_tile\tests\test_pipeline.py appartus_world_tile\tests\test_terrain_setup.py appartus_world_tile\tests\test_terrain_wizard.py -q` | Windows, Python 3.14.7; World Tile path in `PYTHONPATH` | **PASS**, 136 tests | Covers AWTP v10 physical materials/paint, preset persistence, independent collision export, tile-local physical invalidation, GUI painting and the physical-material dialog. Five existing PyVista future warnings. |
-| 2026-11-27 | `python -m unittest adm_blender.tests.test_draft4 -q` | Windows, Python 3.14.7 | **PASS**, 37 tests; 1 skipped | Physical registry, reference queries and ADM validation. |
-| 2026-11-27 | `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_workflow.py' 240` | Windows, Blender 5.2.3 LTS | **PASS** | Rechecks existing collider defaults and per-triangle assignment round trips after exporter grouping changes. Existing Blender dependency-cycle and `Material.use_nodes` deprecation warnings remain. |
-| 2026-11-27 | Generate a temporary painted World Tile ADM with system Python; run `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_world_tile_collision_blender.py' 240` | Windows, Python 3.14.7 and Blender 5.2.3 LTS | **PASS** | Assigned and unassigned collision faces survive import, `.blend` save/reload and ADM re-export; stable physical IDs and material references are preserved. Existing Blender dependency-cycle warnings remain. Temporary fixture was removed. |
-| 2026-11-27 | `C:\Python314\python.exe -m pytest appartus_world_tile\tests\test_export.py appartus_world_tile\tests\test_pipeline.py appartus_world_tile\tests\test_terrain_setup.py appartus_world_tile\tests\test_terrain_wizard.py -q` | Windows, Python 3.14.7; World Tile path in `PYTHONPATH` | **PASS**, 139 tests | Covers AWTP v11 physical links and paint, automatic dominant-weight classification, manual override precedence, manifest v4 dominant surfaces, preset v6 persistence, selective invalidation, and GUI linking. Five existing PyVista future warnings. |
-| 2026-11-27 | `C:\Python314\python.exe -m unittest tests.test_export.ExportTest.test_project_v11_physical_material_links_and_legacy_load_defaults -v` | From `appartus_world_tile`; Python 3.14.7 | **PASS**, 1 test | The initial run caught a nonexistent test texture referenced by the fingerprint assertion. The fixture now creates the texture in its managed temporary directory. |
-| 2026-11-27 | Generate a one-tile World Tile ADM with an automatic grass link, manual physical paint, and unlinked dominant surfaces; run `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_world_tile_collision_blender.py' 240` | Windows, Python 3.14.7 and Blender 5.2.3 LTS | **PASS** | Automatic, manual, and unassigned faces survive Blender import, `.blend` save/reload, and ADM re-export. Existing Blender dependency-cycle warnings remain; the generated fixture was temporary. |
-| 2026-11-27 | Final focused World Tile pytest command (above) | Windows, Python 3.14.7; World Tile path in `PYTHONPATH` | **PASS**, 140 tests | Adds regression coverage for v2/v3 collision manifests without dominant-surface metadata: manual assignment remains available, automatic classification stays disabled, and malformed v4 metadata fails explicitly. Five existing PyVista future warnings. |
-| 2026-11-27 | Regenerate a one-tile World Tile ADM with automatic, manual-override, and unassigned faces; rerun `test_world_tile_collision_blender.py` | Windows, Python 3.14.7 and Blender 5.2.3 LTS | **PASS** | Rechecked the Blender import/save/reload/re-export after legacy-manifest validation changes. Existing 95 Blender dependency cycles remain; the fixture was temporary. |
-| 2026-11-27 | `.\build.bat -CheckOnly` | Windows, Python 3.14.7 and Blender 5.2.3 LTS | **PASS**, 35 steps; 2,155 passed; 10 skipped; 0 failed | Reports: `dist/check-report-1.24.45.txt`, `dist/qa-report-1.24.45.json`, and `dist/qa-report-1.24.45.md`. Skips are external assets not present or approved, plus an animation binding without a compatible target. Check-only left versions unchanged and skipped packaging. |
-| 2026-11-27 | `C:\Python314\python.exe -m pytest appartus_world_tile\tests\test_export.py appartus_world_tile\tests\test_pipeline.py appartus_world_tile\tests\test_terrain_setup.py appartus_world_tile\tests\test_terrain_wizard.py -q` | Windows, Python 3.14.7; World Tile path in `PYTHONPATH` | **PASS**, 141 tests | Final focused run after adding the collision-inspector test for separate geometry display, physical assignment colours, counts/error, hover identity, and rejection of a path that escapes the build directory. Five existing PyVista future warnings. |
-| 2026-11-27 | `C:\Python314\python.exe -m pytest appartus_world_tile\tests -q` | Windows, Python 3.14.7; World Tile path in `PYTHONPATH` | **PASS**, 152 tests | Covers deterministic physical-boundary refinement from automatic links and manual paint, maximum split-edge size, tile seams, hard per-tile triangle cap, AWTP v12 persistence/legacy v11 defaults, and manifest v5 generation. Five existing PyVista future warnings. |
-| 2026-11-27 | Generate a temporary World Tile ADM with automatic, manual-override and unassigned collision faces; run `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_world_tile_collision_blender.py' 240` | Windows, Python 3.14.7 and Blender 5.2.3 LTS | **PASS** | Assigned/unassigned faces, physical IDs and material references survive collider import, `.blend` save/reload and ADM re-export after boundary refinement. Existing 38 dependency-cycle warnings across save and reload. |
-| 2026-11-27 | `python -m awt build --help` and `git diff --check` | Windows, Python 3.14.7; World Tile path in `PYTHONPATH` | **PASS** | Confirms `--collision-boundary-max-edge` is exposed; no whitespace errors. |
-| 2026-11-27 | `python -m unittest adm_blender.tests.test_draft4 adm_blender.tests.test_material_math adm_blender.tests.test_gputex -v` | Windows, Python 3.14.7 | **PASS**, 79 tests; 1 skipped | Covers all six Control Map weight modes, coordinate vectors, invalid channels and ranges, embedded and resolved-external channel counts, and linear versus sRGB GPU data. The existing symlink-escape test skipped because Windows symlink creation permission was unavailable. |
-| 2026-11-27 | `python adm-standard\tools\test_terrain_control_maps.py -v` | Windows, Python 3.14.7 | **PASS**, 2 tests | Independent golden vectors cover the six modes, zero and missing map behavior, channel order, strength, UV/world-planar transforms, and floating-origin invariance. |
-| 2026-11-27 | `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_material_height_blender.py' 240` | Windows, Blender 5.2.3 LTS | **PASS** | A valid asset requiring `ADM_terrain_control_map_v1` is rejected before scene mutation; the texture reference remains unchanged. Existing 171 dependency-cycle warnings and a `Material.use_nodes` deprecation warning remain. |
-| 2026-11-27 | `python adm-standard\tools\test_independent_conformance.py` | Windows, Python 3.14.7 | **PASS**, 10 tests | Independent ADM container/manifest conformance. |
-| 2026-11-27 | `python adm-standard\tools\container.py adm-standard\fixtures\valid\triangle.adm` | Windows, Python 3.14.7 | **PASS** | Container CLI validated the published triangle fixture and verified its payload. |
-| 2026-11-27 | `python -m py_compile adm_blender\core\validate.py adm_blender\tests\test_draft4.py adm_blender\tests\test_gputex.py adm_blender\tests\test_material_height_blender.py` | Windows, Python 3.14.7 | **PASS** | Python syntax checks for changed validator and tests. |
-| 2026-11-27 | `git diff --check` | Windows | **PASS** | No whitespace errors in the current patch. |
-| 2026-11-27 | `python -m unittest adm_blender.tests.test_draft4 adm_blender.tests.test_material_math adm_blender.tests.test_gputex -v` | Windows, Python 3.14.7 | **PASS**, 79 tests; 1 skipped | Validates Control Map eligibility against registered four-layer profiles and exactly four stable IDs, including `VERTEX_ONLY`; all existing weight, image channel, external source, and GPU color-space checks pass. The symlink traversal test skipped because Windows symlink creation permission was unavailable. |
-| 2026-11-27 | `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_material_height_blender.py' 240` | Windows, Blender 5.2.3 LTS | **PASS** | Required Control Map data on a registered four-layer profile is rejected before scene mutation. Existing Blender dependency-cycle and `Material.use_nodes` deprecation warnings remain. |
-| 2026-11-27 | `python adm-standard\tools\test_terrain_control_maps.py -v`; `python adm-standard\tools\run_tests.py`; `git diff --check` | Windows, Python 3.14.7 | **PASS**, 2 vectors; 25 container conformance checks | Rechecked independent Control Map vectors, the standard container kit, and patch whitespace after the profile restriction. |
-| 2026-11-27 | `python -m unittest adm_blender.tests.test_material_math adm_blender.tests.test_draft4 adm_blender.tests.test_gputex -v` | Windows, Python 3.14.7 | **PASS**, 85 tests; 1 skipped | Covers Macro Color modes, sRGB decoding, layer influence, coordinate projection, neutral behavior, registered-profile/stable-ID validation, RGB channel counts, GPU sRGB enforcement, external GPU color-space checks, sampler filtering, and Control Map regressions. The symlink traversal test skipped because Windows symlink creation permission was unavailable. |
-| 2026-11-27 | `python adm-standard\tools\test_terrain_macro_color.py -v` | Windows, Python 3.14.7 | **PASS**, 2 independent vectors | Covers all blend modes, sRGB conversion, per-layer influence, local UV and shared-world coordinates, and floating-origin invariance. |
-| 2026-11-27 | `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_material_height_blender.py' 240` | Windows, Blender 5.2.3 LTS | **PASS** | Both required Control Map and Macro Color extensions are rejected before scene mutation. Existing Blender dependency-cycle and `Material.use_nodes` deprecation warnings remain. |
-| 2026-11-27 | `python -m unittest adm_blender.tests.test_material_math adm_blender.tests.test_draft4 adm_blender.tests.test_gputex -v` | Windows, Python 3.14.7 | **PASS**, 90 tests; 1 skipped | Covers BC5 reconstruction, over-disk clamping, strength, RNM and singular cases, per-layer influence, final weighting, local/shared coordinates, derivative-frame fallbacks, BC5 format and channels, external BC5 plus RGB fallback channel validation, extension/profile/ID/range/sampler rules, and Control Map/Macro Color regressions. The existing external-image symlink test skipped because Windows denied symlink creation. |
-| 2026-11-27 | `python adm-standard\tools\test_terrain_macro_normal.py -v` | Windows, Python 3.14.7 | **PASS**, 3 independent vector groups | Covers BC5/RNM, missing-map and weighted blend vectors, local/shared projection and floating-origin invariance, and regular/degenerate tangent frames. |
-| 2026-11-28 | `python adm-standard\tools\test_terrain_triplanar.py` | Windows, Python 3.14.7 | **PASS**, 4 tests | Independent vectors verify normalized X/Y/Z weights and zero-normal fallback, signed projection coordinates, per-axis derivatives, linear color combination, right-handed axis frames, tangent-space normal transformation, scale invariance, and invalid-input rejection. |
-| 2026-11-28 | `python adm-standard\tools\test_terrain_anti_tiling.py` | Windows, Python 3.14.7 | **PASS**, 4 tests | Independent vectors verify deterministic hash/cell transforms, normalized four-tap blending, continuity across cell boundaries for periodic input, per-tap derivatives, tangent-normal transforms, and invalid-input rejection. |
-| 2026-11-28 | `python -m unittest adm_blender.tests.test_draft4 -q` | Windows, Python 3.14.7 | **PASS**, 43 tests; 1 skipped | Adds anti-tiling and triplanar version/range/profile/stable-ID/required-extension validation; both are rejected as unsupported required renderer features. The skip is the existing Windows symlink-permission case. |
-| 2026-11-28 | `python -m pytest adm_blender\tests\test_material_math.py -q` | Windows, Python 3.14.7 | **PASS**, 17 tests | Existing layered material math regressions pass after adding triplanar reference functions. |
-| 2026-11-28 | `python -m py_compile adm_blender\core\material_math.py adm-standard\tools\test_terrain_triplanar.py` | Windows, Python 3.14.7 | **PASS** | Syntax check for the reference math and independent vector runner. |
-| 2026-11-28 | `python adm-standard\tools\test_reference_catalog.py`; parse `tools\build.ps1`; `git diff --check` | Windows | **PASS** | The reference catalog resolves the anti-tiling and triplanar vectors/runners; the root build matrix includes both. |
-| 2026-11-28 | `python -m py_compile adm_blender\core\material_math.py adm-standard\tools\test_terrain_anti_tiling.py adm-standard\tools\test_terrain_triplanar.py` | Windows, Python 3.14.7 | **PASS** | Syntax check after both reference math implementations; PowerShell syntax, test catalog, and `git diff --check` also pass in the same verification batch. |
-| 2026-11-28 | `python -m py_compile adm_blender\core\constants.py adm_blender\core\validate.py adm_blender\tests\test_draft4.py` | Windows, Python 3.14.7 | **PASS** | Syntax check after registering both normative contracts for validation; reference catalog and whitespace checks pass. |
-| 2026-11-28 | `$env:PYTHONPATH = Join-Path (Get-Location) 'appartus_world_tile'; python -m pytest appartus_world_tile\tests\test_export.py::ExportTest::test_external_control_map_does_not_change_physical_collider_assignments -q` | Windows, Python 3.14.7 | **PASS**, 1 test | Changing the external visual Control Map leaves physical face-material IDs, decoded collider positions, and triangle indices byte-for-byte unchanged. |
-| 2026-11-28 | `.\build.bat -CheckOnly` | Windows, Python 3.14.7, Blender 5.2.3 LTS | **PASS**, 40 steps; 0 failed; 7 documented skips | Includes anti-tiling and triplanar math/validation, Blender shader preview, workflow and import/export tests. Reports: `dist/check-report-1.24.46.txt`, `dist/qa-report-1.24.46.json`, and `dist/qa-report-1.24.46.md`. Version remains 1.24.46; packaging was skipped as requested between milestones. |
-| 2026-11-28 | `python -m pytest appartus_world_tile\tests\test_terrain_wizard.py -q -k "anti_tiling or control_map or macro_color_preview"` | Windows, Python 3.14.7; World Tile path in `PYTHONPATH` | **PASS**, 10 tests | Anti-tiling renders deterministic pixels for repeated seeds and different pixels for changed seeds across albedo, normal, height, and roughness maps. AWTP settings persist through project widgets; invalid bounds and the unsupported POM combination fail explicitly. Adjacent Control Map and Macro Color preview regressions pass. |
-| 2026-11-28 | `python -m pytest appartus_world_tile\tests\test_pipeline.py appartus_world_tile\tests\test_terrain_setup.py -q -k "project or preset or macro"` | Windows, Python 3.14.7; World Tile path in `PYTHONPATH` | **PASS**, 7 tests | Confirms project and preset persistence compatibility, including default settings for older material data. |
-| 2026-11-27 | `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_shader_preview.py' 300` | Windows, Blender 5.2.3 LTS, Cycles CPU | **PASS** | Rendered pixels match expected outcomes for all six Control Map modes, UV0/UV1 selection, coordinate offset, and a world-planar XZ/origin sample. Newly authored maps generate four stable layer IDs and pass ADM validation/export. Existing dependency-cycle warnings remain. |
-| 2026-11-27 | `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_material_height_blender.py' 300` | Windows, Blender 5.2.3 LTS | **PASS** | Required Control Map imports without pre-mutation rejection; image and sampler references export with the required declaration, authoring edits to mode, strength and stable IDs validate, and the settings plus source/linear-preview images survive `.blend` save/reload and ADM re-export. Existing dependency-cycle and `Material.use_nodes` deprecation warnings remain. |
-| 2026-11-27 | `.\build.bat -CheckOnly` | Windows, Python 3.14.7 and Blender 5.2.3 LTS | **PASS**, 38 steps; 0 failed; 7 documented skips | Includes ADM standard, Control Map/Macro Color/Macro Normal conformance, Blender shader preview and material-height round-trip tests. Report: `dist/check-report-1.24.45.txt`; QA JSON: `dist/qa-report-1.24.45.json`; QA Markdown: `dist/qa-report-1.24.45.md`. Check-only left version 1.24.45 unchanged and skipped packaging. |
-| 2026-11-27 | `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_material_height_blender.py' 240` | Windows, Blender 5.2.3 LTS | **PASS** | Required Macro Normal data is rejected before scene mutation. Existing dependency-cycle and `Material.use_nodes` deprecation warnings remain. |
-| 2026-11-27 | `python adm-standard\tools\test_reference_catalog.py`, Python compile checks, and `git diff --check` | Windows, Python 3.14.7 | **PASS** | Reference catalog recognizes the new Macro Normal expectation/test; syntax and whitespace checks pass. |
-| 2026-11-27 | `python -m pytest adm_blender/tests/test_draft4.py -q -k terrain_macro_normal_contract_and_invalid_inputs` | Windows, Python 3.14.7 | **PASS**, 1 test | Confirms an undeclared optional Macro Normal payload fails validation with `TERRAIN_MACRO_NORMAL_REQUIRED`; conforming payloads are required, so Blender rejects them before scene mutation. |
-| 2026-11-27 | `$env:PYTHONPATH='C:\Users\adolf\GitHub\ADM\appartus_world_tile'; python -m pytest C:\Users\adolf\GitHub\ADM\appartus_world_tile\tests\test_pipeline.py -q -k control_map` | Windows, Python 3.14.7 | **PASS**, 2 tests | Verifies direct compiled-rule rasterization into local RGBA palette channels independent of mesh density, exact texel agreement with reference sampling, shared endpoint consistency across resolutions, zero unused channels, and invalid-input rejection. |
-| 2026-11-27 | `$env:PYTHONPATH='C:\Users\adolf\GitHub\ADM\appartus_world_tile'; python -m pytest appartus_world_tile\tests -q` | Windows, Python 3.14.7 | **PASS**, 156 tests | Covers opt-in source-rule Control Map export in external and embedded images, stable four-ID palettes, source-sample mismatch rejection, resolution-only export invalidation, AWTP v13 persistence, detailed-preview texture binding, and unchanged physical collision assignments. Five existing PyVista future warnings. |
-| 2026-11-27 | `python adm-standard\tools\test_terrain_control_maps.py -v`; Python syntax checks for changed World Tile modules; `git diff --check` | Windows, Python 3.14.7 | **PASS**, 2 vectors; syntax and whitespace checks clean | Rechecked registered Control Map modes and coordinates, then validated the updated authoring/export/preview code. |
-| 2026-11-27 | `python -m unittest discover -s tests -p 'test_pipeline.py' -v` | From `appartus_world_tile`; Python 3.14.7 | **PASS**, 27 tests | Adjacent source-rule raster tiles have byte-identical shared-edge weights even when their local palette channel order differs. This is a source-raster invariant, not rendered/mip seam evidence. |
-| 2026-11-27 | `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_shader_preview.py' 300` | Windows, Blender 5.2.3 LTS, Cycles CPU | **PASS** | Rendered pixels confirm world-planar coordinates use translated object world positions and remain stable when object position and projection origin receive the same floating-origin shift. Existing Blender dependency-cycle warnings remain. |
-| 2026-11-27 | `python -m pytest tests\test_terrain_wizard.py -q -k control_map_preview` | From `appartus_world_tile`; Python 3.14.7 | **PASS**, 1 test | Control Map preview texture uses linear filtering and mipmaps; its cached allocation includes the full mip chain (20 bytes for a 2x2 RGBA texture). One existing PyVista deallocator warning. |
-| 2026-11-27 | `$env:PYTHONPATH='C:\Users\adolf\GitHub\ADM\appartus_world_tile'; C:\Python314\python.exe -m pytest appartus_world_tile\tests -q` | Windows, Python 3.14.7 | **PASS**, 157 tests | Full World Tile suite after enabling interpolated mipmapped material-preview textures and including mip chains in the texture budget. Five existing PyVista future warnings. |
-| 2026-11-27 | `python -m pytest tests\test_terrain_wizard.py -q -k control_map_minification` | From `appartus_world_tile`; Python 3.14.7; offscreen VTK | **PASS**, 1 test | Rendered high-frequency Control Map data changes from visible pattern at magnification to a stable averaged result at minification, demonstrating mip-level selection. One existing PyVista deallocator warning. |
-| 2026-11-27 | `$env:PYTHONPATH='C:\Users\adolf\GitHub\ADM\appartus_world_tile'; C:\Python314\python.exe -m pytest appartus_world_tile\tests -q` | Windows, Python 3.14.7 | **PASS**, 158 tests | Full World Tile regression suite after adding the rendered mip-selection test. Five existing PyVista future warnings. |
-| 2026-11-27 | `python -m pytest tests\test_export.py -q -k control_map_export_is_opt_in`; `python -m pytest tests\test_terrain_wizard.py -q -k 'control_map_preview or control_map_minification'` | From `appartus_world_tile`; Python 3.14.7 | **PASS**, 3 tests | Confirms generated Control Map textures carry linear `CLAMP_TO_EDGE` samplers on both axes, and the preview uses clamped, linear mipmapped texture data with bounded mip-chain accounting. |
-| 2026-11-27 | `$env:PYTHONPATH='C:\Users\adolf\GitHub\ADM\appartus_world_tile'; C:\Python314\python.exe -m pytest appartus_world_tile\tests -q` | Windows, Python 3.14.7 | **PASS**, 158 tests | Full World Tile suite after adding per-tile Control Map clamp samplers and matching preview addressing. Five existing PyVista future warnings. |
-| 2026-11-27 | `python -m pytest tests\test_terrain_wizard.py -q -k control_map_weights_are_sampled` | From `appartus_world_tile`; Python 3.14.7; offscreen VTK | **PASS**, 1 test | Rendered Control Map base weights remain unchanged from opposing camera views while the per-layer parallax offset diagnostic changes, verifying Control Map sampling before view-dependent parallax. |
-| 2026-11-27 | `$env:PYTHONPATH='C:\Users\adolf\GitHub\ADM\appartus_world_tile'; C:\Python314\python.exe -m pytest appartus_world_tile\tests -q` | Windows, Python 3.14.7 | **PASS**, 159 tests | Full World Tile suite after adding the Control Map/parallax ordering render regression. Five existing PyVista future warnings. |
+## M1 canonical material registry
+- `python adm-standard/tools/build_material_registry.py`: **PASS**; generated
+  Python and TypeScript registries from the canonical JSON source.
+- `python adm-standard/tools/build_material_registry.py --check`:
+  **PASS**; both generated consumers match the source.
+- `python adm-standard/tools/build_shader_registry.py` and
+  `python adm-standard/tools/build_shader_registry.py --check`: **PASS**;
+  the 48-profile compatibility registry matches the canonical source.
+- `python adm-standard/tools/test_material_registry.py`: **PASS**; validates
+  seven families, 33 modules, 21 presets, 48 transition profiles, schemas,
+  parameter defaults, dependencies, fallbacks, and payload combinations.
+  Payloads with 1, 2, and 4 layers pass; 3- and 8-layer payloads are rejected.
+- `python adm-standard/tools/test_shader_registry.py`: **PASS**; 48 profile
+  identities, parameters, capabilities, and revision records pass.
+- ADM Studio: `npm run lint`, `npm test` (35 passed),
+  `npm run test:renderer` (5 passed), `npm run test:interop` (15 passed), and
+  `npm run build`: **PASS**. Vite emitted its existing config-loader and
+  large-chunk warnings.
+- `.\build.bat -CheckOnly`: **PASS** under local Blender 5.2.3, 45 steps,
+  2,361 passed cases, 0 failures, and 10 skips. The first run exposed an
+  invalid Blender-node reference in `test_material_slots.py`; the test now
+  saves the node name before removal. Report:
+  `dist/check-report-1.24.48.txt`.
+- Supported-target texture, sampler, GPU-memory, and variant budgets remain
+  unmeasured. No renderer conformance or 8-layer support is claimed.
 
-| 2026-11-27 | `$env:PYTHONPATH='C:\Users\adolf\GitHub\ADM\appartus_world_tile'; C:\Python314\python.exe -m pytest appartus_world_tile\tests\test_pipeline.py -q -k external_control_map_loader` | Windows, Python 3.14.7 | **PASS**, 1 test | Verifies raw RGBA channel preservation and rejects RGB input, dimensions over 4096, malformed image data, and files over the byte limit. |
-| 2026-11-27 | `$env:PYTHONPATH='C:\Users\adolf\GitHub\ADM\appartus_world_tile'; C:\Python314\python.exe -m pytest appartus_world_tile\tests -q` | Windows, Python 3.14.7 | **PASS**, 165 tests | Full World Tile suite after adding external mask decoding, stable-ID mapping, AWTP v14 persistence, tile export and Detailed preview. Includes changed-mask invalidation and a regression proving that external visual masks do not change collider physical assignments. Five existing PyVista future warnings. |
-| 2026-11-27 | `$env:PYTHONPATH='C:\Users\adolf\GitHub\ADM\appartus_world_tile'; C:\Python314\python.exe -m pytest -q appartus_world_tile\tests\test_export.py::ExportTest::test_reference_project_palette_conflicts_and_measured_reduction appartus_world_tile\tests\test_terrain_wizard.py::TerrainWizardTest::test_export_reports_approximate_palette_reduction appartus_world_tile\tests\test_export.py::ExportTest::test_strict_palette_policy_rejects_before_writing_tiles` | Windows, Python 3.14.7 | **PASS**, 3 tests | Confirms strict errors and approximate export results report conflicts by LOD and tile/LOD; the reference has 18 conflicts in each of three LODs. Results also expose exact emitted `COLOR_1` input-weight means by stable surface ID, aggregated by tile/LOD and across exported tiles; the GUI labels these as input-only, not shader-composed. Means sum to 1 within 1% in each reference LOD. Python compile checks and `git diff --check` also pass. |
-| 2026-11-27 | `python -m pytest -q appartus_world_tile\tests\test_terrain_wizard.py::TerrainWizardTest::test_external_control_map_render_is_continuous_across_adjacent_tiles` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 1 test | Builds adjacent terrain tiles from a continuous external RGBA gradient, runs the actual Detailed-preview shader path, and measures shared-edge pixels at magnified and minified scales. Median cross-edge RGB difference stays below 8/255 and the 95th percentile below 20/255. Does not verify source-rule maps, Blender parity, or parallax ordering at the seam. |
-| 2026-11-27 | `$env:PYTHONPATH='C:\Users\adolf\GitHub\ADM\appartus_world_tile'; C:\Python314\python.exe -m pytest -q appartus_world_tile\tests` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 166 tests | Full World Tile suite after conflict counts by LOD/tile, exact exported `COLOR_1` weight aggregates, and the adjacent external-mask render-seam regression. Five existing PyVista future warnings. |
-| 2026-11-27 | `$env:PYTHONPATH='C:\Users\adolf\GitHub\ADM\appartus_world_tile'; C:\Python314\python.exe -m pytest -q appartus_world_tile\tests\test_terrain_wizard.py::TerrainWizardTest::test_source_rule_control_map_render_is_continuous_across_adjacent_tiles` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 1 test | Builds adjacent tiles with a softened painted source-rule transition, renders the actual Detailed-preview shader path, and verifies median RGB discontinuity below 8/255 and 95th percentile below 20/255 at magnified and minified views. |
-| 2026-11-27 | `$env:PYTHONPATH='C:\Users\adolf\GitHub\ADM\appartus_world_tile'; C:\Python314\python.exe -m pytest -q appartus_world_tile\tests` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 167 tests | Full World Tile suite after adding source-rule Control Map seam rendering. Five existing PyVista future warnings. |
-| 2026-11-27 | `$env:PYTHONPATH = 'C:\Users\adolf\GitHub\ADM\appartus_world_tile'; python -m pytest -q` with the three Macro Color export tests, rendered preview test, and GUI persistence test | Windows, Python 3.14.7; offscreen VTK | **PASS**, 5 tests | Verifies AWTP v15 path/settings round-trip and source fingerprinting; required extension declaration, four stable IDs, sRGB GPU primary and byte-identical PNG fallback; unchanged exported `COLOR_1` and collider data; neutral and enabled local/shared previews; and GUI persistence. |
-| 2026-11-27 | `$env:PYTHONPATH = 'C:\Users\adolf\GitHub\ADM\appartus_world_tile'; python -m pytest appartus_world_tile\tests -q` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 171 tests | Full World Tile regression suite after Macro Color authoring, persistence, export, preview and collider-independence integration. Five existing PyVista future warnings. |
-| 2026-11-27 | `python -m compileall -q appartus_world_tile\awt\material.py appartus_world_tile\awt\adm_export.py appartus_world_tile\awt\gui\main_window.py appartus_world_tile\awt\gui\preview_shader.py; git diff --check` | Windows, Python 3.14.7 | **PASS** | Changed modules compile and the patch has no whitespace errors. |
-| 2026-11-27 | `python tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' adm_blender\tests\test_shader_preview.py 600` | Windows, Blender 5.2.3 LTS, Cycles CPU | **PASS** | Macro Color Multiply, Tint, and Lerp pixels match independent linear reference math; local UV and shared world-XZ sampling render correctly; `COLOR_1` weights remain unchanged. Existing Blender dependency-cycle warnings remain. |
-| 2026-11-27 | `python tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' adm_blender\tests\test_shader_preview.py 600` | Windows, Blender 5.2.3 LTS, Cycles CPU | **PASS** | A minified high-frequency linear Control Map resolves to approximately equal R/G weights (`0.4997/0.5003`); adjacent meshes using shared world-XZ coordinates differ by less than `0.014` at the sampled shared edge. This verifies filtered output and a seam case, not explicit mip selection or cross-reader parity. Existing dependency-cycle warnings remain. |
-| 2026-11-27 | `python tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' adm_blender\tests\test_material_height_blender.py 600` | Windows, Blender 5.2.3 LTS | **PASS** | Required Macro Color imports without scene-mutation rejection; sRGB/channel-packed preview, texture references, blend/strength edits, stable IDs, export, and `.blend` save/reload/re-export pass. Existing dependency-cycle and `Material.use_nodes` deprecation warnings remain. |
-| Current continuation | `$env:PYTHONPATH = 'C:\Users\adolf\GitHub\ADM\appartus_world_tile'; C:\Python314\python.exe -m pytest appartus_world_tile\tests\test_terrain_wizard.py::TerrainWizardTest::test_macro_color_preview_renders_neutral_and_lerp_effects appartus_world_tile\tests\test_terrain_wizard.py::TerrainWizardTest::test_macro_color_render_is_continuous_across_adjacent_tiles appartus_world_tile\tests\test_terrain_wizard.py::TerrainWizardTest::test_control_map_minification_uses_mip_levels appartus_world_tile\tests\test_terrain_wizard.py::TerrainWizardTest::test_external_control_map_render_is_continuous_across_adjacent_tiles appartus_world_tile\tests\test_terrain_wizard.py::TerrainWizardTest::test_source_rule_control_map_render_is_continuous_across_adjacent_tiles -q` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 5 tests | A shared-world periodic Macro Color map renders continuously across adjacent tile actors at magnified and minified views; median edge RGB difference is below 8/255 and the 95th percentile below 20/255. The regression exposed and now prevents dependence on each actor's model-coordinate input by supplying source-space positions as a vertex attribute. Control Map preview, filtering, and seam regressions also pass. This does not establish exact mip selection, separate-image gutter conformance, POM ordering, or cross-reader parity. |
-| Current continuation | `$env:PYTHONPATH = 'C:\Users\adolf\GitHub\ADM\appartus_world_tile'; C:\Python314\python.exe -m pytest appartus_world_tile\tests\test_terrain_wizard.py::TerrainWizardTest::test_macro_normal_render_is_continuous_across_adjacent_tiles -q` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 1 test | A periodic shared-world Macro Normal renders across adjacent tiles at magnified and minified views; median edge RGB difference is below 8/255 and the 95th percentile below 20/255. Filtered mip/gutter equivalence and cross-reader parity remain open. |
-| Current continuation | `$env:PYTHONPATH = 'C:\Users\adolf\GitHub\ADM\appartus_world_tile'; C:\Python314\python.exe -m pytest appartus_world_tile\tests\test_export.py::ExportTest::test_external_control_map_does_not_change_physical_collider_assignments -q` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 1 test | Changing to an external Control Map that assigns every visual sample to one surface leaves independently painted, two-ID collision assignments and decoded collider positions/indices exactly unchanged. |
-| Current continuation | `$env:PYTHONPATH = 'C:\Users\adolf\GitHub\ADM\appartus_world_tile'; C:\Python314\python.exe -m pytest -q appartus_world_tile\tests\test_export.py appartus_world_tile\tests\test_terrain_wizard.py -k control_map` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 11 passed, 124 deselected | Control Map export, validation, filtering, preview seams, and collider-independence regressions pass. PyVista emitted three teardown deallocator exceptions after the successful test summary. |
-| Current continuation | `$env:PYTHONPATH = 'C:\Users\adolf\GitHub\ADM\appartus_world_tile'; C:\Python314\python.exe -m pytest appartus_world_tile\tests\test_terrain_wizard.py::TerrainWizardTest::test_macro_color_is_sampled_independently_of_per_layer_parallax -q` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 1 test | With no Macro Color overlay, both Parallax and POM visibly change the base albedo. With full-strength Lerp Macro Color, the rendered pixels remain within 2/255 across `NONE`, `PARALLAX`, and `PARALLAX_OCCLUSION`, verifying the Macro Color sample does not inherit per-layer offsets in the World Tile preview. |
-| Current continuation | `$env:PYTHONPATH='C:\Users\adolf\GitHub\ADM\appartus_world_tile'; C:\Python314\python.exe -m pytest -q appartus_world_tile\tests\test_export.py appartus_world_tile\tests\test_terrain_wizard.py appartus_world_tile\tests\test_terrain_setup.py -k macro_normal` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 6 passed, 135 deselected | Validates Macro Normal PNG/channel checks, BC5 export and reconstructed RGB fallback, source-byte preservation, collider independence, preview/parallax behavior, and preset packaging. |
-| Current continuation | `$env:PYTHONPATH = 'C:\Users\adolf\GitHub\ADM\appartus_world_tile'; C:\Python314\python.exe -m pytest -q appartus_world_tile\tests\test_export.py appartus_world_tile\tests\test_terrain_wizard.py appartus_world_tile\tests\test_terrain_setup.py -k macro_normal` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 7 passed, 135 deselected | Re-runs Macro Normal export, persistence, PNG/BC5, collider-independence, parallax, and new adjacent-tile seam coverage at magnified/minified views. |
-| Current continuation | `C:\Python314\python.exe -m pytest -q adm_blender\tests\test_material_math.py adm_blender\tests\test_draft4.py -k macro_normal` | Windows, Python 3.14.7 | **PASS**, 3 passed, 55 deselected | Rechecks independent BC5/RNM/frame vectors and extension/profile/invalid-input validation. |
-| Current continuation | `python adm-standard\tools\test_terrain_macro_normal.py -v; python adm-standard\tools\test_reference_catalog.py` | Windows, Python 3.14.7 | **PASS**, 3 vector groups; 8 catalog categories | Adds and verifies the normative degenerate-frame vector for a normal parallel to world +X, where the deterministic tangent fallback selects world +Z. This is the contract result Blender's native fallback currently misses. |
-| Current continuation | `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_material_height_blender.py' 240` | Windows, Blender 5.2.3 LTS | **PASS** | Blender authors and exports Macro Normal settings, preserves them through `.blend` save/reload and ADM re-export, and still rejects required Macro Normal before scene mutation. Existing dependency-cycle and `Material.use_nodes` deprecation warnings remain. |
-| Current continuation | `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_shader_preview.py' 300` | Windows, Blender 5.2.3 LTS, Cycles CPU | **PASS** | Macro Normal RNM pixels match the independent vector; local UV and shared world-XZ sampling work; a rotated surface matches the projection-frame vector; a layer normal on UV1 transforms into the shared frame; zero strength preserves the base normal and `COLOR_1` weights remain unchanged. Mirrored/degenerate frame and BC5/fallback round-trip conformance remain open. Existing dependency-cycle warnings remain. |
-| Current continuation | `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_shader_preview.py' 300` | Windows, Blender 5.2.3 LTS, Cycles CPU | **PASS** | Macro Normal passes mirrored-UV handedness, zero-X/zero-Y scale, and collapsed-UV fallback pixels on aligned and rotated (-Y) surfaces. An exploratory +X-facing degenerate case exposed Blender's native fallback as -Z where the contract requires +Z; required LOCAL_UV import remains guarded. Existing dependency-cycle warnings remain. |
-| Current continuation | `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_material_height_blender.py' 300` | Windows, Blender 5.2.3 LTS | **PASS** | Required SHARED_WORLD_XZ Macro Normal import/export preserves the exact BC5 KTX2 primary bytes and reconstructed RGB fallback pixels. LOCAL_UV required data is rejected before scene mutation with the known degenerate-frame mismatch reported. Existing dependency-cycle and `Material.use_nodes` deprecation warnings remain. |
-| Current continuation | `C:\Python314\python.exe -m compileall -q adm_blender\blender\shader_preview.py adm_blender\blender\import_adm.py adm_blender\blender\ui.py adm_blender\tests\test_shader_preview.py adm_blender\tests\test_material_height_blender.py; git diff --check` | Windows, Python 3.14.7 | **PASS** | Changed Blender modules/tests compile; no whitespace errors remain. |
-| Current continuation | `C:\Python314\python.exe -m pytest appartus_world_tile\tests\test_export.py::ExportTest::test_palette_metrics_on_noisy_irregular_multibiome_fixture appartus_world_tile\tests\test_export.py::ExportTest::test_changed_only_export_follows_geometry_and_material appartus_world_tile\tests\test_export.py::ExportTest::test_changed_only_tracks_surfaces_used_by_each_tile_and_all_lods -q -s` | Windows, Python 3.14.7 | **PASS**, 3 tests | The 12-tile fixture has six irregular tiles, two LODs, two noisy biomes and 2,870 palette conflicts. It emits 34 palettes, preserves dominant IDs in 10,901/10,901 samples, and measures 7.16% mean / 65.10% maximum affected-vertex decoded-weight TV error. All 8,961 coincident-position comparisons have zero error across primitives, tile edges, and LODs. Export size: 969,408 bytes; the measured export time was 3.32 s on this run. Selected export refreshes changed seam neighbors; an old index format forces a full refresh. |
-| Current continuation | `C:\Python314\python.exe -m pytest appartus_world_tile\tests -q` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 182 tests; 5 existing PyVista future warnings | Includes the irregular/noisy multi-tile palette benchmark, exact cross-boundary decoded-weight checks, selected-export seam-neighbor handling, index-v8 full-refresh migration, and Control Map/collider-independence regressions. |
-| Current continuation | `python -m pytest appartus_world_tile\tests\test_export.py::ExportTest::test_reference_project_palette_conflicts_and_measured_reduction appartus_world_tile\tests\test_export.py::ExportTest::test_palette_metrics_on_noisy_irregular_multibiome_fixture -q -s` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 2 tests | Compared face-mask palettes with 4/8/16 m spatial regions on the rebuilt reference and 12-tile stress assets. Reference: 9 face-mask palettes and 1.173%/3.922% mean/max affected-vertex TV error versus 17/16/16 region palettes and 2.215%/9.804%. Stress: 34 face-mask palettes, 7.158%/65.098% error, and 10,901/10,901 dominant IDs versus 32/30/27 region palettes, 7.929–8.273%/83.137–90.588% error, and 9,532–9,550/9,581 dominant IDs. The 8 m region candidate has higher mean absolute RGB error than face-mask output in the albedo-only VTK vertex-RGB proxy on both assets: 1.543 vs 0.825 levels on stress and 0.0055 vs 0.0040 on reference. Three export runs per asset yielded medians of 1.203 s for the 969,408-byte stress export and 1.187 s for the 1,767,152-byte reference export. The proxy omits terrain-layer textures, height blending, normal maps, and parallax. One PyVista deallocator exception was emitted during interpreter shutdown after the passing result. |
-| Current continuation | `python -m pytest appartus_world_tile\tests\test_export.py -q` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 61 tests | Full export test module after adding two-asset palette-strategy metrics, repeated export timing samples, and pixel-proxy rendering. A PyVista `DataObject` deallocator exception was emitted during interpreter shutdown; process exit code was 0. |
-| Current continuation | `python -m pytest appartus_world_tile\tests\test_terrain_wizard.py::TerrainWizardTest::test_control_map_minification_uses_mip_levels -q` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 1 test | Every pixel in the shared 32-by-32 plane sample grid matches the linear 0.5/0.5 vector within 0.02 after decoding the VTK framebuffer's sRGB output; magnification resolves the checker. Three existing PyVista deallocator exceptions appeared during interpreter shutdown. |
-| Current continuation | `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_shader_preview.py' 600` | Windows, Blender 5.2.3 LTS, Cycles CPU | **PASS** | Every pixel in the shared 32-by-32 plane sample grid matches the linear 0.5/0.5 vector within 0.02. The measured mean is `[0.4997487, 0.5002513, 0]`; the full shader-preview script passes. This run predates the later direct-array harness result. Existing dependency-cycle warnings remain. |
-| Current continuation | `python adm-standard\tools\test_terrain_control_maps.py -v; python adm-standard\tools\test_reference_catalog.py` | Windows, Python 3.14.7 | **PASS**, 3 tests; 8 catalog categories | Verifies the shared 256-by-256 checker, 32-by-32 render grid, balanced expectation, and reference-catalog registration. |
-| Current continuation | `python -m pytest appartus_world_tile\tests\test_terrain_wizard.py::TerrainWizardTest::test_shader_weight_and_parallax_diagnostics_render_actual_values -q` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 1 test | Confirms shader base/final per-layer values differ as expected, parallax offsets change with view, neutral offsets remain neutral, and shader-configuration failures hide the diagnostic actor and report an error. |
-| Current continuation | `python -m pytest appartus_world_tile\tests\test_terrain_wizard.py::TerrainWizardTest::test_external_control_map_render_is_continuous_across_adjacent_tiles -q` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 1 test | Exercises the Detailed viewer's final-weight mode with external Control Maps and height blending enabled; the selected grayscale layer weight follows the RG gradient while collision classification remains independent. |
-| Current continuation | `python -m pytest appartus_world_tile\tests\test_terrain_wizard.py::TerrainWizardTest::test_control_map_minification_uses_mip_levels appartus_world_tile\tests\test_terrain_wizard.py::TerrainWizardTest::test_external_control_map_render_is_continuous_across_adjacent_tiles appartus_world_tile\tests\test_terrain_wizard.py::TerrainWizardTest::test_source_rule_control_map_render_is_continuous_across_adjacent_tiles -q` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 3 tests | All 32-by-32 minified Control Map pixels meet the shared vector tolerance. External-mask seams remain below their RGB thresholds at high minification; the source-rule seam adds no more discontinuity than the adjacent local gradient. This does not verify separate-image mip gutters across the full footprint. |
-| Current continuation | `python -m pytest appartus_world_tile\tests\test_terrain_wizard.py::TerrainWizardTest::test_control_map_minification_uses_mip_levels appartus_world_tile\tests\test_terrain_wizard.py::TerrainWizardTest::test_final_weight_preview_mode_exposes_local_layer_selector appartus_world_tile\tests\test_terrain_wizard.py::TerrainWizardTest::test_external_control_map_render_is_continuous_across_adjacent_tiles appartus_world_tile\tests\test_terrain_wizard.py::TerrainWizardTest::test_source_rule_control_map_render_is_continuous_across_adjacent_tiles appartus_world_tile\tests\test_terrain_wizard.py::TerrainWizardTest::test_shader_weight_and_parallax_diagnostics_render_actual_values appartus_world_tile\tests\test_export.py::ExportTest::test_external_control_map_does_not_change_physical_collider_assignments -q` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 6 tests | Joint regression run covers per-pixel filtering, final-weight UI and rendering, high-minification source/external seams, parallax diagnostics, and unchanged physical collider assignments. Three pre-existing PyVista deallocator exceptions appeared at interpreter shutdown. |
-| Current continuation | `python -m py_compile appartus_world_tile\awt\gui\viewer3d.py appartus_world_tile\tests\test_terrain_wizard.py adm_blender\tests\test_shader_preview.py adm-standard\tools\test_terrain_control_maps.py; git diff --check` | Windows, Python 3.14.7 | **PASS** | Updated viewer, consumer tests, and reference tests compile; no whitespace errors remain. |
-| 2026-11-28 | `.\build.bat` | Windows, Python 3.14.7 and Blender 5.2.3 LTS | **PASS**, 39 steps; 2,216 cases passed; 10 skipped; 0 failed | Tested ADM Tools 1.24.45, then bumped the patch version to 1.24.46 and built `dist/adm_tools-1.24.46.zip`. Skips: unavailable Windows symlink permissions, absent/unapproved external assets, and an animation binding without a configured compatible target. Reports: `dist/build-report-1.24.46.txt`, `dist/qa-report-1.24.46.json`, and `dist/qa-report-1.24.46.md`. ZIP integrity and manifest presence were verified; tests and caches are excluded. This release build does not complete the remaining mission milestones. |
-| 2026-11-28 | `$env:PYTHONPATH = 'C:\Users\adolf\GitHub\ADM\appartus_world_tile'; C:\Python314\python.exe -m pytest .\appartus_world_tile\tests -q` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 183 tests | Complete World Tile suite after the ADM Tools 1.24.46 release build. Five existing PyVista `extract_surface` future warnings and a PyVista deallocator exception during interpreter shutdown; process exit code 0. |
-| 2026-11-28 | `C:\Python314\python.exe .\adm-standard\tools\test_control_map_reader_parity.py` | Windows, Python 3.14.7, Blender 5.2.3 LTS Cycles CPU, offscreen VTK | **PASS** | One harness rendered the shared checker in both readers, saved their raw 32-by-32 two-channel float arrays, and compared corresponding pixels directly. Maximum absolute difference: 0.003323; mean: 0.003067; tolerance: 0.02. The full Blender shader-preview test passed; three existing PyVista deallocator exceptions appeared during VTK interpreter shutdown. |
-| 2026-11-28 | `python -m pytest appartus_world_tile\tests\test_terrain_wizard.py::TerrainWizardTest::test_external_control_map_render_is_continuous_across_adjacent_tiles appartus_world_tile\tests\test_terrain_wizard.py::TerrainWizardTest::test_source_rule_control_map_render_is_continuous_across_adjacent_tiles -q` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 2 tests | Added active-pixel coverage guards and tested camera scales 18, 32, 256, 512, 1,024, and 2,048. At minified scales, seam jumps are compared with neighboring local gradients. A 4,096-scale probe had no covered terrain pixels and is excluded; full mip-gutter conformance remains open. |
-| 2026-11-28 | `$env:PYTHONPATH = 'C:\Users\adolf\GitHub\ADM\appartus_world_tile'; C:\Python314\python.exe -m pytest .\appartus_world_tile\tests -q` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 183 tests | Full World Tile suite after strengthening the Control Map seam tests with active-pixel guards and six camera scales. Five existing PyVista future warnings; one PyVista deallocator exception during interpreter shutdown; process exit code 0. |
-| Current continuation | `python -m pytest appartus_world_tile\tests\test_terrain_wizard.py -k anti_tiling_preview_renders_distinct_deterministic_samples -q` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 1 test | Renders deterministic anti-tiling with per-tap Parallax and POM. Both modes change rendered pixels; repeated-seed output stays within one 8-bit output level to tolerate VTK lighting round-off. |
-| Current continuation | `python -m pytest appartus_world_tile\tests\test_export.py -k visual_control_and_preview_antitiling_do_not_change_physical_collider_assignments -q` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 1 test | Enabling preview anti-tiling does not emit a required ADM extension and leaves physical face IDs and collider geometry unchanged alongside external Control Map changes. |
-| Current continuation | `$env:PYTHONPATH = 'C:\Users\adolf\GitHub\ADM\appartus_world_tile'; python -m pytest appartus_world_tile\tests -q` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 186 tests | Full World Tile suite includes per-tap Parallax/POM anti-tiling rendering and the shared-source-coordinate adjacent-tile seam regression; the separate export regression verifies preview-only anti-tiling leaves physical collider output unchanged. Five existing PyVista future warnings; PyVista emitted a deallocator exception after the passing summary; process exit code 0. |
-| Current continuation | `python adm-standard\tools\test_terrain_anti_tiling.py -v; if ($?) { python adm-standard\tools\test_reference_catalog.py }` | Windows, Python 3.14.7 | **PASS**, 4 anti-tiling vector tests; 8 catalog categories | Rechecks independent hash/transform/weight, continuity, derivative/normal, invalid-input vectors and catalog registration. |
-| Current continuation | `python -m pytest appartus_world_tile\tests\test_terrain_wizard.py -k anti_tiling_uses_shared_source_coordinates_at_tile_seams -q` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 1 test | Two adjacent preview actors with restarting local UVs retain a continuous anti-tiling cell phase at magnified and minified camera scales when sampling source-space XZ positions. The local-UV path shows a measurable magnified seam, while shared-source median edge differences stay below 8/255. |
-| Current continuation | `python -m pytest adm_blender\tests\test_draft4.py -k terrain_anti_tiling -q` | Windows, Python 3.14.7 | **PASS**, 1 test | Required anti-tiling remains an explicit unsupported-reader validation error; invalid version, seed, cell size, profile, surface count, and required registration are rejected with their specific diagnostics. |
-| Current continuation | `& 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' --background --factory-startup --python-expr "import bpy; print('ShaderNodeMath bit ops:', [op for op in bpy.types.ShaderNodeMath.bl_rna.properties['operation'].enum_items.keys() if any(token in op for token in ('XOR','SHIFT','AND','OR'))])"` | Windows, Blender 5.2.3 LTS | **PASS**, capability inspection | The node operation list has no XOR or bit-shift operation. Do not approximate the normative unsigned 32-bit cell hash with Blender's float-based node arithmetic; required instances remain unsupported pending an exact-capable renderer path. |
-| Current continuation | `python -m py_compile appartus_world_tile\awt\gui\preview_shader.py appartus_world_tile\tests\test_terrain_wizard.py appartus_world_tile\tests\test_export.py; git diff --check` | Windows, Python 3.14.7 | **PASS** | Changed World Tile modules and tests compile; no whitespace errors remain. |
-| Current continuation | `python -m py_compile appartus_world_tile\awt\gui\preview_shader.py appartus_world_tile\awt\gui\viewer3d.py appartus_world_tile\tests\test_terrain_wizard.py; if ($?) { git diff --check }` | Windows, Python 3.14.7 | **PASS** | Source-position UV phase integration compiles and the worktree has no whitespace errors. |
-| Current continuation | `$env:PYTHONPATH = 'C:\Users\adolf\GitHub\ADM\appartus_world_tile;C:\Users\adolf\GitHub\ADM\appartus_world_tile\tests'; python -m unittest test_terrain_wizard -v` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 82 tests (98.605 s) | Includes physical-material assignment through the Terrain Setup Wizard, profile-switch preservation, acceptance/cancel semantics for collision settings, and rebuild guidance. One existing PyVista `extract_surface` future warning. |
-| Current continuation | `python adm-standard\tools\test_terrain_stochastic_sampling.py -v` | Windows, Python 3.14.7 | **PASS**, 4 tests | Independent vectors cover deterministic signed-cell offsets and weights, boundary continuity, derivatives, variation-strength blending, normalized tangent normals, and invalid numeric inputs. |
-| Current continuation | `python -m pytest adm_blender\tests\test_material_math.py adm_blender\tests\test_draft4.py -q` | Windows, Python 3.14.7 | **PASS**, 76 tests; 1 skipped | Blender math and validator regressions pass with stochastic parameter/profile/stable-ID/required-extension checks; required stochastic instances remain explicitly unsupported. |
-| Current continuation | `python adm-standard\tools\test_reference_catalog.py`; `python -m py_compile ...`; PowerShell AST parse for `tools\build.ps1`; `git diff --check` | Windows, Python 3.14.7 | **PASS**, catalog 8 categories | The new stochastic fixture and runner are registered in the reference catalog, CI, and root check-only build matrix; Python syntax and whitespace checks pass. |
-| Current continuation | `.\build.bat -CheckOnly` | Windows, Python 3.14.7; Blender 5.2.3 LTS | **PASS**, full check-only matrix | All report steps passed, including stochastic reference vectors and the advanced material Blender round-trip. The latter now includes the `adm.terrain.four_layer@2.2.0` profile; version 1.24.46 stayed unchanged and no ZIP was built. Existing symlink-permission and external-asset skips remain. |
-| Current continuation | `$env:PYTHONPATH = 'C:\Users\adolf\GitHub\ADM\appartus_world_tile;C:\Users\adolf\GitHub\ADM\appartus_world_tile\tests'; python -m unittest test_terrain_wizard.TerrainWizardTest.test_wizard_physical_assignments_survive_profile_changes test_terrain_wizard.TerrainWizardTest.test_wizard_collision_settings_flow_to_main_window_only_when_accepted test_terrain_wizard.TerrainWizardTest.test_collision_setting_changes_show_rebuild_guidance test_pipeline.PipelineTest.test_independent_collision_is_error_bounded_capped_and_seam_refined test_export.ExportTest.test_independent_collision_exports_as_a_mesh_collider test_export.ExportTest.test_automatic_physical_classification_uses_dominant_weights_and_manual_override test_export.ExportTest.test_surface_physical_mapping_selectively_invalidates_collision_tiles -v` | Windows, Python 3.14.7 | **PASS**, 7 tests (4.441 s) | Confirms generated collision geometry, ADM MESH collider export, automatic surface mapping, manual override precedence, and selective invalidation alongside the new wizard flow. |
-| Current continuation | `python -m py_compile appartus_world_tile\awt\gui\terrain_wizard.py appartus_world_tile\awt\gui\main_window.py appartus_world_tile\tests\test_terrain_wizard.py; git diff --check` | Windows, Python 3.14.7 | **PASS** | Changed Python files compile and the patch has no whitespace errors. |
-| Current continuation | `$env:PYTHONPATH = 'C:\Users\adolf\GitHub\ADM\appartus_world_tile'; C:\Python314\python.exe -m unittest tests.test_export.ExportTest.test_reference_project_palette_conflicts_and_measured_reduction tests.test_export.ExportTest.test_palette_metrics_on_noisy_irregular_multibiome_fixture` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 2 tests (27.689 s) | Both strategies render through the actual layered VTK shader with project textures, height blending, and POM. Pairwise mean absolute RGB difference / changed-pixel fraction: rebuilt reference 0.019 / 3.44%; 12-tile stress asset 0.292 / 15.53%, with a 3-level 95th-percentile per-pixel maximum. These are strategy-to-strategy differences, not errors against a ground-truth render. Existing palette, proxy-pixel, boundary, and three-run export-cost assertions also pass. PyVista emitted a deallocator exception during interpreter shutdown; process exit code 0. |
+## M2 material-system runtime increment
+- `python -m unittest adm_blender.tests.test_material_system -v`: **PASS**,
+  10 tests. Covers registry-backed payload validation, typed/ranged parameters,
+  layer and feature versions, dependencies, texture and physical-material
+  references, bounded feature/binding arrays, required-feature errors,
+  optional fallbacks, stable parameter addresses, and feature signatures.
+- `python -m unittest adm_blender.tests.test_material_system adm_blender.tests.test_draft4 -q`:
+  **PASS**, 59 tests, 1 existing skip.
+- `python .\adm-standard\tools\test_material_registry.py`: **PASS**;
+  registry and extension schema checks remain consistent.
+- `python .\adm-standard\tools\build_material_registry.py --check`:
+  **PASS**; generated Python and TypeScript registries are current.
+- `python -m py_compile` on the changed Python runtime, importer, exporter,
+  and tests: **PASS**. `git diff --check`: **PASS**.
+- `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_material_height_blender.py' 600`:
+  **PASS**, Blender 5.2.3 LTS. The test verifies optional and required
+  material-system payload import/export, `.blend` save/reload, explicit
+  PBR-preview diagnostics, and rejection of extension texture references that
+  the exporter cannot remap. Existing dependency-cycle and `Material.use_nodes`
+  deprecation warnings remain.
 
-| Current continuation | `$env:PYTHONPATH = Join-Path (Get-Location) 'appartus_world_tile'; python -m pytest appartus_world_tile\tests\test_pipeline.py::PipelineTest::test_triplanar_settings_round_trip_and_reject_invalid_values appartus_world_tile\tests\test_terrain_setup.py::TerrainSetupTest::test_preset_copies_textures_and_excludes_map_specific_paint appartus_world_tile\tests\test_terrain_setup.py::TerrainSetupTest::test_advanced_shader_settings_round_trip_in_preset_version_eight appartus_world_tile\tests\test_terrain_setup.py::TerrainSetupTest::test_per_map_gpu_encodings_round_trip_in_preset_version_eight appartus_world_tile\tests\test_terrain_setup.py::TerrainSetupTest::test_macro_maps_are_packaged_and_macro_normal_bc5_bytes_are_preserved appartus_world_tile\tests\test_terrain_wizard.py::TerrainWizardTest::test_detailed_terrain_preview_renders_triplanar_maps_and_rejects_anti_tiling appartus_world_tile\tests\test_terrain_wizard.py::TerrainWizardTest::test_triplanar_preview_settings_persist_through_project_widgets appartus_world_tile\tests\test_terrain_wizard.py::TerrainWizardTest::test_triplanar_uses_shared_source_coordinates_at_tile_seams -q --tb=short` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 8 tests (5.84 s) | Project/preset v8 and GUI-widget settings round trips plus invalid-value checks pass. The Detailed viewer renders triplanar maps with per-axis POM; projection and per-surface scale change pixels, adjacent transformed actors share source-coordinate sampling, and triplanar plus anti-tiling is rejected. Preview-only settings do not change the export material fingerprint. |
-| Current continuation | `python -m pytest appartus_world_tile\tests\test_terrain_wizard.py -q -k 'anti_tiling or control_map or macro_color_preview' --tb=short` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 12 tests (8.10 s); 73 deselected | Existing anti-tiling, Control Map, and Macro Color preview regressions pass after extending the layered shader. |
-| Current continuation | `$env:PYTHONPATH = Join-Path (Get-Location) 'appartus_world_tile'; python -m pytest appartus_world_tile\tests\test_export.py::ExportTest::test_visual_control_and_preview_projection_effects_do_not_change_physical_colliders -q --tb=short` | Windows, Python 3.14.7 | **PASS**, 1 test (4.05 s) | Exports the same tile before and after enabling preview triplanar settings and compares decoded collision geometry and physical face-material assignments; preview-only triplanar is not marked required in ADM. |
-| Current continuation | `$env:PYTHONPATH = Join-Path (Get-Location) 'appartus_world_tile'; python -m pytest appartus_world_tile\tests -q --tb=short` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 193 tests (205.01 s) | Full World Tile suite passes after updating stale project-version assertions to use `PROJECT_VERSION`. Five existing PyVista future warnings and a shutdown deallocator exception remain; process exit code is 0. |
-| Current continuation | `& 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' -b --factory-startup --python-exit-code 1 --python adm_blender\tests\test_shader_preview.py` | Windows, Blender 5.2.3 LTS | **PASS**, complete shader preview runtime suite | Adds Cycles pixel checks for opt-in terrain triplanar layer color, scalar/AO, height, and normals. Rendered fixtures cover signed X/Y/Z projection and normal frames, per-layer scale, offset, tilted-surface blending, and blend power. Export verification confirms the preview-only setting does not emit the triplanar ADM extension. `RESULT: PASS`; required ADM triplanar data remains rejected. |
-| Current continuation | `python -m unittest adm_blender.tests.test_draft4.Draft4Tests.test_terrain_triplanar_contract_validation_and_unsupported_reader -v` | Windows, Python 3.14.7 | **PASS**, 1 test | Confirms required `ADM_terrain_triplanar_v1` data remains explicitly rejected until full consumer support is implemented. |
-| Current continuation | `python -m py_compile adm_blender\blender\props.py adm_blender\blender\shader_preview.py adm_blender\blender\ui.py adm_blender\tests\test_shader_preview.py; git diff --check` | Windows, Python 3.14.7 | **PASS** | Changed Blender modules/tests compile and no whitespace errors remain. |
-| Current continuation | `python adm-standard\tools\test_terrain_detail_maps.py -v` | Windows, Python 3.14.7 | **PASS**, 6 tests | Independent vectors verify smooth fade endpoints/midpoint, sRGB albedo blend modes, linear roughness blend modes, BC5/RNM normal composition, neutral missing/zero-strength inputs, and invalid fade/mode rejection. |
-| Current continuation | `python -m unittest adm_blender.tests.test_draft4.Draft4Tests.test_terrain_detail_maps_contract_validation_and_unsupported_reader adm_blender.tests.test_material_math.MaterialMathTest -v` | Windows, Python 3.14.7 | **PASS**, 18 tests | Detail Maps contract ranges, stable layer identity, fades, blend modes, and explicit required-extension rejection pass alongside existing material-math regressions. |
-| Current continuation | `python -m py_compile adm_blender\core\material_math.py adm_blender\core\validate.py adm_blender\tests\test_draft4.py adm-standard\tools\test_terrain_detail_maps.py; git diff --check` | Windows, Python 3.14.7 | **PASS** | Detail-map math, validation, and tests compile cleanly; the worktree has no whitespace errors. |
-| 2026-11-28 | `py -3.14 adm-standard\tools\test_terrain_detail_maps.py` | Windows, Python 3.14.7 | **PASS**, 6 tests | Rechecked independent fade, color/scalar blend, BC5/RNM, neutral, and invalid-input vectors. |
-| 2026-11-28 | `py -3.14 -m unittest adm_blender.tests.test_draft4` | Windows, Python 3.14.7 | **PASS**, 44 tests; 1 existing skip | Required Detail Maps extension validation now accepts a valid document and retains malformed-data diagnostics. |
-| 2026-11-28 | `py -3.14 -m unittest adm_blender.tests.test_draft4.Draft4Tests.test_terrain_detail_maps_contract_validation_and_supported_reader adm_blender.tests.test_material_math.MaterialMathTest` | Windows, Python 3.14.7 | **PASS**, 18 tests | Focused supported-reader validation and shared material-math regressions pass. |
-| 2026-11-28 | `& .\.venv\Scripts\python.exe tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' adm_blender\tests\test_shader_preview.py 900` | Windows, Blender 5.2.3 LTS | **PASS**, complete shader preview runtime suite | Cycles verifies sRGB albedo, both albedo and roughness blend modes, RNM normal composition, zero strength, negative UV scale, and camera-distance fade. Export validation accepts the required extension; role maps, ordered IDs, UV transforms, blend/fade settings, and `.blend` save/reload round-trip. Preview leaves authored Control Map weights unchanged. |
-| 2026-11-28 | `$root = (Get-Location).Path; $env:PYTHONPATH = "$root\appartus_world_tile;$root"; py -3.14 -m pytest -q appartus_world_tile\tests --tb=short` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 196 tests | Full World Tile suite passes, including required Detail Maps export with ADM validation enabled and the regression preserving Control Map pixels, visual weights, collider geometry, and physical face assignments. Five existing PyVista future warnings and a shutdown deallocator exception remain; process exit code is 0. |
-| 2026-11-28 | `$root = (Get-Location).Path; $env:PYTHONPATH = "$root\appartus_world_tile;$root"; py -3.14 -m pytest -q appartus_world_tile\tests\test_export.py::ExportTest::test_detail_maps_preserve_control_weights_and_physical_collision_assignments --tb=short` | Windows, Python 3.14.7 | **PASS**, 1 test | Rechecks the required-extension export/validation path and unchanged visual and physical data. |
-| 2026-11-28 | `py -3.14 -m compileall -q adm_blender\blender\props.py adm_blender\blender\shader_preview.py adm_blender\blender\materials.py adm_blender\blender\ui.py adm_blender\core\constants.py adm_blender\tests\test_shader_preview.py adm_blender\tests\test_draft4.py appartus_world_tile\tests\test_export.py; git diff --check` | Windows, Python 3.14.7 | **PASS** | Changed implementation/tests compile and the worktree diff has no whitespace errors. |
-| Current continuation | `$env:PYTHONPATH='C:\Users\adolf\GitHub\ADM'; Set-Location 'C:\Users\adolf\GitHub\ADM\appartus_world_tile'; python -m unittest tests.test_terrain_setup.TerrainSetupTest.test_detail_maps_are_packaged_and_settings_round_trip_in_preset tests.test_terrain_setup.TerrainSetupTest.test_surface_normal_strength_validates_bounds_and_legacy_default tests.test_export.ExportTest.test_detail_maps_preserve_control_weights_and_physical_collision_assignments tests.test_terrain_wizard.TerrainWizardTest.test_detail_maps_render_and_distance_fade_is_neutral_at_endpoints tests.test_terrain_wizard.TerrainWizardTest.test_shader_auto_upgrade_requires_opt_in_and_respects_legacy_and_unknown_data -v` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 5 tests | World Tile Normal Strength preset persistence and range validation pass. VTK rendering measures a visible full-versus-half strength change and confirms zero strength matches the neutral baseline. Required export preserves Control Map pixels, `COLOR_1` weights, collider geometry, and physical face assignments. The export fixture selects the explicit 2.1.0 terrain profile. Cross-reader projection/composition parity remains open. |
-| Current continuation | `$root=(Get-Location).Path; $env:PYTHONPATH="$root\appartus_world_tile;$root"; Set-Location "$root\appartus_world_tile"; python -m unittest tests.test_terrain_setup tests.test_export tests.test_terrain_wizard -q` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 158 tests | Entire terrain setup, ADM export, and terrain wizard modules pass after World Tile Normal Strength integration. One existing PyVista future warning and a Python 3.14 PyVista deallocator exception during shutdown remain; test process exits 0. |
-| Current continuation | `$root=(Get-Location).Path; $env:PYTHONPATH="$root\appartus_world_tile;$root"; Set-Location "$root\appartus_world_tile"; python -m unittest tests.test_terrain_setup tests.test_export tests.test_terrain_wizard -q` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 161 tests | Full terrain setup, ADM export, and terrain wizard modules pass with Blend Softness. AWTP v19 project and preset persistence, required-extension export, Control Map preservation, physical assignments, and rendered final-weight matching pass. One existing PyVista future warning and shutdown deallocator exception remain; process exits 0. |
-| Current continuation | `python adm-standard\tools\test_terrain_layer_blend_softness.py` | Windows, Python 3.14.7 | **PASS**, 4 tests | Independent vectors, permutation and zero-weight invariants, invalid inputs, and tiny/large finite weights pass. |
-| Current continuation | `python -m unittest adm_blender.tests.test_material_math adm_blender.tests.test_draft4 -q` | Windows, Python 3.14.7 | **PASS**, 66 tests; 1 existing skip | Blend Softness reference math and required-extension validation pass alongside material-math and ADM validation regressions. |
-| Current continuation | `python tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' adm_blender\tests\test_shader_preview.py 900` | Windows, Blender 5.2.3 LTS | **PASS**, complete shader preview runtime suite | Cycles renders final weights `0.22400922 / 0.77599066` for the `0.25 / 0.75` input with layer softness `0 / 1`, matching the shared reference vector; authored `COLOR_1` weights remain unchanged. Required extension export/import, `.blend` save/reload, and related preview regressions pass. |
-| Current continuation | `$env:MISSION_SHADER_BASE=(git rev-parse HEAD).Trim(); python adm-standard\tools\check_shader_registry_changes.py --base-revision-env MISSION_SHADER_BASE` | Windows, Python 3.14.7; base `6a2718cb5698a7355df6394f08b392f114b450f0` | **PASS** | Changed profile `adm.terrain.four_layer@2.2.0` and its Blend Softness contract are recorded; all 48 profiles, revision records, and historical publication checks pass. |
+## M2 ADM Studio validation and manifest bounds
+- ADM Studio independently validates `ADM_material_system_v1` payloads against
+  the generated material registry. Validation covers exact family/feature
+  identities, typed and ranged parameters, layer and physical-material
+  references, feature dependencies and conflicts, texture bounds, vertex
+  binding semantics/references, and collection limits. Required family or
+  feature behavior also requires `ADM_material_system_v1` in
+  `extensionsRequired`.
+- `adm-studio/src/adm/container.ts` rejects binary and raw-JSON manifests above
+  the shared 16 MiB limit before decoding and refuses to write oversized
+  manifests. It also rejects unsafe 64-bit offsets and lengths before
+  calculating container boundaries.
+- ADM Studio checks: `npm run lint`, `npm test` (**42 passed**),
+  `npm run test:renderer` (**5 passed**), `npm run test:interop`
+  (**15 passed**), and `npm run build`: **PASS**. The production build reports
+  existing Vite configuration and large-chunk warnings; tests report the
+  existing BC7 portable-fallback diagnostic.
+- `git diff --check`: **PASS**.
+- The last `.\build.bat -CheckOnly` completed successfully before this Studio
+  increment. Its output was redirected because it exceeded the tool display
+  limit; the current Studio changes are covered by the focused matrix above.
 
-| Current continuation | `python adm-standard\tools\test_terrain_layer_porosity.py` | Windows, Python 3.14.7 | **PASS**, 2 tests | Ordered metadata vectors and valid/invalid range expectations pass. |
-| Current continuation | `python -m unittest adm_blender.tests.test_draft4` | Windows, Python 3.14.7 | **PASS**, 47 tests; 1 existing skip | Valid ordered IDs/profile, declaration rules, optional-reader behavior, count, ranges/non-finite values, and unknown-field rejection pass. |
-| Current continuation | `& 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' -b --factory-startup --python-exit-code 1 --python .\adm_blender\tests\test_shader_preview.py` | Windows, Blender 5.2.3 LTS | **PASS**, complete shader preview runtime suite | Porosity metadata leaves Cycles pixels unchanged and survives optional export/import plus `.blend` save/reload. The initial float-equality fixture used non-exact binary fractions; replacing them with exactly representable values resolved the assertions. Existing Blender dependency-cycle warnings remain. |
-| Current continuation | `$env:PYTHONPATH = "C:\Users\adolf\GitHub\ADM\appartus_world_tile;C:\Users\adolf\GitHub\ADM"; python -m pytest appartus_world_tile\tests\test_terrain_setup.py appartus_world_tile\tests\test_export.py appartus_world_tile\tests\test_terrain_wizard.py -q` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 163 tests | Covers AWTP v20/preset v11 round trips, bounds/defaults, GUI authoring, optional export and unchanged Control Map/physical collider data. Five existing PyVista future warnings and a Python 3.14 shutdown deallocator warning; process exit code 0. |
-| Current continuation | `python -m py_compile` on changed Python implementation/test files; `git diff --check` | Windows, Python 3.14.7 | **PASS** | Changed modules compile and no whitespace errors remain. |
-| Current continuation | `python adm-standard\tools\test_parallax_self_shadow.py` | Windows, Python 3.14.7 | **PASS**, 1 vector suite | Golden cases cover a flat surface, an occluding ridge, strength, bias, below-horizon light, deterministic adaptive-step rounding, and missing height data. The first run exposed an incorrect expected POM step count in one fixture; the expected crossing was corrected to two view samples, then the suite passed. |
-| Current continuation | `python -m unittest adm_blender.tests.test_material_math adm_blender.tests.test_draft4 -q` | Windows, Python 3.14.7 | **PASS**, 70 tests; 1 existing skip | POM behavior remains unchanged; self-shadow math, invalid-input bounds, extension declarations, POM-height prerequisites, and required-reader rejection pass. |
-| Current continuation | `python adm-standard\tools\run_tests.py` | Windows, Python 3.14.7 | **PASS**, 25 checks | Standard container conformance fixtures pass. |
-| Current continuation | `python -m py_compile` on changed material math, validator, tests, and standard vector runner; `git diff --check` | Windows, Python 3.14.7 | **PASS** | Self-shadow contract code compiles and the current diff has no whitespace errors. |
-| Current continuation | `python adm-standard\tools\test_parallax_self_shadow.py -v` | Windows, Python 3.14.7 | **PASS**, 1 vector suite | Updated the self-shadow runner to pass POM `pomMinSteps`/`pomMaxSteps` separately from light-ray `minSteps`/`maxSteps`. The adaptive-light vector uses six POM steps and separate light steps; step-bound assertions now check each limit independently. |
-| Current continuation | `python -m unittest adm_blender.tests.test_material_math adm_blender.tests.test_draft4 -q` | Windows, Python 3.14.7 | **PASS**, 70 tests; 1 existing skip | POM and self-shadow reference regressions, invalid step bounds including POM bounds, extension validation, and unsupported-reader handling pass. |
-| Current continuation | `python adm-standard\tools\run_tests.py` | Windows, Python 3.14.7 | **PASS**, 25 checks | Standard container conformance fixtures pass. |
-| Current continuation | `python -m py_compile adm_blender\core\material_math.py adm_blender\tests\test_material_math.py adm-standard\tools\test_parallax_self_shadow.py; git diff --check` | Windows, Python 3.14.7 | **PASS** | Updated math, tests, and vector runner compile; no whitespace errors. |
-| Current continuation | `python adm-standard\tools\test_parallax_self_shadow.py -v` | Windows, Python 3.14.7 | **PASS**, 1 vector suite | The view ray uses `pomMinSteps`/`pomMaxSteps`, independent of the self-shadow light-ray `minSteps`/`maxSteps`; the vector deliberately uses different limits. |
-| Current continuation | `python adm-standard\tools\test_material_displacement.py -v` | Windows, Python 3.14.7 | **PASS**, 2 vector tests | Covers signed meter offsets, inversion, zero/maximum clamps, disabled and baked states, conservative bounds, and the bounded uniform-subdivision count. |
-| Current continuation | `python -m unittest adm_blender.tests.test_material_math adm_blender.tests.test_draft4 -q` | Windows, Python 3.14.7 | **PASS**, 73 tests; 1 existing skip | Self-shadow step separation and displacement math, invalid values, material extension declarations, texture/UV validation, baked double-application rejection, and unsupported required-reader behavior pass. |
-| Current continuation | `python adm-standard\tools\test_reference_catalog.py` | Windows, Python 3.14.7 | **PASS**, 8 categories | Confirms the new displacement expectation and runner are registered in the material reference catalog; no interoperability claim is made. |
-| Current continuation | `python -m py_compile` on changed displacement/self-shadow modules and tests; `git diff --check` | Windows, Python 3.14.7 | **PASS** | All changed Python modules compile and the diff has no whitespace errors. |
-| Current continuation | `python adm-standard\tools\test_material_distance_lod.py -v` | Windows, Python 3.14.7 | **PASS**, 1 vector suite | Verifies recommended band selection, smoothstep transitions between adjacent feature sets, normalized band weights, and use of the final band beyond its declared end. |
-| Current continuation | `python -m unittest adm_blender.tests.test_material_math adm_blender.tests.test_draft4 -q` | Windows, Python 3.14.7 | **PASS**, 76 tests; 1 existing skip | Includes displacement and distance-LOD reference math, invalid bounds/ranges/features, extension declaration rules, and unsupported required displacement handling. |
-| Current continuation | `python adm-standard\tools\test_reference_catalog.py` | Windows, Python 3.14.7 | **PASS**, 8 categories | Confirms displacement and material Distance LOD expectation files and independent runners are registered; no interoperability claim is made. |
-| Current continuation | `python -m py_compile` on changed displacement, Distance LOD, and self-shadow modules/tests; `git diff --check` | Windows, Python 3.14.7 | **PASS** | All changed Python modules compile; no whitespace errors. |
-| Current continuation | `python -m unittest adm_blender.tests.test_gputex adm_blender.tests.test_draft4 -q` | Windows, Python 3.14.7 | **PASS**, 83 tests; 1 existing skip | BC5 role-fallback valid/invalid cases and existing GPU/ADM validation regressions pass. |
-| Current continuation | `python adm-standard\tools\test_texture_role_fallback.py` | Windows, Python 3.14.7 | **PASS**, 4 vectors | Independently verifies decoded BC5 XY reconstruction, normalization, outside-unit-disk behavior, and RGB UNORM encoding. |
-| Current continuation | `python adm-standard\tools\test_reference_catalog.py` | Windows, Python 3.14.7 | **PASS**, 8 categories | Confirms the texture role-fallback expectation file and independent runner are registered. |
-| Current continuation | `& '.venv\Scripts\python.exe' tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' adm_blender\tests\test_bc5_normal_import_blender.py 300` | Windows, Blender 5.2.3 LTS | **PASS**, DDS/KTX2 | Embedded/external export, external resolved-image validation, exact BC5 byte retention, generic fallback retention, reconstructed RGB fallback, sampler, UV 1, normal strength, layered shader references, import/re-export, and `.blend` save/reload pass. Existing Blender dependency-cycle and deprecation warnings remain. |
-| Current continuation | `python -m py_compile adm_blender\core\constants.py adm_blender\core\validate.py adm_blender\blender\materials.py adm_blender\tests\test_gputex.py adm_blender\tests\test_bc5_normal_import_blender.py adm-standard\tools\test_texture_role_fallback.py; git diff --check` | Windows, Python 3.14.7 | **PASS** | Changed implementation, tests, and runner compile; diff whitespace check passes. |
-| Current continuation | `python -m unittest adm_blender.tests.test_gputex -q`; `python adm-standard\tools\test_reference_catalog.py` | Windows, Python 3.14.7 | **PASS**, 33 codec tests; catalog 8 categories | Covers GPU format parsing/encoding and validates the expanded material-test catalog references. |
-| Current continuation | `python -m unittest tests.test_terrain_wizard.TerrainWizardTest.test_scalar_maps_pack_without_resampling_or_losing_height_precision tests.test_terrain_wizard.TerrainWizardTest.test_detailed_terrain_preview_renders_pom_and_keeps_fast_modes tests.test_terrain_wizard.TerrainWizardTest.test_four_layer_pom_renders_and_reports_texture_exhaustion -q` | Windows, Python 3.14.7; from `appartus_world_tile` | **PASS**, 3 tests | Same-size float-channel packing preserves 16-bit height values; detailed-preview memory and texture-unit exhaustion are reported. PyVista emitted an ignored deallocator warning after test completion. |
-| Current continuation | `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_texture_formats.py' 300` | Windows, Blender 5.2.3 LTS | **PASS** | Verified exact source-byte/mip preservation for selected DDS/KTX2 formats, R16 and multichannel 16-bit fallbacks, project save/reload, explicit precision-loss reporting, and edited-image stale-source rejection. Blender logged expected unsupported-KTX decode attempts while testing fallback paths. |
-| Current continuation | `python -m unittest tests.test_terrain_wizard.TerrainWizardTest.test_decoded_texture_budget_counts_allocations_without_a_shared_cache tests.test_terrain_wizard.TerrainWizardTest.test_scalar_maps_pack_without_resampling_or_losing_height_precision tests.test_terrain_wizard.TerrainWizardTest.test_detailed_terrain_preview_renders_pom_and_keeps_fast_modes tests.test_terrain_wizard.TerrainWizardTest.test_four_layer_pom_renders_and_reports_texture_exhaustion -q` | Windows, Python 3.14.7; from `appartus_world_tile` | **PASS**, 4 tests | A regression now verifies cumulative decoded-byte accounting when the preview caller supplies a budget but no shared cache. |
-| Current continuation | `git diff --check` | Windows | **PASS** | No whitespace errors after GPU resource contract and mission-record updates. |
-| Current continuation | `$env:PYTHONPATH = Join-Path (Get-Location) 'appartus_world_tile'; C:\Python314\python.exe -m pytest appartus_world_tile\tests\test_export.py -q --tb=short` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 64 tests | Verifies globally shared world-space Control Map images per stable four-surface palette, consistent mappings and image bytes across tiles, size-limit preflight before output, old-index invalidation, and unchanged physical collider assignments. One existing PyVista deallocator warning appears after the passing result; exit code is 0. |
-| Current continuation | `C:\Python314\python.exe .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_shader_preview.py' 600` | Windows, Blender 5.2.3 LTS, Cycles CPU | **PASS**, complete shader preview runtime suite | Adjacent world-planar tiles sample one shared 256-by-256 Control Map at high minification; every edge sample matches the 0.5/0.5 vector within 0.02, and paired seam samples agree within 0.02. Existing dependency-cycle warnings remain. This is one minification fixture, not proof for every mip level or cross-palette border. |
-| Current continuation | `$env:PYTHONPATH = Join-Path (Get-Location) 'appartus_world_tile'; C:\Python314\python.exe -m pytest appartus_world_tile\tests\test_terrain_wizard.py -q --tb=short` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 95 tests | Covers stochastic Wizard/project/preset persistence, bounded settings, deterministic and seed-dependent sampling, neutral variation, color/scalar/height/normal/emission/Detail Maps, Parallax/POM, shared-source tile seams, compensated floating-origin shifts, and per-tap minification. Five existing PyVista future warnings remain. |
-| Current continuation | `$env:PYTHONPATH = Join-Path (Get-Location) 'appartus_world_tile'; C:\Python314\python.exe -m pytest appartus_world_tile\tests\test_export.py -q --tb=short` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 64 tests | Stochastic preview settings do not emit the unsupported ADM extension or alter exported Control Map pixels, collider geometry, or physical face assignments. A Python 3.14 PyVista deallocator warning appears after the passing result; exit code is 0. |
-| Current continuation | `$env:PYTHONPATH = Join-Path (Get-Location) 'appartus_world_tile'; C:\Python314\python.exe -m pytest appartus_world_tile\tests\test_terrain_wizard.py -k stochastic_preview -q --tb=short` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 4 tests | Post-suite targeted rerun verifies stochastic Detail Maps use shared taps and weights, with per-tap POM offsets, and confirms shared-source tile seams. |
-| Current continuation | `$env:PYTHONPATH = Join-Path (Get-Location) 'appartus_world_tile'; C:\Python314\python.exe -m pytest appartus_world_tile\tests\test_terrain_wizard.py -k stochastic_vtk_tap_matches_reference -q --tb=short` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 1 test | Compares rendered GLSL UVs and weights for all four taps with independent reference math at three positive/negative cell coordinates, including seeds `0xFFFFFFFF` and `0x80000000`; screenshot color-path tolerance is 0.03. |
-| Current continuation | `$env:PYTHONPATH = Join-Path (Get-Location) 'appartus_world_tile'; C:\Python314\python.exe -m pytest appartus_world_tile\tests\test_terrain_wizard.py -k 'stochastic_preview_uses_shared_source_coordinates_at_tile_seams or stochastic_preview_uses_per_tap_mips_for_minified_textures' -q --tb=short` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 2 tests | Verifies stable source coordinates preserve the stochastic pattern after a 4096-unit floating-origin shift. Checker renders match their filtered average at four minification scales and retain visible detail when magnified. |
-| Current continuation | `C:\Python314\python.exe -m pytest appartus_world_tile\tests\test_terrain_wizard.py -k control_map_minification_uses_mip_levels -q --tb=short` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 1 test | Compares every rendered Control Map pixel with the shared linear 0.5/0.5 vector at three minification scales; magnification still resolves the checker. A Python 3.14 PyVista deallocator warning appears after the passing result. |
-| Current continuation | `$env:PYTHONPATH = Join-Path (Get-Location) 'appartus_world_tile'; C:\Python314\python.exe -m pytest appartus_world_tile\tests\test_terrain_wizard.py appartus_world_tile\tests\test_export.py -q --tb=short` | Windows, Python 3.14.7; offscreen VTK | **PASS**, 159 tests | Full Wizard and export regression suites passed after adding stochastic origin/mip coverage and extending Control Map mip checks to three minification scales. Five existing PyVista future warnings remain. |
-| Current continuation | `python -m py_compile` on changed World Tile modules, tests, and `render_advanced_reference.py`; `git diff --check` | Windows, Python 3.14.7 | **PASS** | Changed Python files compile and the diff has no whitespace errors. The reference renderer accepts both its bundled eight-material fixture and the generated ten-material fixture. |
+## M2 layered PBR reference math
+- Added `blend_layer_surface` to the Blender-independent material math module
+  and `blendLayerSurface` to ADM Studio. Both normalize layer weights using
+  the stable first-layer zero-sum fallback, then blend linear base color,
+  metallic, roughness, and emissive values arithmetically. Normal composition
+  remains a separate weighted-vector operation.
+- Both runtimes consume
+  `adm-standard/fixtures/expectations/material_layer_blending_v1.json`; its
+  cases cover one, two, and four layers, the zero-sum fallback, scalar values,
+  and color/emissive channels. Invalid weight, length, dimensionality, and
+  non-finite inputs have focused rejection tests.
+- `python -m unittest adm_blender.tests.test_material_math -v`: **PASS**,
+  28 tests.
+- ADM Studio `npm run lint`, `npm test` (**44 passed**), `npm run
+  test:renderer` (**5 passed**), `npm run test:interop` (**15 passed**), and
+  `npm run build`: **PASS**. Existing Vite build warnings and BC7 fallback
+  diagnostic remain.
+- `.\build.bat -CheckOnly`: **PASS**, all 45 steps passed, 0 failures, 7
+  skips. The 1.24.48 version remained unchanged and packaging was skipped.
+  Reports: `dist/check-report-1.24.48.txt` and
+  `dist/qa-report-1.24.48.json`.
 
-## Required evidence before closeout
-- Normative contract fixtures and deterministic reference math.
-- Palette conflict, strict/approximate export, pixel/seam, slot permutation,
-  mixed LOD and irregular/curved terrain render tests.
-- Control/Macro Map, anti-tiling, triplanar, detail, self-shadowing and
-  displacement vectors including edge cases and bounded resource use.
-- Physical registry, collider assignment/query, independent collision,
-  boundary refinement and round-trip tests.
-- BC5 fallback/source-byte preservation plus R16, mipmap and embedded/external
-  GPU texture cases.
-- World Tile old/new persistence, GUI binding, generation, selective
-  invalidation, portability and atomic export.
-- Blender runtime registration, node/render tests, import/export, save/reload,
-  collider and texture cases.
-- Consumer support audit and actual rendered artifacts.
-- Package integrity and isolated installation checks.
+## M2 runtime resource diagnostics
+- `resolve_features` now accepts an `available_resources` map with strict
+  Boolean availability values. It reports registry fallbacks for missing
+  family and active-feature resources, removes optional features whose
+  required resource declares `REJECT_REQUIRED_INSTANCE`, and rejects required
+  features blocked by that resource. Unknown resource IDs and invalid
+  availability values are rejected.
+- `python -m unittest adm_blender.tests.test_material_system -v`: **PASS**,
+  12 tests, including runtime fallbacks, optional omission, required-resource
+  rejection, and capability-input validation.
+- `python -m unittest adm_blender.tests.test_material_math adm_blender.tests.test_material_system adm_blender.tests.test_draft4 -q`:
+  **PASS**, 91 tests, 1 existing skip.
+- `.\build.bat -CheckOnly`: **PASS**, all 45 steps passed, 0 failures, 7
+  skips. The 1.24.48 version remained unchanged and packaging was skipped.
+  Reports: `dist/check-report-1.24.48.txt` and
+  `dist/qa-report-1.24.48.json`.
+
+## Local Vulkan capability inspection
+- Measured on 2026-11-30 at 21:16 +01:00 with `vulkaninfo`,
+  `nvidia-smi --query-gpu=name,driver_version,memory.total,memory.free,compute_cap --format=csv,noheader`,
+  and Blender 5.2.3 Cycles device enumeration.
+- Vulkan instance API: 1.4.363. NVIDIA GeForce RTX 4070: device API 1.4.341,
+  driver 610.88, 2D image limit 32,768, per-stage sampler and sampled-image
+  descriptor limits 1,048,576 each, and maximum anisotropy 16. Vulkan reported
+  memory heaps of 11.73/15.54 GiB with budgets of 10.98/14.79 GiB.
+- AMD Radeon(TM) Graphics: device API 1.4.315, driver 25.10.42, 2D image
+  limit 16,384, per-stage sampler and sampled-image descriptor limits
+  4,294,967,295 each, and maximum anisotropy 16. Vulkan reported heaps of
+  5.26/10.53 GiB with budgets of 5.00/10.00 GiB.
+- At the same observation, `nvidia-smi` reported 12,282 MiB total and
+  9,852 MiB free on the RTX 4070. Blender enumerated CUDA and OptiX on the
+  NVIDIA device, HIP on the AMD device, and a CPU device.
+- **Capability inspection only; not a resource-budget benchmark.** No material
+  workload measured texture/sampler consumption, GPU-memory deltas, pipeline
+  variant counts, or render cost. These workstation measurements do not
+  establish PS5/Echo3D limits. M1 numeric budgets, supported-target matrix,
+  renderer conformance, and 8-layer support remain open.
+
+## M3–M5 material reference and resolver increment
+- Standard PBR reference evaluation now validates the core factors and defines
+  OPAQUE, MASK, and BLEND coverage. Existing layered PBR reference math covers
+  weighted factors for 1, 2, and 4 layers; eight-layer support remains
+  rejected and unmeasured.
+- Transmission, Organic, Fiber, Water, and Interactive Surface now have
+  focused Python reference calculations. Material resolver tests verify
+  declared missing-resource fallbacks for each family and preserve stable
+  physical-surface metadata during preset resolution. These are reference
+  results, not renderer conformance.
+- Built-in presets resolve from registry data; custom preset definitions
+  resolve to family/feature payloads without serializing preset names.
+  Parameter resolution applies stable-address authored values, animation
+  output, and per-instance overrides in that order. Numeric animation supports
+  linear or step sampling; Boolean and enum definitions require explicit
+  `STEP`. Vertex bindings resolve one RGBA sample, use zero for absent
+  attributes, normalize layer weights, and select the first stable layer when
+  the sum is zero.
+- The material extension schema now permits only 1, 2, or 4 Layered Surface
+  layers; semantic validation reports other counts as unsupported or
+  unproven.
+- `python -m unittest adm_blender.tests.test_material_math adm_blender.tests.test_material_system -q`:
+  **PASS**, 48 tests.
+- `python adm-standard/tools/test_material_registry.py`: **PASS**, 7 families,
+  33 modules, 21 presets, 48 transition profiles, and material payload schema
+  checks.
+- `git diff --check`: **PASS**.
+- `.\build.bat`: **PASS**, all configured Python, ADM standard, conformance,
+  registry, and Blender integration steps. It created
+  `dist/adm_tools-1.24.51.zip` and reports at
+  `dist/build-report-1.24.51.txt`, `dist/qa-report-1.24.51.json`, and
+  `dist/qa-report-1.24.51.md`. Seven expected skips remain for absent or
+  unapproved external fixtures.
+- Blender/Studio family renderers, serialized material animation integration,
+  authoring UI, Cycles/WebGL sensitivity renders, terrain regressions,
+  collision/export regressions, supported-target budgets, and 8-layer
+  performance remain open.
+
+## M3 Blender Layered Surface preview increment
+- `adm_blender/blender/materials.py` routes imported or authored material-system
+  payloads on CORE materials through `build_material_system_preview`. Layered
+  Surface previews currently compose factor-only base color, alpha, metallic,
+  roughness, and emission values. `COLOR_1` bindings drive normalized layer
+  weights; zero total weight selects the first stable layer. Unsupported
+  family effects, layer textures, and runtime resource fallbacks are reported
+  on the material. Existing non-CORE shader previews take precedence and report
+  that material-system effects are not composed with that profile.
+- `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_shader_preview.py' 240`:
+  **PASS**, Blender 5.2.3. Cycles socket bakes verify 1, 2, and 4 layers,
+  red/blue one-hot weights, normalized 2- and 4-layer blends, zero-weight
+  fallback, and independently weighted alpha. The full shader-preview test
+  reports `RESULT: PASS`.
+- `python -m unittest adm_blender.tests.test_material_math adm_blender.tests.test_material_system -q`:
+  **PASS**, 48 tests. `python -m py_compile` on the changed Blender modules
+  and preview test, and `git diff --check`: **PASS**.
+- This verifies Blender's factor-only Layered Surface graph, not final
+  lighting equivalence. Texture sampling, non-vertex blend modes, specialized
+  material families, Studio rendering, serialized family animation, terrain
+  and collision regressions, target budgets, and 8-layer support remain open.
+- After preserving existing previews for non-CORE materials,
+  `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_material_height_blender.py' 600`:
+  **PASS**, Blender 5.2.3. Terrain Control Map, Macro Color/Normal, height,
+  import/export, and `.blend` save/reload regressions pass.
+- `.\build.bat`: **PASS**, 46 configured steps, 7 expected external-fixture
+  skips. It created `dist/adm_tools-1.24.52.zip` and
+  `dist/build-report-1.24.52.txt`; the manifest and exporter generator report
+  version 1.24.52.
+- M3 texture integration increment:
+  - `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' .\adm_blender\tests\test_shader_preview.py 240`:
+    **PASS**, Blender 5.2.3. Cycles socket bakes verify sRGB base-color and
+    emissive textures render green, a linear metallic texture samples `0.35`,
+    and a linear roughness texture samples `0.25`; factor, alpha, and
+    1/2/4-layer weight cases also pass.
+  - `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' .\adm_blender\tests\test_material_height_blender.py 240`:
+    **PASS**, Blender 5.2.3. A material-system texture reference imports to a
+    stable parameter-path record, preserves its sRGB role, UV index, and
+    sampler, remaps on export, and survives `.blend` save/reload and re-export.
+    Existing terrain Control Map, Macro Color/Normal, height, and importer
+    regressions pass.
+  - `python -m adm_blender.tests.test_material_system`: **PASS**, 17 tests.
+  - Python compile checks pass. These tests establish texture sampling and
+    round-trip behavior, not lit-BSDF equivalence. Normal/AO/height layer maps,
+    full specialized-family rendering, Studio rendering, family animation
+    interchange, target budgets, and 8-layer support remain open.
+
+## M3 Layer-weight source modes
+- `python -m unittest adm_blender.tests.test_material_math adm_blender.tests.test_material_system -q`:
+    **PASS**, 50 tests. Reference checks cover RGBA and implicit-RGB texture
+    weights, vertex/texture multiplication, masked override, modulation,
+    normalization policy, and both zero-sum policies.
+- `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_shader_preview.py' 300`:
+    **PASS**, Blender 5.2.3. Cycles socket bakes verify all six modes on a
+    four-layer material. Inputs `(0.75, 0.25, 0, 0)`, strength `0.5`, and a
+    green-channel weight map produce: TEXTURE_RGBA and VERTEX_MULTIPLY
+    `(0.375, 0.625, 0, 0)`; VERTEX_OVERRIDE with mask `(0.5, 1, 1, 1)`
+    `(9/19, 10/19, 0, 0)`; VERTEX_MODULATE `(0.375, 0.625, 0, 0)`;
+    VERTEX_ONLY `(0.75, 0.25, 0, 0)`. An implicit-RGB map `(0.25, 0.25, 0.5)`
+    produces `(0.25, 0.25, 0.5, 0)`.
+- `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_material_height_blender.py' 600`:
+    **PASS**, Blender 5.2.3. The linear `weight_texture` parameter imports with
+    its UV set and sampler, remaps on export, and survives `.blend` save/reload
+    and re-export.
+- `python adm-standard\tools\build_material_registry.py --check` and
+    `python adm-standard\tools\test_material_registry.py`: **PASS**. The generated
+    Python and Studio registries match; schema/semantic validation passes for
+    seven families, 33 modules, 21 presets, and 48 transition profiles.
+- `npm run lint` and `npm test` in `adm-studio`: **PASS**, TypeScript typecheck
+    and 44 tests. This validates the generated registry and payload validation;
+    it does not establish Studio rendering.
+- `npm run test:renderer` in `adm-studio`: **PASS**, five WebGL renderer tests.
+    The viewport extension-status test reports required material-system
+    rendering as unsupported rather than implying complete support. A later
+    increment adds partial Layered Surface rendering and a sixth pixel test.
+- `.\build.bat -CheckOnly`: **PASS**, 45 steps, 0 failures, and 7 expected
+    external-fixture skips. The build left version 1.24.52 unchanged and did not
+    create a release package.
+- These results implement the declared weight formulas in Blender and the
+    Python reference evaluator. They do not cover full lit-material equivalence,
+    Studio rendering, other Standard PBR features, specialized-family render
+    conformance, animation interchange, or 8-layer/resource budgets.
+
+## M3 Blender Standard PBR alpha preview
+- `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_shader_preview.py' 300`:
+  **PASS**, Blender 5.2.3, Cycles CPU. Socket bakes verify OPAQUE returns
+  alpha `1.0` from fallback alpha `0.3`; MASK returns `1.0` at alpha/cutoff
+  `0.5` and `0.0` at alpha `0.49`; BLEND preserves alpha `0.35` and selects
+  Blender's `BLENDED` surface method.
+- MASK implements the contract's inclusive cutoff with a float comparison
+  tolerance. The test verifies socket evaluation and Blender surface-method
+  selection, not final compositing in a rendered scene. Other Standard PBR
+  features and Studio rendering remain open.
+
+## M4 Blender specialized-family preview increment
+- `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_shader_preview.py' 300`:
+  **PASS**, Blender 5.2.3, Cycles CPU. Tests compare family defaults with
+  controlled overrides and check Base Color, Transmission Weight, IOR,
+  Subsurface Weight/Scale, Roughness, and Anisotropic inputs for
+  Transmission, Organic, Fiber, and Water. Interactive Surface checks the
+  static fallback color, UNLIT emission strength (3.0 then 0.75), and the
+  unavailable runtime-content diagnostic. Each approximation reports its
+  unsupported behavior.
+- The test exposed Blender 5.2's Principled BSDF socket name `Anisotropic`;
+  the preview now uses that supported input for Fiber anisotropy.
+- The Cycles checks bake graph sockets or inspect directly authored socket
+  values. They verify parameter routing and sensitivity, not final lit output,
+  scattering, directional lobes, volumetric transmission, or water depth and
+  wave behavior. Full M4 renderer conformance remains open.
+
+## M3 ADM Studio Layered Surface pixel output
+- `npm run lint` and `npm test` in `adm-studio`: **PASS**, TypeScript typecheck
+  and 44 tests.
+- `npm run test:renderer` in `adm-studio`: **PASS**, six WebGL renderer tests.
+  The new test renders the actual injected viewport shader and reads back
+  `diffuseColor.r`, roughness, metallic, and emissive values from a
+  four-layer material. It covers mixed `COLOR_0`/`COLOR_1` bindings, all six
+  vertex/texture weight modes, sRGB base-color sampling, TEXCOORD_1 selection,
+  the RGB-implicit fourth channel, two-layer height blending, both normalization
+  policies, both zero-sum policies, and missing-texture fallback.
+- Pixel outputs match expected factor/weight results within three 8-bit channel
+  values. Examples: vertex-only `(64, 89, 64, 89)`, texture-RGBA
+  `(45, 70, 45, 70)`, RGB-implicit `(102, 123, 102, 123)`, per-layer override
+  `(49, 75, 49, 75)`, and unweighted zero-sum `(115, 127, 115, 127)`.
+- Applying an sRGB texel `(128, 255, 255, 255)` to the first layer changes
+  `(64, 89, 64, 89)` to `(59, 89, 64, 89)`, isolating base-color texture
+  sampling while leaving roughness, metallic, and emissive channels unchanged.
+- With base weights `(0.25, 0.75)`, height samples `0.8` and `0.2`, transition
+  `0.2`, and full height-blend strength, readback changes from
+  `(64, 89, 64, 89)` to `(32, 58, 32, 58)`. The atlas path applies the
+  height-aware weights to base color, roughness, metallic, and emission.
+- A two-texel red/blue map and UV1 fixed at `0.75` produce a red-channel
+  difference greater than 40 8-bit values between UV0 and UV1 sampling.
+- The test replaces the opaque-fragment output with factor channels. It
+  verifies WebGL factor and weight evaluation, not lighting, normal response,
+  scene compositing, full extension conformance, or Studio family parity.
+- `git diff --check`: **PASS**. The full `.\build.bat -CheckOnly` matrix has
+  not been rerun after this increment; no version bump or release package was
+  created.
+
+## M3 ADM Studio Standard PBR texture slots
+- `npm run lint` in `adm-studio`: **PASS**.
+- `npm run test:renderer` in `adm-studio`: **PASS**, nine WebGL renderer
+  tests. The new test exercises the shared Standard PBR material factory used
+  by the viewport and arena runtime, attaches the actual viewport shader, and
+  reads pixels from a Three.js render target.
+- The test checks measured base-color sRGB texel/factor output `(44, 7, 1)`,
+  metallic-roughness G/B output `(32, 143)`, normal-map response with scale
+  `0.5` (encoded red `159 ± 5`), and emissive sRGB texel/factor output
+  `(28, 10, 1)`. It also confirms the AO map attenuates ambient diffuse,
+  sampler/filter and U/V wrapping, UV1 selection, `flipY = false`, and each
+  slot's color space and strength.
+- This test covers core Standard PBR map wiring and actual shader sampling;
+  its factor readback replaces the final opaque output and does not establish
+  lit-BSDF equivalence for all slots, scene compositing, or full
+  `ADM_material_system_v1` support. Layered occlusion and height effects remain
+  open in Blender.
+- A new WebGL render test verifies OPAQUE ignores base-color alpha, MASK
+  discards alpha below its cutoff, and BLEND composites using
+  `baseColorFactor.a`. It verifies BLEND disables depth writes and checks
+  actual back-face culling for `doubleSided`. This exposed and fixed the
+  shared factory's omission of base-color opacity.
+- After the alpha and Scales additions, `npm run test:renderer`: **PASS**, nine tests;
+  `npm run lint`, `npm test` (48 tests), and `npm run build`: **PASS**. The
+  build retains the existing Vite config-loader and chunk-size warnings.
+- `git diff --check`: **PASS**. The full `.\build.bat -CheckOnly` matrix has
+  not been rerun after this increment; no version bump or release package was
+  created.
+
+## M3 Blender Layered Surface normal maps
+- `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_shader_preview.py' 300`:
+  **PASS**, Blender 5.2.3, Cycles CPU. A linear tangent-space texel
+  `(0.75, 0.5, 1.0)` bakes to normal `(0.4472137, 0, 0.8944272)`;
+  `normal_strength = 0.5` changes it to `(0.2425357, 0, 0.9701425)`.
+- A two-layer case with weights `(0.25, 0.75)`, one neutral layer and one
+  mapped layer, bakes the normalized weighted normal
+  `(0.3422536, 0, 0.9396076)`. The preview no longer reports supported
+  `normal_texture` inputs as omitted.
+- These socket bakes verify tangent-map sampling, strength, and weighted
+  composition, not lit-BSDF equivalence. Layered occlusion and height texture
+  effects remain explicitly diagnosed as unsupported.
+- `python -m py_compile` on the changed Blender module and test, and
+  `git diff --check`: **PASS**. The full `.\build.bat -CheckOnly` matrix has
+  not been rerun after this increment.
+
+## M5 stable-address ADM_ANIM material-system slice
+- Added the `materialSystemParameter` target kind for exact family, layer, and
+  feature identities. The normative target fields and discrete value encoding
+  are documented in `ADM_material_system_v1.md`; the ADM core animation spec
+  now permits extension-defined targets only when their contracts are explicit.
+- `python -m unittest adm_blender.tests.test_draft4 adm_blender.tests.test_material_system -q`:
+  **PASS**, 73 tests with one existing skip. Coverage validates family/layer/
+  feature channels, compatible feature families, missing materials/layers,
+  exact-version mismatches, output dimensions, and enum STEP-only/index
+  constraints.
+- `python .\adm-standard\tools\build_material_registry.py --check` and
+  `python .\adm-standard\tools\test_material_registry.py`: **PASS**. Registry
+  schema tests now allow discrete animation only with explicit STEP metadata.
+- `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_material_system_animation_blender.py' 300`:
+  **PASS**, Blender 5.2.3. ADM_ANIM export/import/re-export preserves family,
+  stable layer, feature-instance, numeric and enum targets, values, and STEP
+  interpolation. Required missing/mismatched bindings reject; optional ones
+  report diagnostics. The test also verifies that mixed interpolation modes
+  are rejected instead of flattened, and that `.blend` save/reload preserves
+  the animation action and stable targets for re-export.
+- After adding registry-driven material-system controls, preview overlays, and
+  frame-change refresh:
+  `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_material_system_animation_blender.py' 300`:
+  **PASS**. The test verifies typed family/layer/feature overlays, unchanged
+  authored payloads, animated values at frames 1 and 25, enum controls, and
+  STEP-compatible key insertion.
+- `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_shader_preview.py' 300`:
+  **PASS**, Blender 5.2.3, Cycles CPU. A Transmission Weight socket bake
+  follows animated values of `0.25` and `0.75` at frames 1 and 25 while the
+  authored payload remains `0.0`.
+- Existing PBR and shader animation behavior remains covered by
+  `test_workflow.py`, which passed in Blender 5.2.3, including PBR and shader
+  channel export/import/re-export.
+- `git diff --check` and `py_compile` on changed Python files: **PASS**.
+  The new Blender test is included in `tools/build.ps1`.
+- The full `.\build.bat -CheckOnly` matrix was rerun after the Studio renderer
+  and material-system animation increments; see the final matrix record below.
+- Blender's panel edits keyable animation values for registry-declared
+  animatable parameters; it does not edit non-animatable authored parameters.
+  ADM Studio animation playback remains open.
+
+## M3 Studio layered occlusion and M5 animation playback increment
+- ADM Studio `npm run lint`: **PASS**. `npm test`: **PASS**, 48 tests.
+- ADM Studio `npm run test:renderer`: **PASS**, seven WebGL renderer tests.
+  `npm run build`: **PASS**; Vite reports the existing native-config and
+  large-chunk warnings.
+  The material-system pixel test now samples a per-layer occlusion texture
+  through the packed height/AO atlas. With layer weights `0.25/0.75`, an AO
+  texel of `64/255` on the first layer produces an isolated AO readback of
+  `207/255`, versus `1.0` without the map. The same test verifies height-map
+  blending changes the actual shader output from `(64, 89, 64, 89)` to
+  `(32, 58, 32, 58)`.
+- Studio animation target tests cover stable layer and feature IDs, numeric
+  LINEAR values, enum STEP index decoding, invalid enum/interpolation values,
+  exact version checks, and animation of registry-defaulted parameters.
+  Applying an animated layer roughness override updates the actual viewport
+  shader uniform to `0.25` while leaving the authored payload at `0.8`.
+- A new binary AMA0 regression serializes and reloads a one-second
+  `materialSystemParameter` clip, decodes its accessors, samples a LINEAR layer
+  roughness channel at `0.5` seconds, resolves the stable layer ID, and updates
+  the shader uniform to `0.5`; the authored value remains `0.8`.
+- Validator coverage checks that Glass and Water no longer report preview
+  gaps for their tested effects while Fur/Fabric report the unsupported
+  area-light/IBL fiber response.
+- `git diff --check`: **PASS**. The full check-only build matrix now passes
+  after this increment; details follow below.
+  Studio layered occlusion/height behavior is verified for these focused
+  inputs only; complete material-system rendering conformance remains open.
+- From `appartus_world_tile`, `python -m pytest tests/test_export.py
+  tests/test_material_set_import.py -q`: **PASS**, 96 tests in 69.20 seconds.
+  Terrain material export and physical assignment tests pass. Python emitted
+  an existing ignored PyVista deallocator traceback during interpreter
+  shutdown after pytest exited successfully.
+- Studio copy-on-write animation tests also verify that changing a layer's
+  visual roughness preserves its stable `physicalSurfaceId`. Blender
+  save/reload and collision-face re-export for the material-system animation
+  path remain unverified; the dedicated World Tile collision test requires a
+  painted ADM input via `AWT_COLLISION_ADM`.
+
+## M3 Blender Layered Surface height and occlusion increment
+- `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_shader_preview.py' 300`:
+  **PASS**, Blender 5.2.3, Cycles CPU. Height texture samples `0.1` and `0.9`
+  change equal base weights to `(0.01798624, 0.98201376)`; the height feature is
+  not reported as omitted. Weighted AO `0.85` changes blended red/blue base
+  color to `(0.2125, 0, 0.6375)`, and its indirect-only limitation is reported.
+- This is Cycles socket-bake evidence, not final lit-BSDF conformance. AO
+  multiplies base color as an explicit approximation. Remaining Standard PBR
+  behavior, complete material-system conformance, supported-target budgets,
+  and 8-layer performance remain open.
+- `python -m unittest adm_blender.tests.test_material_math adm_blender.tests.test_material_system -q`:
+  **PASS**, 50 tests. Python compilation for the preview module and test, and
+  `git diff --check`: **PASS**.
+
+## M3 terrain and physical-collider independence
+- From `appartus_world_tile`, `python -m pytest tests/test_export.py::ExportTest::test_visual_control_and_preview_projection_effects_do_not_change_physical_colliders -q`:
+  **PASS**, one test. Control-map, anti-tiling, stochastic, and triplanar
+  variants preserve the baseline collision vertices, indices, physical IDs,
+  and assignments; control-map pixels remain unchanged when stochastic
+  sampling is enabled.
+- Generated a temporary 33 × 33 World Tile with a painted physical-material
+  region and an independent collision mesh, then ran
+  `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_world_tile_collision_blender.py' 300`:
+  **PASS**, Blender 5.2.3. All eleven checks passed: physical face assignments
+  in the source ADM; collider and coefficients on import; assigned/unassigned
+  FACE attributes; separate visual mesh import; a Cycles render change from
+  red to green emissive preview material (maximum RGB channel delta `1.0`)
+  while collision-face IDs remain unchanged; valid export after `.blend`
+  save/reload; stable IDs and physical-material reference on re-export; and
+  separation of assigned and unassigned collision faces. The generated
+  fixture was removed afterward.
+- Blender reported existing dependency-cycle warnings during render and
+  save/reload. This verifies Blender's visual/collision data separation with
+  an emissive render probe. ADM Studio now has a focused WebGL regression; see
+  the Studio evidence below.
+
+## M4 ADM Studio specialized-preview diagnostics
+- `adm-studio/src/adm/__tests__/conformance.test.ts` verifies that Glass no
+  longer reports a preview gap, Water no longer reports a gap for its tested
+  Fresnel and UV effects, and Fur/Fabric warn for residual area-light/IBL
+  fiber response.
+- `npm run test:renderer` now renders Glass and Water Fresnel color and alpha
+  at normal and grazing angles using the injected WebGL viewport shader. This
+  verifies the specified Schlick coverage and tint formulas for the tested
+  inputs; it does not establish full specialized-family conformance.
+
+## M4 ADM Studio Scales specular response
+- `npm run test:renderer` renders `adm.animal.scales@1.0.0` under a controlled
+  directional light through the actual injected viewport shader. The test
+  varies `specular_strength` from `0` to `1`, verifying the dielectric F0
+  endpoints `0.04` and `0.08` produce a red-channel increase greater than one
+  8-bit value.
+- The shader also applies the profile's `scale_metallic` value and existing
+  detail/normal texture branches. This test verifies only dielectric
+  specular-strength sensitivity, not full Scales profile conformance.
+
+## M4 ADM Studio Glass and Water Fresnel
+- `npm run test:renderer` renders Glass and Water with the actual injected
+  viewport shader at normal and grazing angles. The pixel test compares
+  linear tint and straight-alpha coverage against each profile's IOR,
+  transparency, and Schlick Fresnel formula.
+- The test uses Glass tint/reflection `(0.72, 0.42, 0.18)` and
+  `(0.95, 0.88, 0.76)`, transparency `0.82`, IOR `1.6`; Water tint
+  `(0.04, 0.22, 0.38)`, transparency `0.74`, IOR `1.333`. Base alpha is
+  `0.75`; measured output must remain within `0.025` alpha and `0.04` linear
+  color per channel of the contract formula.
+- A second WebGL test animates Water base-color and normal-map UVs across a
+  clamped sampler boundary. It verifies repeat wrapping, both texture offsets,
+  visible normal-map change, and restoration of the authored sampler when
+  velocity returns to zero. Glass and Water now report no preview gap for
+  their tested contracts.
+
+## M4 ADM Studio Fur and Fabric fiber response
+- `npm run test:renderer` renders both profiles through the injected WebGL
+  shader under controlled directional, point, and spot lighting. The
+  regression checks that anisotropy adds a measurable lobe, the Fur roughness
+  and Fabric strength zero-weight endpoints suppress it, and tint and linear
+  red-channel detail change the rendered output.
+- The test compares lobe response across two light directions relative to the
+  ADM tangent. It verifies the current punctual-light path, not area-light or
+  image-based fiber lighting; the validator keeps that residual gap visible.
+- Fur/Fabric full family conformance remains open.
+
+## M3 ADM Studio rendered visual and physical independence
+- `adm-studio/src/adm/__tests__/renderer.test.ts` renders the shared Standard
+  PBR material factory before and after changing only `emissiveFactor`. The
+  WebGL pixel changes while the primitive's
+  `ADM_physical_surfaces_v1.faceMaterials` stays `['stone', 'wet-rock']`.
+- `npm run test:renderer`: **PASS**, 14 WebGL tests. `npm test`: **PASS**, 48
+  tests. `npm run lint` and `npm run build`: **PASS**; Vite reports its
+  existing native-config and large-chunk warnings.
+
+## M3 ADM Studio Standard PBR clearcoat
+- The rendered clearcoat regression animates the material-system feature
+  factor from zero to one in the shared Standard PBR factory. It verifies
+  changed direct-light output without mutating the authored payload, and
+  checks roughness plus a linear clearcoat-normal texture on UV1.
+- The test establishes direct-light sensitivity for this clearcoat path only;
+  it does not establish full Standard PBR or material-system conformance.
+
+## M3 Blender Standard PBR clearcoat
+- `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_shader_preview.py' 240`:
+  **PASS**, Blender 5.2.3. The Cycles socket-bake test verifies clearcoat
+  weight `0.7` and roughness `0.2`; graph assertions confirm the optional
+  linear image feeds a tangent-space Normal Map through the selected UV1 map
+  into Principled `Coat Normal`.
+- The same test follows an animatable feature-factor curve from `0.0` at frame
+  1 to `1.0` at frame 25 through the Principled coat input. The authored feature
+  factor remains `0.0`.
+- `git diff --check` and Python compilation of the changed module and test:
+  **PASS**. The full check-only matrix also passes with the updated regression.
+
+## M3 Standard PBR emission and sheen
+- Blender 5.2.3:
+  `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_shader_preview.py' 240`:
+  **PASS**. The Cycles socket-bake regression verifies that an sRGB texel of
+  `0.5` is decoded to linear before multiplication by factor
+  `(0.5, 0.25, 0.75)`, producing approximately
+  `(0.10702, 0.05351, 0.16053)` with emission strength `1.0`. A missing
+  referenced texture produces an explicit preview diagnostic.
+- ADM Studio `npm run lint`: **PASS**. `npm run test:renderer`: **PASS**,
+  16 tests. The WebGL emission regression animates the material-system factor
+  through the shared Standard PBR factory, verifies the sRGB texture and UV1,
+  observes changed pixels, and confirms that the authored payload stays
+  unchanged. The sheen regression compares zero and full strength under
+  directional lighting, verifies a rendered color difference from its linear
+  tint, and confirms that the factory builds a physical material.
+- Blender's stable-address feature animation changes the emission input from
+  black at frame 1 to green at frame 25 while the authored factor stays zero.
+  Its Cycles socket bake returns approximately `(0, 0.21404, 0)`.
+- The Blender sheen regression verifies Principled `Sheen Weight` `0.65` and
+  `Sheen Tint` `(0.8, 0.3, 0.15)`. A separate 32 × 32 Cycles render compares
+  sheen strength zero and `0.65` on a grazing-angle sphere; the tested pixel
+  changes from black to approximately `(0.843, 0.545, 0.400)` in display RGB.
+- A second Cycles render compares clearcoat factor zero and `0.65` at the
+  sphere's central highlight; the tested display pixel changes from black to
+  white. This verifies factor sensitivity, not clearcoat roughness or normal
+  mapping.
+- Python compilation and `git diff --check`: **PASS** after the focused tests.
+- The Cycles and WebGL tests verify selected emission and sheen behavior, not
+  full Standard PBR lighting or material-system conformance.
+
+## Full check-only build matrix
+- `.\build.bat -CheckOnly`: **PASS**, all 46 configured steps and 2,514 test
+  cases passed, with 0 failures and 10 skips. Seven skips are external-asset
+  catalog conditions; the remaining three are symlink tests blocked by Windows
+  permissions.
+- `dist/check-report-1.24.52.txt`, `dist/qa-report-1.24.52.json`, and
+  `dist/qa-report-1.24.52.md` record the run. The add-on version remained
+  `1.24.52`; check-only mode skipped packaging.
+- The full matrix preceded the additional Blender clearcoat Cycles render;
+  the updated `test_shader_preview.py` was rerun separately and passed.
+- ADM Studio after the emission and sheen changes: `npm run lint`,
+  `npm test` (**48 passed**), `npm run test:renderer` (**16 passed**),
+  `npm run test:interop` (**15 passed**), and `npm run build`: **PASS**.
+  Vite reports its existing native-config and large-chunk warnings.

@@ -1,0 +1,605 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://adm-standard.org/schemas/material-registry.schema.json",
+  "title": "ADM material definition registry",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "registryVersion",
+    "legacyShaderProfiles",
+    "legacyColorTextureParameters",
+    "families",
+    "modules",
+    "presets"
+  ],
+  "properties": {
+    "registryVersion": {
+      "$ref": "#/$defs/semver"
+    },
+    "legacyShaderProfiles": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/legacyShaderProfile"
+      }
+    },
+    "legacyColorTextureParameters": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_]{0,63}$"
+      }
+    },
+    "families": {
+      "type": "array",
+      "minItems": 7,
+      "items": {
+        "$ref": "#/$defs/family"
+      }
+    },
+    "modules": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/module"
+      }
+    },
+    "presets": {
+      "type": "array",
+      "minItems": 21,
+      "items": {
+        "$ref": "#/$defs/preset"
+      }
+    }
+  },
+  "$defs": {
+    "semver": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$"
+    },
+    "familyId": {
+      "type": "string",
+      "pattern": "^adm\\.family\\.[a-z][a-z0-9_]*$"
+    },
+    "moduleId": {
+      "type": "string",
+      "pattern": "^adm\\.feature\\.[a-z][a-z0-9_]*$"
+    },
+    "presetId": {
+      "type": "string",
+      "pattern": "^adm\\.preset\\.[a-z][a-z0-9_]*$"
+    },
+    "parameter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type", "default", "description"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{0,63}$"
+        },
+        "type": {
+          "enum": ["F32", "VEC2", "VEC3", "VEC4", "BOOL", "ENUM", "TEXTURE", "U32", "STRING"]
+        },
+        "default": {},
+        "minimum": {},
+        "maximum": {},
+        "values": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string"
+          }
+        },
+        "colorSpace": {
+          "enum": ["SRGB", "LINEAR"]
+        },
+        "pattern": {
+          "type": "string"
+        },
+        "animatable": {
+          "type": "boolean",
+          "default": false
+        },
+        "interpolation": {
+          "enum": ["LINEAR", "STEP"]
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048,
+          "pattern": "\\S"
+        }
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"type": {"const": "F32"}}, "required": ["type"]},
+          "then": {
+            "properties": {
+              "default": {"type": "number"},
+              "minimum": {"type": "number"},
+              "maximum": {"type": "number"}
+            },
+            "not": {
+              "anyOf": [
+                {"required": ["values"]},
+                {"required": ["colorSpace"]},
+                {"required": ["pattern"]}
+              ]
+            }
+          }
+        },
+        {
+          "if": {"properties": {"type": {"const": "U32"}}, "required": ["type"]},
+          "then": {
+            "properties": {
+              "default": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+              "minimum": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+              "maximum": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+              "animatable": {"const": false}
+            },
+            "not": {
+              "anyOf": [
+                {"required": ["values"]},
+                {"required": ["colorSpace"]},
+                {"required": ["pattern"]}
+              ]
+            }
+          }
+        },
+        {
+          "if": {"properties": {"type": {"const": "VEC2"}}, "required": ["type"]},
+          "then": {
+            "properties": {
+              "default": {"$ref": "#/$defs/vector2"},
+              "minimum": {"$ref": "#/$defs/vector2"},
+              "maximum": {"$ref": "#/$defs/vector2"}
+            },
+            "not": {
+              "anyOf": [
+                {"required": ["values"]},
+                {"required": ["colorSpace"]},
+                {"required": ["pattern"]}
+              ]
+            }
+          }
+        },
+        {
+          "if": {"properties": {"type": {"const": "VEC3"}}, "required": ["type"]},
+          "then": {
+            "properties": {
+              "default": {"$ref": "#/$defs/vector3"},
+              "minimum": {"$ref": "#/$defs/vector3"},
+              "maximum": {"$ref": "#/$defs/vector3"}
+            },
+            "not": {
+              "anyOf": [
+                {"required": ["values"]},
+                {"required": ["colorSpace"]},
+                {"required": ["pattern"]}
+              ]
+            }
+          }
+        },
+        {
+          "if": {"properties": {"type": {"const": "VEC4"}}, "required": ["type"]},
+          "then": {
+            "properties": {
+              "default": {"$ref": "#/$defs/vector4"},
+              "minimum": {"$ref": "#/$defs/vector4"},
+              "maximum": {"$ref": "#/$defs/vector4"}
+            },
+            "not": {
+              "anyOf": [
+                {"required": ["values"]},
+                {"required": ["colorSpace"]},
+                {"required": ["pattern"]}
+              ]
+            }
+          }
+        },
+        {
+          "if": {"properties": {"type": {"const": "BOOL"}}, "required": ["type"]},
+          "then": {
+            "properties": {
+              "default": {"type": "boolean"},
+              "animatable": {"type": "boolean"}
+            },
+            "not": {
+              "anyOf": [
+                {"required": ["minimum"]},
+                {"required": ["maximum"]},
+                {"required": ["values"]},
+                {"required": ["colorSpace"]},
+                {"required": ["pattern"]}
+              ]
+            }
+          }
+        },
+        {
+          "if": {"properties": {"type": {"const": "ENUM"}}, "required": ["type"]},
+          "then": {
+            "required": ["values"],
+            "properties": {
+              "default": {"type": "string"},
+              "animatable": {"type": "boolean"}
+            },
+            "not": {
+              "anyOf": [
+                {"required": ["minimum"]},
+                {"required": ["maximum"]},
+                {"required": ["colorSpace"]},
+                {"required": ["pattern"]}
+              ]
+            }
+          }
+        },
+        {
+          "if": {"properties": {"type": {"const": "TEXTURE"}}, "required": ["type"]},
+          "then": {
+            "required": ["colorSpace"],
+            "properties": {
+              "default": {"type": "null"},
+              "animatable": {"const": false}
+            },
+            "not": {
+              "anyOf": [
+                {"required": ["minimum"]},
+                {"required": ["maximum"]},
+                {"required": ["values"]},
+                {"required": ["pattern"]}
+              ]
+            }
+          }
+        },
+        {
+          "if": {"properties": {"type": {"const": "STRING"}}, "required": ["type"]},
+          "then": {
+            "properties": {
+              "default": {"type": "string"},
+              "animatable": {"const": false},
+              "interpolation": false
+            },
+            "not": {
+              "anyOf": [
+                {"required": ["minimum"]},
+                {"required": ["maximum"]},
+                {"required": ["values"]},
+                {"required": ["colorSpace"]}
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": {"enum": ["BOOL", "ENUM"]},
+              "animatable": {"const": true}
+            },
+            "required": ["type", "animatable"]
+          },
+          "then": {
+            "required": ["interpolation"],
+            "properties": {"interpolation": {"const": "STEP"}}
+          }
+        }
+      ]
+    },
+    "vector2": {
+      "type": "array",
+      "items": {"type": "number"},
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "vector3": {
+      "type": "array",
+      "items": {"type": "number"},
+      "minItems": 3,
+      "maxItems": 3
+    },
+    "vector4": {
+      "type": "array",
+      "items": {"type": "number"},
+      "minItems": 4,
+      "maxItems": 4
+    },
+    "family": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "version", "name", "description", "parameters", "layerCounts", "runtimeInputs", "fallback"],
+      "properties": {
+        "id": {"$ref": "#/$defs/familyId"},
+        "version": {"$ref": "#/$defs/semver"},
+        "name": {"type": "string", "minLength": 1},
+        "description": {"type": "string", "minLength": 1},
+        "parameters": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/parameter"}
+        },
+        "layerCounts": {
+          "oneOf": [
+            {"type": "null"},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["supported", "unproven"],
+              "properties": {
+                "supported": {
+                  "type": "array",
+                  "uniqueItems": true,
+                  "items": {"type": "integer", "minimum": 1, "maximum": 8}
+                },
+                "unproven": {
+                  "type": "array",
+                  "uniqueItems": true,
+                  "items": {"type": "integer", "minimum": 1, "maximum": 8}
+                }
+              }
+            }
+          ]
+        },
+        "layerParameters": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/parameter"}
+        },
+        "runtimeInputs": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/resource"}
+        },
+        "fallback": {"$ref": "#/$defs/fallback"}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"layerCounts": {"type": "object"}}, "required": ["layerCounts"]},
+          "then": {"required": ["layerParameters"]}
+        }
+      ]
+    },
+    "resource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type", "required", "fallback"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^[A-Z][A-Z0-9_]*$"},
+        "type": {"enum": ["BOOL", "F32", "VEC2", "VEC3", "VEC4", "TEXTURE", "STRING"]},
+        "required": {"type": "boolean"},
+        "fallback": {"type": "string", "minLength": 1}
+      }
+    },
+    "fallback": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "behavior", "reportCode"],
+      "properties": {
+        "mode": {"enum": ["CORE_PBR", "NEUTRAL", "REJECT"]},
+        "behavior": {"type": "string", "minLength": 1},
+        "reportCode": {"type": "string", "pattern": "^[A-Z][A-Z0-9_]*$"}
+      }
+    },
+    "module": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "version", "name", "description", "stage", "compatibleFamilies", "requires", "conflicts", "parameters", "resources", "fallback", "compileTimeParameters"],
+      "properties": {
+        "id": {"$ref": "#/$defs/moduleId"},
+        "version": {"$ref": "#/$defs/semver"},
+        "name": {"type": "string", "minLength": 1},
+        "description": {"type": "string", "minLength": 1},
+        "stage": {
+          "enum": [
+            "capability_resolution",
+            "coordinate_generation",
+            "emission",
+            "family_lighting",
+            "geometry",
+            "layer_weight_evaluation",
+            "normal_composition",
+            "physical_metadata",
+            "surface_composition",
+            "texture_sampling",
+            "transparency",
+            "vertex_binding"
+          ]
+        },
+        "compatibleFamilies": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/familyId"}
+        },
+        "requires": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/moduleId"}
+        },
+        "conflicts": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/moduleId"}
+        },
+        "parameters": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/parameter"}
+        },
+        "resources": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/resource"}
+        },
+        "fallback": {"$ref": "#/$defs/fallback"},
+        "compileTimeParameters": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"}
+        }
+      }
+    },
+    "featureInstance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "version", "instanceId", "required"],
+      "properties": {
+        "id": {"$ref": "#/$defs/moduleId"},
+        "version": {"$ref": "#/$defs/semver"},
+        "instanceId": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+        },
+        "required": {"type": "boolean"},
+        "parameters": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      }
+    },
+    "familySelection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "version", "parameters"],
+      "properties": {
+        "id": {"$ref": "#/$defs/familyId"},
+        "version": {"$ref": "#/$defs/semver"},
+        "parameters": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "layers": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/layer"}
+        }
+      }
+    },
+    "layer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "parameters"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+        },
+        "physicalSurfaceId": {"type": "string"},
+        "parameters": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      }
+    },
+    "textureSlot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "scope", "parameterId", "usage", "required"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$"},
+        "scope": {"enum": ["material", "layer", "feature"]},
+        "layerId": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$"},
+        "instanceId": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$"},
+        "parameterId": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]*$"},
+        "usage": {"type": "string", "pattern": "^[A-Z][A-Z0-9_]*$"},
+        "required": {"type": "boolean"}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"scope": {"const": "layer"}}, "required": ["scope"]},
+          "then": {"required": ["layerId"]}
+        },
+        {
+          "if": {"properties": {"scope": {"const": "feature"}}, "required": ["scope"]},
+          "then": {"required": ["instanceId"]}
+        }
+      ]
+    },
+    "legacyShaderProfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "version", "materialKind", "parameters", "contract"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$"
+        },
+        "version": {"$ref": "#/$defs/semver"},
+        "materialKind": {
+          "enum": [
+            "CORE",
+            "LAYERED",
+            "CUTOUT",
+            "EMISSIVE",
+            "DECAL",
+            "GLASS",
+            "FOLIAGE",
+            "TERRAIN_4",
+            "TWO_LAYER",
+            "VEHICLE_PAINT",
+            "SKIN",
+            "FUR",
+            "FEATHER",
+            "SCALES",
+            "CONCRETE",
+            "BRICK",
+            "ROOF",
+            "BARK",
+            "ROCK",
+            "WATER",
+            "FABRIC",
+            "INTERACTIVE"
+          ]
+        },
+        "parameters": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/legacyParameter"}
+        },
+        "contract": {"type": "string", "minLength": 1},
+        "capability": {"type": "string", "pattern": "^[A-Z0-9][A-Z0-9-]*$"}
+      }
+    },
+    "legacyParameter": {
+      "type": "object",
+      "required": ["name", "type", "default", "description"],
+      "properties": {
+        "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$"},
+        "type": {"enum": ["F32", "VEC2", "VEC3", "VEC4", "BOOL", "TEXTURE", "ENUM"]},
+        "default": {},
+        "minimum": {},
+        "maximum": {},
+        "values": {"type": "array", "items": {"type": "string"}, "uniqueItems": true},
+        "animatable": {"type": "boolean"},
+        "description": {"type": "string", "minLength": 1}
+      }
+    },
+    "preset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "version", "name", "description", "family", "features", "textureSlots", "authoring"],
+      "properties": {
+        "id": {"$ref": "#/$defs/presetId"},
+        "version": {"$ref": "#/$defs/semver"},
+        "name": {"type": "string", "minLength": 1},
+        "description": {"type": "string", "minLength": 1},
+        "family": {"$ref": "#/$defs/familySelection"},
+        "features": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/featureInstance"}
+        },
+        "textureSlots": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/textureSlot"}
+        },
+        "authoring": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["category", "controls"],
+          "properties": {
+            "category": {"type": "string", "minLength": 1},
+            "controls": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"}
+            }
+          }
+        }
+      }
+    }
+  }
+}

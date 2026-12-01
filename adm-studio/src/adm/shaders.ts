@@ -1,15 +1,6 @@
 /**
- * ADM 1.0 Official Shader Registry (registryVersion 1.1.0 — 43 Profiles: 22 v1.0.0 + 20 v2.0.0 + 1 v2.1.0 COLOR_1)
- * & Reference Math Evaluators.
- * 1:1 port of:
- *   - adm-standard/shaders/registry.json (registryVersion "1.1.0")
- *   - adm-standard/shaders/ADM_shader_vertex_masks_v2.md
- *   - adm-standard/shaders/ADM_shader_vertex_masks_v2_1.md
- *   - adm-standard/shaders/adm.surface.two_layer.v1.md
- *   - adm-standard/shaders/adm.terrain.four_layer.v1.md
- *   - adm_blender/core/constants.py (OFFICIAL_SHADERS, COLOR1_CONTRACTS, SHADER_COLOR_TEXTURES)
- *   - adm_blender/core/shader_math.py
- *   - adm_blender/blender/shader_preview.py
+ * Generated ADM material profiles and their Studio reference evaluators.
+ * The profile data comes from adm-standard/materials/registry.json.
  */
 
 import {
@@ -24,6 +15,10 @@ import {
   AdmTerrainMacroColorBlendMode,
   AdmTerrainMacroProjection,
 } from './types';
+import {
+  LEGACY_COLOR_TEXTURE_PARAMETERS,
+  LEGACY_SHADER_PROFILES,
+} from './materialRegistry.generated';
 
 export const SHADER_REGISTRY_VERSION = '1.2.0';
 export const SHADER_PROFILE_V1_1 = '1.1.0';
@@ -282,6 +277,16 @@ export interface OfficialShaderProfile {
     Color1ChannelEffectSpec,
   ];
 }
+
+export const APPROXIMATE_PREVIEW_KINDS = new Set<OfficialShaderKind>([
+  'SKIN',
+  'FUR',
+  'FABRIC',
+  'GLASS',
+  'FOLIAGE',
+  'FEATHER',
+  'SCALES',
+]);
 
 function p(
   name: string,
@@ -790,14 +795,14 @@ const CORE_20_V1_PROFILES: OfficialShaderProfile[] = [
     id: 'adm.pbr.metallic_roughness',
     version: '1.0.0',
     kind: 'CORE',
-    contract: 'ADM-1.0-SPEC.md#83',
+    contract: '../ADM-1.0-SPEC.md#83-required-core-shader-and-reference-parameter-table',
     parameters: [],
   },
   {
     id: 'adm.pbr.layered',
     version: '1.0.0',
     kind: 'LAYERED',
-    contract: 'ADM-1.0-SPEC.md#84',
+    contract: '../ADM-1.0-SPEC.md#84-standard-optional-layered-shader-adm-shader-layered-1',
     parameters: [
       p(
         'layer_factor',
@@ -1024,91 +1029,30 @@ const CORE_20_V2_PROFILES: OfficialShaderProfile[] = CORE_20_V1_PROFILES.map((v1
   };
 });
 
-export const OFFICIAL_SHADER_REGISTRY: OfficialShaderProfile[] = [
-  ...CORE_20_V1_PROFILES,
-  {
-    id: 'adm.surface.interactive',
-    version: '1.0.0',
-    kind: 'INTERACTIVE',
-    contract: 'adm.surface.interactive.v1.md',
-    parameters: [
-      p('brightness', 'F32', 1.0, 'Linear multiplier applied to runtime content RGB.', 0.0, 16.0, true),
-      p('emissive_strength', 'F32', 1.0, 'Emission multiplier in lit runtime mode.', 0.0, 16.0, true),
-      p('enabled', 'BOOL', true, 'When false, show the authored PBR fallback.'),
-      p('unlit', 'BOOL', true, 'Render runtime content without light-dependent shading.'),
-    ],
-  },
-  ...CORE_20_V2_PROFILES,
-  {
-    id: 'adm.pbr.metallic_roughness',
-    version: SHADER_PROFILE_V2_1,
-    kind: 'CORE',
-    contract: 'ADM_shader_vertex_masks_v2_1.md',
-    parameters: buildV2Parameters('CORE', [], CORE_V2_1_COLOR1_CONTRACT).filter(
-      (prm) => prm.name !== 'color1_g_strength' && prm.name !== 'color1_b_strength'
-    ),
-    color1Effects: CORE_V2_1_COLOR1_CONTRACT,
-  },
-  {
-    id: 'adm.surface.two_layer',
-    version: '1.0.0',
-    kind: 'TWO_LAYER',
-    contract: 'adm.surface.two_layer.v1.md',
-    parameters: TWO_LAYER_PARAMETERS,
-  },
-  {
-    id: 'adm.terrain.four_layer',
-    version: SHADER_PROFILE_V1_1,
-    kind: 'TERRAIN_4',
-    contract: 'ADM_layered_height_profiles_v1.md',
-    capability: SHADER_LAYERED_HEIGHT_CAPABILITY,
-    parameters: buildLayeredHeightParameters(TERRAIN_4_PARAMETERS, 4),
-  },
-  {
-    id: 'adm.terrain.four_layer',
-    version: SHADER_PROFILE_V2_1,
-    kind: 'TERRAIN_4',
-    contract: 'ADM_layered_height_profiles_v1.md',
-    capability: SHADER_LAYERED_HEIGHT_CAPABILITY,
-    parameters: buildLayeredHeightParameters(
-      buildV2Parameters('TERRAIN_4', TERRAIN_4_PARAMETERS),
-      4
-    ),
-    color1Effects: COLOR1_CONTRACTS.TERRAIN_4,
-  },
-  {
-    id: 'adm.terrain.four_layer',
-    version: SHADER_PROFILE_V2_2,
-    kind: 'TERRAIN_4',
-    contract: '../extensions/ADM_terrain_layer_blend_softness_v1.md',
-    capability: SHADER_LAYERED_HEIGHT_CAPABILITY,
-    parameters: buildLayeredHeightParameters(
-      buildV2Parameters('TERRAIN_4', TERRAIN_4_PARAMETERS),
-      4
-    ),
-    color1Effects: COLOR1_CONTRACTS.TERRAIN_4,
-  },
-  {
-    id: 'adm.surface.two_layer',
-    version: SHADER_PROFILE_V1_1,
-    kind: 'TWO_LAYER',
-    contract: 'ADM_layered_height_profiles_v1.md',
-    capability: SHADER_LAYERED_HEIGHT_CAPABILITY,
-    parameters: buildLayeredHeightParameters(TWO_LAYER_PARAMETERS, 2),
-  },
-  {
-    id: 'adm.pbr.layered',
-    version: SHADER_PROFILE_V2_1,
-    kind: 'LAYERED',
-    contract: 'ADM_layered_height_profiles_v1.md',
-    capability: SHADER_LAYERED_HEIGHT_CAPABILITY,
-    parameters: buildLayeredHeightParameters(
-      buildV2Parameters('LAYERED', []),
-      4
-    ),
-    color1Effects: COLOR1_CONTRACTS.LAYERED,
-  },
-];
+export const OFFICIAL_SHADER_REGISTRY: OfficialShaderProfile[] =
+  LEGACY_SHADER_PROFILES.map((profile) => {
+    const kind = profile.materialKind as OfficialShaderKind;
+    const color1Effects =
+      profile.version === SHADER_PROFILE_V2
+        ? COLOR1_CONTRACTS[kind]
+        : profile.version === SHADER_PROFILE_V2_1
+          ? profile.id === 'adm.pbr.metallic_roughness'
+            ? CORE_V2_1_COLOR1_CONTRACT
+            : COLOR1_CONTRACTS[kind]
+          : profile.version === SHADER_PROFILE_V2_2 && kind === 'TERRAIN_4'
+            ? COLOR1_CONTRACTS[kind]
+            : undefined;
+    return {
+      id: profile.id,
+      version: profile.version,
+      kind,
+      contract: profile.contract,
+      ...(profile.capability ? { capability: profile.capability } : {}),
+      ...(APPROXIMATE_PREVIEW_KINDS.has(kind) ? { approximatePreview: true } : {}),
+      parameters: profile.parameters,
+      ...(color1Effects ? { color1Effects } : {}),
+    };
+  });
 
 export const OFFICIAL_SHADERS_MAP = new Map<string, OfficialShaderProfile>(
   OFFICIAL_SHADER_REGISTRY.map((prof) => [`${prof.id}@${prof.version}`, prof])
@@ -1118,31 +1062,7 @@ export const OFFICIAL_SHADERS_MAP = new Map<string, OfficialShaderProfile>(
  * TEXTURE parameters that carry sRGB-encoded albedo/emission; every other TEXTURE parameter is linear data.
  * Matches adm_blender/core/shaders.py::SHADER_COLOR_TEXTURES.
  */
-export const SHADER_COLOR_TEXTURES = new Set<string>([
-  'detail_texture',
-  'layer0_texture',
-  'layer1_texture',
-  'layer2_texture',
-  'layer3_texture',
-  'layer0_emissive_texture',
-  'layer1_emissive_texture',
-  'layer2_emissive_texture',
-  'layer3_emissive_texture',
-  'color1_r_texture',
-  'color1_g_texture',
-  'color1_b_texture',
-  'color1_a_texture',
-]);
-
-export const APPROXIMATE_PREVIEW_KINDS = new Set<OfficialShaderKind>([
-  'SKIN',
-  'FUR',
-  'FABRIC',
-  'GLASS',
-  'FOLIAGE',
-  'FEATHER',
-  'SCALES',
-]);
+export const SHADER_COLOR_TEXTURES = LEGACY_COLOR_TEXTURE_PARAMETERS;
 
 // ============================================================================
 // Reference Evaluators from adm_blender/core/shader_math.py,
@@ -1330,6 +1250,62 @@ export function blendNormals(
     z += w * nz;
   }
   return normalizeVec3([x, y, z]);
+}
+
+export interface BlendedLayerSurface {
+  base_color: number[];
+  metallic: number;
+  roughness: number;
+  emissive: number[];
+}
+
+/**
+ * Returns linearly weighted PBR factors for layers in the same order as their weights.
+ */
+export function blendLayerSurface(
+  weights: Iterable<number>,
+  baseColors: readonly (readonly number[])[],
+  metallic: readonly number[],
+  roughness: readonly number[],
+  emissive: readonly (readonly number[])[]
+): BlendedLayerSurface {
+  const rawWeights = Array.from(weights);
+  if (rawWeights.length === 0) {
+    throw new Error('At least one layer weight is required');
+  }
+  if (rawWeights.some((value) => !Number.isFinite(value) || value < 0)) {
+    throw new Error('Layer weights must be finite and non-negative');
+  }
+  if ([baseColors, metallic, roughness, emissive].some((values) => values.length !== rawWeights.length)) {
+    throw new Error('Layer surface properties must match the weight count');
+  }
+  const normalized = normalizeWeights(rawWeights);
+
+  const blendScalar = (values: readonly number[], name: string): number => {
+    if (values.some((value) => !Number.isFinite(value))) {
+      throw new Error(`${name} values must be finite`);
+    }
+    return values.reduce((total, value, index) => total + normalized[index] * value, 0);
+  };
+  const blendVector = (
+    values: readonly (readonly number[])[],
+    size: number,
+    name: string
+  ): number[] => {
+    if (values.some((value) => value.length !== size || value.some((component) => !Number.isFinite(component)))) {
+      throw new Error(`${name} values must have ${size} finite components`);
+    }
+    return Array.from({ length: size }, (_, axis) => (
+      values.reduce((total, value, index) => total + normalized[index] * value[axis], 0)
+    ));
+  };
+
+  return {
+    base_color: blendVector(baseColors, 4, 'Base color'),
+    metallic: blendScalar(metallic, 'Metallic'),
+    roughness: blendScalar(roughness, 'Roughness'),
+    emissive: blendVector(emissive, 3, 'Emissive'),
+  };
 }
 
 /**

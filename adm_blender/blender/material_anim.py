@@ -7,14 +7,29 @@ A clip action animates a material through two action slots named after the mater
 * ``NODETREE`` slot -> the material's Principled BSDF node inputs (portable PBR fallback fields).
 """
 
+import copy
+import hashlib
+import json
 import re
 
 import bpy
+from bpy.app.handlers import persistent
 
 from ..core import constants as K
+from ..core.material_system import (
+    material_system_animation_accessor,
+    material_system_animation_decode,
+    material_system_animation_encode,
+    material_system_animation_parameter_definition,
+    resolve_material_payload,
+    resolve_material_system_animation_target,
+    validate_material_payload,
+)
 from .materials import ALPHA_CLIP_NODE, _color_inputs, _from, principled_of, trace
 
 PARAM_PATH_RE = re.compile(r'^adm\.params\[(?:"(.+)"|(\d+))\]\.(value_f|value_vec)$')
+MATERIAL_SYSTEM_PARAM_PATH_RE = re.compile(
+    r'^adm\.material_system_animation_values\["(ms_[0-9a-f]{64})"\]\.(value_f|value_vec)$')
 VERTEX_CONTROL_PROP_BY_PARAM = {
     "tintOffset": "tint_offset",
     "normalMultiplier": "normal_multiplier",
@@ -205,6 +220,193 @@ def animated_shader_params(mat, fcurves):
         if name:
             names.add(name)
     return names
+
+
+def material_system_animation_key(target):
+    encoded = json.dumps(target, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return "ms_" + hashlib.sha256(encoded).hexdigest()
+
+
+def ensure_material_system_animation_value(mat, target):
+    """Create or retrieve the hidden, keyable Blender value for one stable material-system target."""
+    from .materials import MATERIAL_SYSTEM_DATA
+
+    if MATERIAL_SYSTEM_DATA not in mat:
+        raise ValueError(f"material '{mat.name}' has no {K.MATERIAL_SYSTEM_EXT} payload")
+    payload = json.loads(mat[MATERIAL_SYSTEM_DATA])
+    definition, authored_value = resolve_material_system_animation_target(payload, target)
+    if mat.adm.animation_id.strip() != target["materialId"]:
+        raise ValueError("material animation ID does not match the target")
+    name = material_system_animation_key(target)
+    entry = mat.adm.material_system_animation_values.get(name)
+    if entry is not None:
+        if entry.target_json != json.dumps(target, sort_keys=True, separators=(",", ":"), ensure_ascii=False):
+            raise ValueError("material-system animation key collision")
+        return entry, definition
+    entry = mat.adm.material_system_animation_values.add()
+    entry.name = name
+    entry.target_json = json.dumps(target, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    entry.value_type = definition["type"]
+    numeric = material_system_animation_encode(definition, authored_value)
+    if definition["type"] in ("F32", "BOOL", "ENUM"):
+        entry.value_f = numeric[0]
+    else:
+        entry.value_vec = tuple(numeric) + (0.0,) * (4 - len(numeric))
+    return entry, definition
+
+
+def material_system_animation_targets(mat):
+    """Return registry-backed animatable targets authored by this material."""
+    from .materials import MATERIAL_SYSTEM_DATA
+
+    if MATERIAL_SYSTEM_DATA not in mat or not mat.adm.animation_id.strip():
+        return []
+    payload = resolve_material_payload(json.loads(mat[MATERIAL_SYSTEM_DATA]))
+    family_data = payload["family"]
+    family = next(
+        item for item in K.MATERIAL_REGISTRY["families"]
+        if item["id"] == family_data["id"] and item["version"] == family_data["version"]
+    )
+    common = {
+        "kind": "materialSystemParameter",
+        "materialId": mat.adm.animation_id.strip(),
+        "familyId": family_data["id"],
+        "familyVersion": family_data["version"],
+    }
+    candidates = []
+
+    def add(scope, definitions, owner=None):
+        for definition in definitions:
+            if not definition.get("animatable"):
+                continue
+            target = dict(common, scope=scope, parameterId=definition["id"])
+            if scope == "layer":
+                target["layerId"] = owner["id"]
+            elif scope == "feature":
+                target.update({
+                    "featureId": owner["id"],
+                    "featureVersion": owner["version"],
+                    "instanceId": owner["instanceId"],
+                })
+            material_system_animation_accessor(definition)
+            resolved_definition, authored_value = resolve_material_system_animation_target(
+                payload, target)
+            candidates.append((target, resolved_definition, authored_value))
+
+    add("family", family["parameters"])
+    for layer in family_data.get("layers", []):
+        add("layer", family.get("layerParameters", []), layer)
+    for feature in payload["features"]:
+        module = next(
+            item for item in K.MATERIAL_REGISTRY["modules"]
+            if item["id"] == feature["id"] and item["version"] == feature["version"]
+        )
+        add("feature", module["parameters"], feature)
+    return candidates
+
+
+def material_system_animation_value(entry):
+    kind = entry.value_type
+    if kind in ("F32", "BOOL", "ENUM"):
+        return [float(entry.value_f)]
+    dimensions = K.SHADER_NUMERIC_DIMS[kind]
+    return [float(value) for value in entry.value_vec[:dimensions]]
+
+
+def animated_material_system_params(mat, fcurves):
+    names = set()
+    for curve in fcurves:
+        match = MATERIAL_SYSTEM_PARAM_PATH_RE.match(curve.data_path)
+        if match:
+            names.add(match.group(1))
+    return names
+
+
+def material_system_animation_rows(mat, names=None):
+    selected = None if names is None else set(names)
+    return {
+        entry.name: (json.loads(entry.target_json), material_system_animation_value(entry))
+        for entry in mat.adm.material_system_animation_values
+        if selected is None or entry.name in selected
+    }
+
+
+def material_system_animation_payload(mat, payload):
+    """Apply evaluated animation values to a copy for preview without changing authored data."""
+    effective = resolve_material_payload(copy.deepcopy(payload))
+    for entry in mat.adm.material_system_animation_values:
+        target = json.loads(entry.target_json)
+        if target.get("materialId") != mat.adm.animation_id.strip():
+            raise ValueError(f"material-system animation value '{entry.name}' has a mismatched material ID")
+        definition, _authored = resolve_material_system_animation_target(effective, target)
+        value = material_system_animation_decode(
+            definition, material_system_animation_value(entry))
+        scope = target["scope"]
+        parameter_id = target["parameterId"]
+        if scope == "family":
+            values = effective["family"]["parameters"]
+        elif scope == "layer":
+            layer = next(layer for layer in effective["family"]["layers"]
+                         if layer["id"] == target["layerId"])
+            values = layer["parameters"]
+        else:
+            feature = next(feature for feature in effective["features"]
+                           if feature["instanceId"] == target["instanceId"])
+            values = feature["parameters"]
+        values[parameter_id] = value
+    validate_material_payload(effective)
+    return effective
+
+
+def material_system_animation_interpolation(name, fcurves, definition):
+    path_prefix = f'adm.material_system_animation_values["{name}"].'
+    curves = [curve for curve in fcurves if curve.data_path.startswith(path_prefix)]
+    modes = [
+        point.interpolation
+        for curve in curves
+        for point in list(curve.keyframe_points)[:-1]
+    ]
+    if definition["type"] in ("BOOL", "ENUM"):
+        return "STEP" if all(mode == "CONSTANT" for mode in modes) else None
+    if not modes:
+        return "LINEAR"
+    constant_modes = {mode == "CONSTANT" for mode in modes}
+    if len(constant_modes) > 1:
+        return None
+    return "STEP" if constant_modes == {True} else "LINEAR"
+
+
+@persistent
+def _refresh_material_system_animation_previews(_scene, _depsgraph=None):
+    from bpy_extras import anim_utils
+    from .materials import MATERIAL_SYSTEM_DATA, refresh_shader_preview
+
+    for mat in bpy.data.materials:
+        if MATERIAL_SYSTEM_DATA not in mat or not len(mat.adm.material_system_animation_values):
+            continue
+        animation_data = mat.animation_data
+        action = animation_data.action if animation_data else None
+        slot = animation_data.action_slot if animation_data and action else None
+        if action is None or slot is None:
+            continue
+        channelbag = anim_utils.action_get_channelbag_for_slot(action, slot)
+        if channelbag is None or not any(
+                MATERIAL_SYSTEM_PARAM_PATH_RE.match(curve.data_path)
+                for curve in channelbag.fcurves):
+            continue
+        refresh_shader_preview(mat)
+
+
+def register_animation_preview_handler():
+    handler = _refresh_material_system_animation_previews
+    if handler not in bpy.app.handlers.frame_change_post:
+        bpy.app.handlers.frame_change_post.append(handler)
+
+
+def unregister_animation_preview_handler():
+    handler = _refresh_material_system_animation_previews
+    if handler in bpy.app.handlers.frame_change_post:
+        bpy.app.handlers.frame_change_post.remove(handler)
 
 
 # ------------------------------------------------------------------------------------------------

@@ -40,6 +40,13 @@ external-asset catalog keeps user files local, requires a rights sidecar before 
 reports absent or unapproved formats as skipped tests. See the
 [external-asset test guide](adm_blender/tests/EXTERNAL_ASSETS.md).
 
+The material-registry schema tests require `jsonschema`. Install the test dependency in the Python
+environment used by the build:
+
+```bat
+python -m pip install -r adm-standard\requirements-test.txt
+```
+
 Use `build.bat -CheckOnly` to run the tests and create reports without changing the version or
 building a ZIP. Set `BLENDER_EXE` to override the Blender executable path; otherwise the script
 uses Blender from `PATH` or the default Blender 5.2 installation. The build excludes tests and

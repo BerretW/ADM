@@ -1,0 +1,228 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://adm-standard.org/schemas/ADM_material_system_v1.schema.json",
+  "title": "ADM_material_system_v1 material payload",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "family", "features", "vertexBindings"],
+  "properties": {
+    "version": {
+      "const": "1.0.0"
+    },
+    "family": {
+      "$ref": "#/$defs/family"
+    },
+    "features": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "$ref": "#/$defs/feature"
+      }
+    },
+    "vertexBindings": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "$ref": "#/$defs/vertexBinding"
+      }
+    }
+  },
+  "$defs": {
+    "familyId": {
+      "type": "string",
+      "pattern": "^adm\\.family\\.[a-z][a-z0-9_]*$"
+    },
+    "moduleId": {
+      "type": "string",
+      "pattern": "^adm\\.feature\\.[a-z][a-z0-9_]*$"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$"
+    },
+    "parameterValues": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "layer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "parameters"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+        },
+        "physicalSurfaceId": {
+          "type": "string",
+          "minLength": 0
+        },
+        "parameters": {
+          "$ref": "#/$defs/parameterValues"
+        }
+      }
+    },
+    "family": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "version", "parameters"],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/familyId"
+        },
+        "version": {
+          "$ref": "#/$defs/version"
+        },
+        "parameters": {
+          "$ref": "#/$defs/parameterValues"
+        },
+        "layers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/layer"
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "id": {"const": "adm.family.layered_surface"}
+            },
+            "required": ["id"]
+          },
+          "then": {
+            "required": ["layers"],
+            "properties": {
+              "layers": {
+                "oneOf": [
+                  {"minItems": 1, "maxItems": 1},
+                  {"minItems": 2, "maxItems": 2},
+                  {"minItems": 4, "maxItems": 4}
+                ]
+              }
+            }
+          },
+          "else": {
+            "not": {"required": ["layers"]}
+          }
+        }
+      ]
+    },
+    "feature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "version", "instanceId", "required"],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/moduleId"
+        },
+        "version": {
+          "$ref": "#/$defs/version"
+        },
+        "instanceId": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "parameters": {
+          "$ref": "#/$defs/parameterValues"
+        }
+      }
+    },
+    "vertexBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["attribute", "channel", "semantic"],
+      "properties": {
+        "attribute": {
+          "enum": ["COLOR_0", "COLOR_1"]
+        },
+        "channel": {
+          "enum": ["R", "G", "B", "A"]
+        },
+        "semantic": {
+          "enum": [
+            "LAYER_WEIGHT",
+            "TINT",
+            "NORMAL_STRENGTH",
+            "CLEARCOAT",
+            "EMISSION",
+            "WETNESS",
+            "EFFECT_MASK"
+          ]
+        },
+        "layerId": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+        },
+        "featureInstanceId": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,63}$"
+        },
+        "parameterId": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{0,63}$"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "semantic": {"const": "LAYER_WEIGHT"}
+            },
+            "required": ["semantic"]
+          },
+          "then": {
+            "required": ["layerId"],
+            "not": {
+              "anyOf": [
+                {"required": ["featureInstanceId"]},
+                {"required": ["parameterId"]}
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "semantic": {"const": "EFFECT_MASK"}
+            },
+            "required": ["semantic"]
+          },
+          "then": {
+            "required": ["featureInstanceId", "parameterId"],
+            "not": {"required": ["layerId"]}
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "semantic": {
+                "enum": [
+                  "TINT",
+                  "NORMAL_STRENGTH",
+                  "CLEARCOAT",
+                  "EMISSION",
+                  "WETNESS"
+                ]
+              }
+            },
+            "required": ["semantic"]
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {"required": ["layerId"]},
+                {"required": ["featureInstanceId"]},
+                {"required": ["parameterId"]}
+              ]
+            }
+          }
+        }
+      ]
+    }
+  }
+}

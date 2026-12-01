@@ -2,10 +2,17 @@ import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { chromium, type Browser, type Page } from 'playwright-core';
+import type {
+  MeshPhysicalMaterial,
+  MeshStandardMaterial,
+  WebGLProgramParametersWithUniforms,
+  WebGLRenderer,
+} from 'three';
 import { createServer, type ViteDevServer } from 'vite';
 import { writeAdmContainerBytes } from '../container';
 import { reconstructBc5Normal, reorientedNormal, terrainMacroNormal } from '../shaders';
-import type { AdmModelDocument } from '../types';
+import type { DecodedTextureInfo } from '../textures';
+import type { AdmMaterial, AdmMaterialSystemFeature, AdmMaterialSystemLayer, AdmModelDocument } from '../types';
 import { parseAndValidateAdm } from '../validator';
 
 describe('Material shader WebGL sampling', () => {
@@ -441,6 +448,1078 @@ describe('Material shader WebGL sampling', () => {
       `bounded grazing parallax: ${result.backParallax}`);
     assert.ok(Math.abs(result.backPom[2] - 112) <= 2 && Math.abs(result.backPom[3] - 116) <= 2,
       `bounded grazing POM: ${result.backPom}`);
+  });
+
+  it('renders all Standard PBR texture slots through the shared ADM material factory', async () => {
+    const result = await page.evaluate(async (urls) => {
+      const THREE = await import(urls.three);
+      const pbr = await import(urls.pbr);
+      const viewport = await import(urls.viewport);
+      const sourcePixels = [
+        [128, 64, 32, 255],
+        [255, 64, 192, 255],
+        [192, 128, 255, 255],
+        [0, 0, 0, 255],
+        [128, 64, 32, 255],
+      ];
+      const decodedImages: DecodedTextureInfo[] = sourcePixels.map((pixel, imageIndex) => {
+        const rgbaPixels = new Uint8Array(pixel);
+        const threeTexture = new THREE.DataTexture(rgbaPixels, 1, 1, THREE.RGBAFormat);
+        threeTexture.needsUpdate = true;
+        return {
+          imageIndex, name: `pbr-${imageIndex}`, mimeType: 'image/png', containerFormat: 'PNG',
+          codecDetails: '', width: 1, height: 1, mipLevels: 1, byteLength: 4, chunkId: 0,
+          rawBytes: rgbaPixels, rgbaPixels, previewUrl: `pbr-${imageIndex}`, mipPreviews: [],
+          threeTexture, isCompressedGpuFormat: false, strictValid: true, clonedTextures: [],
+        };
+      });
+      const doc: AdmModelDocument = {
+        asset: {}, scene: 0, scenes: [], nodes: [], meshes: [], bufferViews: [], accessors: [],
+        textures: sourcePixels.map((_, source) => ({ source, sampler: 0 })),
+        samplers: [{
+          magFilter: 'NEAREST', minFilter: 'NEAREST',
+          wrapS: 'CLAMP_TO_EDGE', wrapT: 'MIRRORED_REPEAT',
+        }],
+      };
+      const admMaterial: AdmMaterial = {
+        baseColorFactor: [0.8, 0.5, 0.25, 1],
+        baseColorTexture: { index: 0, texCoord: 1 },
+        metallicFactor: 0.75,
+        roughnessFactor: 0.5,
+        metallicRoughnessTexture: { index: 1 },
+        normalTexture: { index: 2, scale: 0.5 },
+        occlusionTexture: { index: 3, strength: 0.35 },
+        emissiveFactor: [0.5, 0.8, 0.25],
+        emissiveTexture: { index: 4 },
+      };
+      doc.materials = [admMaterial];
+      const { material, textureMaps } = pbr.buildAdmPbrMaterial(
+        admMaterial, doc, decodedImages);
+      const uniforms = viewport.createAdmMaterialShaderUniforms();
+      viewport.attachAdmShaderToMaterial(material, uniforms);
+      const compile = material.onBeforeCompile;
+      material.onBeforeCompile = (
+        shader: WebGLProgramParametersWithUniforms,
+        renderer: WebGLRenderer
+      ) => {
+        compile(shader, renderer);
+        shader.fragmentShader = shader.fragmentShader
+          .replace('#include <opaque_fragment>', `
+            if (gl_FragCoord.x < 1.0) gl_FragColor = vec4(diffuseColor.rgb, 1.0);
+            else if (gl_FragCoord.x < 2.0) gl_FragColor = vec4(
+              roughnessFactor, metalnessFactor, normal.x * 0.5 + 0.5, 1.0);
+            else if (gl_FragCoord.x < 3.0) gl_FragColor = vec4(totalEmissiveRadiance, 1.0);
+            else gl_FragColor = vec4(1.0);
+          `)
+          .replace('#include <colorspace_fragment>', '');
+      };
+      material.customProgramCacheKey = () => 'adm-standard-pbr-slots';
+      const geometry = new THREE.PlaneGeometry(2, 2);
+      geometry.setAttribute('uv1', geometry.getAttribute('uv').clone());
+      const scene = new THREE.Scene();
+      const mesh = new THREE.Mesh(geometry, material);
+      scene.add(mesh);
+      const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+      camera.position.z = 2;
+      const renderer = new THREE.WebGLRenderer();
+      renderer.setSize(4, 4, false);
+      const target = new THREE.WebGLRenderTarget(4, 4);
+      renderer.setRenderTarget(target);
+      renderer.render(scene, camera);
+      const pixels = new Uint8Array(4 * 4 * 4);
+      renderer.readRenderTargetPixels(target, 0, 0, 4, 4, pixels);
+      const sample = (x: number) =>
+        Array.from(pixels.slice((1 * 4 + x) * 4, (1 * 4 + x + 1) * 4));
+
+      const aoMaterial = pbr.buildAdmPbrMaterial({
+        baseColorFactor: [1, 1, 1, 1], metallicFactor: 0, roughnessFactor: 1,
+        occlusionTexture: { index: 3, strength: 1 },
+      }, doc, decodedImages).material;
+      const unoccludedMaterial = pbr.buildAdmPbrMaterial({
+        baseColorFactor: [1, 1, 1, 1], metallicFactor: 0, roughnessFactor: 1,
+      }, doc, decodedImages).material;
+      const attachLightOutput = (mat: MeshStandardMaterial, key: string) => {
+        const su = viewport.createAdmMaterialShaderUniforms();
+        viewport.attachAdmShaderToMaterial(mat, su);
+        const onCompile = mat.onBeforeCompile;
+        mat.onBeforeCompile = (
+          shader: WebGLProgramParametersWithUniforms,
+          activeRenderer: WebGLRenderer
+        ) => {
+          onCompile(shader, activeRenderer);
+          shader.fragmentShader = shader.fragmentShader
+            .replace('#include <opaque_fragment>', 'gl_FragColor = vec4(outgoingLight, 1.0);')
+            .replace('#include <colorspace_fragment>', '');
+        };
+        mat.customProgramCacheKey = () => key;
+      };
+      attachLightOutput(aoMaterial, 'adm-standard-pbr-ao');
+      attachLightOutput(unoccludedMaterial, 'adm-standard-pbr-no-ao');
+      const ambient = new THREE.AmbientLight(0xffffff, 1);
+      scene.add(ambient);
+      const renderLight = (mat: MeshStandardMaterial) => {
+        mesh.material = mat;
+        renderer.setRenderTarget(target);
+        renderer.render(scene, camera);
+        const pixel = new Uint8Array(4);
+        renderer.readRenderTargetPixels(target, 1, 1, 1, 1, pixel);
+        return Array.from(pixel);
+      };
+      const unoccluded = renderLight(unoccludedMaterial);
+      const occluded = renderLight(aoMaterial);
+      renderer.dispose();
+      target.dispose();
+      material.dispose();
+      aoMaterial.dispose();
+      unoccludedMaterial.dispose();
+      geometry.dispose();
+      decodedImages.forEach((image) => {
+        image.clonedTextures?.forEach((texture) => texture.dispose());
+        image.threeTexture.dispose();
+      });
+      return {
+        baseColor: sample(0),
+        metallicRoughnessNormal: sample(1),
+        emissive: sample(2),
+        unoccluded,
+        occluded,
+        slots: {
+          baseColorSrgb: textureMaps.map.colorSpace === THREE.SRGBColorSpace,
+          metallicRoughnessLinear: textureMaps.roughnessMap.colorSpace === THREE.NoColorSpace,
+          sharedMetalRoughness: textureMaps.roughnessMap === textureMaps.metalnessMap,
+          normalLinear: textureMaps.normalMap.colorSpace === THREE.NoColorSpace,
+          normalScale: textureMaps.normalScale,
+          aoLinear: textureMaps.aoMap.colorSpace === THREE.NoColorSpace,
+          aoStrength: textureMaps.aoMapIntensity,
+          emissiveSrgb: textureMaps.emissiveMap.colorSpace === THREE.SRGBColorSpace,
+          uvChannel: textureMaps.map.channel,
+          sampler: textureMaps.map.magFilter === THREE.NearestFilter &&
+            textureMaps.map.wrapS === THREE.ClampToEdgeWrapping &&
+            textureMaps.map.wrapT === THREE.MirroredRepeatWrapping,
+          flipY: textureMaps.map.flipY,
+        },
+      };
+    }, {
+      three: '/node_modules/three/build/three.module.js',
+      pbr: '/src/adm/pbrMaterial.ts',
+      viewport: '/src/adm/viewportShader.ts',
+    });
+
+    const near = (actual: number[], expected: number[], label: string, tolerance = 2) => {
+      assert.equal(actual.length, expected.length, `${label} component count`);
+      for (let i = 0; i < expected.length; i++) {
+        assert.ok(Math.abs(actual[i] - expected[i]) <= tolerance,
+          `${label}: expected ${expected}, received ${actual}`);
+      }
+    };
+    near(result.baseColor.slice(0, 3), [44, 7, 1], 'base-color sRGB map and factor');
+    near(result.metallicRoughnessNormal.slice(0, 2), [32, 143],
+      'metallic-roughness G/B channels');
+    near([result.metallicRoughnessNormal[2]], [159],
+      'normal-map vector and scale', 5);
+    near(result.emissive.slice(0, 3), [28, 10, 1], 'emissive sRGB map and factor');
+    assert.ok(result.unoccluded[0] > 10 && result.occluded[0] < result.unoccluded[0] * 0.2,
+      `black occlusion map attenuates indirect diffuse: ${result.occluded}, ${result.unoccluded}`);
+    assert.deepEqual(result.slots, {
+      baseColorSrgb: true,
+      metallicRoughnessLinear: true,
+      sharedMetalRoughness: true,
+      normalLinear: true,
+      normalScale: 0.5,
+      aoLinear: true,
+      aoStrength: 0.35,
+      emissiveSrgb: true,
+      uvChannel: 1,
+      sampler: true,
+      flipY: false,
+    });
+  });
+
+  it('renders Standard PBR OPAQUE, MASK and BLEND alpha modes', async () => {
+    const result = await page.evaluate(async (urls) => {
+      const THREE = await import(urls.three);
+      const pbr = await import(urls.pbr);
+      const doc: AdmModelDocument = {
+        asset: {}, scene: 0, scenes: [], nodes: [], meshes: [], bufferViews: [], accessors: [],
+      };
+      const materialFor = (alphaMode: AdmMaterial['alphaMode']) =>
+        pbr.buildAdmPbrMaterial({
+          baseColorFactor: [1, 0, 0, 0.25],
+          emissiveFactor: [1, 0, 0],
+          alphaMode,
+          alphaCutoff: 0.5,
+        }, doc, []).material;
+      const materials = {
+        opaque: materialFor('OPAQUE'),
+        mask: materialFor('MASK'),
+        blend: materialFor('BLEND'),
+      };
+      const doubleSided = pbr.buildAdmPbrMaterial({
+        baseColorFactor: [1, 0, 0, 1],
+        emissiveFactor: [1, 0, 0],
+        doubleSided: true,
+      }, doc, []).material;
+      const scene = new THREE.Scene();
+      scene.background = new THREE.Color(0, 0, 1);
+      const geometry = new THREE.PlaneGeometry(2, 2);
+      const mesh = new THREE.Mesh(geometry, materials.opaque);
+      scene.add(mesh);
+      const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+      camera.position.z = 2;
+      const renderer = new THREE.WebGLRenderer();
+      renderer.setSize(4, 4, false);
+      const target = new THREE.WebGLRenderTarget(4, 4);
+      const render = (material: typeof materials.opaque) => {
+        mesh.material = material;
+        renderer.setRenderTarget(target);
+        renderer.render(scene, camera);
+        const pixel = new Uint8Array(4);
+        renderer.readRenderTargetPixels(target, 1, 1, 1, 1, pixel);
+        return Array.from(pixel);
+      };
+      const opaque = render(materials.opaque);
+      const mask = render(materials.mask);
+      const blend = render(materials.blend);
+      mesh.rotation.y = Math.PI;
+      const frontFaceCulled = render(materials.opaque);
+      const doubleSidedVisible = render(doubleSided);
+      const settings = {
+        opaqueOpacity: materials.opaque.opacity,
+        opaqueTransparent: materials.opaque.transparent,
+        opaqueFrontSide: materials.opaque.side === THREE.FrontSide,
+        doubleSidedSide: doubleSided.side === THREE.DoubleSide,
+        maskOpacity: materials.mask.opacity,
+        maskAlphaTest: materials.mask.alphaTest,
+        blendOpacity: materials.blend.opacity,
+        blendTransparent: materials.blend.transparent,
+        blendDepthWrite: materials.blend.depthWrite,
+      };
+      pbr.applyAdmPbrAlphaMode(materials.blend, {
+        baseColorFactor: [1, 0, 0, 0.25],
+        emissiveFactor: [1, 0, 0],
+        alphaMode: 'BLEND',
+      }, 0.6);
+      const animatedBlendOpacity = materials.blend.opacity;
+      renderer.dispose();
+      target.dispose();
+      geometry.dispose();
+      Object.values(materials).forEach((material) => material.dispose());
+      doubleSided.dispose();
+      return { opaque, mask, blend, frontFaceCulled, doubleSidedVisible, settings, animatedBlendOpacity };
+    }, {
+      three: '/node_modules/three/build/three.module.js',
+      pbr: '/src/adm/pbrMaterial.ts',
+    });
+
+    assert.ok(result.opaque[0] > 200 && result.opaque[2] < 20,
+      `OPAQUE ignores base-color alpha: ${result.opaque}`);
+    assert.ok(result.mask[0] < 20 && result.mask[2] > 200,
+      `MASK discards fragments below alphaCutoff: ${result.mask}`);
+    assert.ok(result.blend[0] > 30 && result.blend[0] < 100
+      && result.blend[2] > 150 && result.blend[2] < 225,
+    `BLEND composites using baseColorFactor alpha: ${result.blend}`);
+    assert.ok(result.frontFaceCulled[0] < 20 && result.frontFaceCulled[2] > 200,
+      `single-sided materials cull back faces: ${result.frontFaceCulled}`);
+    assert.ok(result.doubleSidedVisible[0] > 200 && result.doubleSidedVisible[2] < 20,
+      `doubleSided materials render back faces: ${result.doubleSidedVisible}`);
+    assert.deepEqual(result.settings, {
+      opaqueOpacity: 1,
+      opaqueTransparent: false,
+      opaqueFrontSide: true,
+      doubleSidedSide: true,
+      maskOpacity: 0.25,
+      maskAlphaTest: 0.5,
+      blendOpacity: 0.25,
+      blendTransparent: true,
+      blendDepthWrite: false,
+    });
+    assert.equal(result.animatedBlendOpacity, 0.6);
+  });
+
+  it('renders and animates material-system clearcoat through the Standard PBR factory', async () => {
+    const result = await page.evaluate(async (urls) => {
+      const THREE = await import(urls.three);
+      const pbr = await import(urls.pbr);
+      const pixels = new Uint8Array([128, 128, 255, 255]);
+      const sourceTexture = new THREE.DataTexture(pixels, 1, 1);
+      sourceTexture.needsUpdate = true;
+      const decodedImage: DecodedTextureInfo = {
+        imageIndex: 0, name: 'clearcoat normal', mimeType: 'image/png',
+        containerFormat: 'PNG', codecDetails: '', width: 1, height: 1, mipLevels: 1,
+        byteLength: pixels.length, chunkId: 0, rawBytes: pixels, rgbaPixels: pixels,
+        previewUrl: 'clearcoat-normal', mipPreviews: [], threeTexture: sourceTexture,
+        isCompressedGpuFormat: false, strictValid: true, clonedTextures: [],
+      };
+      const doc: AdmModelDocument = {
+        asset: {}, scene: 0, scenes: [], nodes: [], meshes: [], bufferViews: [], accessors: [],
+        textures: [{ source: 0 }],
+      };
+      const materialFor = (factor: number, withNormal: boolean) => {
+        const admMaterial: AdmMaterial = {
+          baseColorFactor: [0, 0, 0, 1],
+          metallicFactor: 0,
+          roughnessFactor: 1,
+          extensions: {
+            ADM_material_system_v1: {
+              version: '1.0.0',
+              family: {
+                id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {},
+              },
+              features: [{
+                id: 'adm.feature.clearcoat', version: '1.0.0', instanceId: 'coat',
+                required: true,
+                parameters: {
+                  factor,
+                  roughness: 0.05,
+                  ...(withNormal ? { normal_texture: { index: 0, texCoord: 1 } } : {}),
+                },
+              }],
+              vertexBindings: [],
+            },
+          },
+        };
+        return {
+          ...pbr.buildAdmPbrMaterial(admMaterial, doc, [decodedImage]),
+          admMaterial,
+        };
+      };
+      const plain = pbr.buildAdmPbrMaterial({
+        baseColorFactor: [0, 0, 0, 1], metallicFactor: 0, roughnessFactor: 1,
+      }, doc, [decodedImage]);
+      const animated = materialFor(0, true);
+      const geometry = new THREE.PlaneGeometry(2, 2);
+      geometry.setAttribute('uv1', geometry.getAttribute('uv').clone());
+      const mesh = new THREE.Mesh(geometry, plain.material);
+      const scene = new THREE.Scene();
+      scene.add(mesh);
+      const light = new THREE.DirectionalLight(0xffffff, 8);
+      light.position.set(0, 0, 1);
+      scene.add(light);
+      const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+      camera.position.z = 2;
+      const renderer = new THREE.WebGLRenderer();
+      const target = new THREE.WebGLRenderTarget(4, 4);
+      const render = (material: typeof plain.material) => {
+        mesh.material = material;
+        renderer.setRenderTarget(target);
+        renderer.render(scene, camera);
+        const pixel = new Uint8Array(4);
+        renderer.readRenderTargetPixels(target, 1, 1, 1, 1, pixel);
+        return Array.from(pixel);
+      };
+      const withoutClearcoat = render(plain.material);
+      const inactiveFeature = render(animated.material);
+      const zeroFactorNormalMapDisabled = animated.material.type === 'MeshPhysicalMaterial'
+        && (animated.material as MeshPhysicalMaterial).clearcoatNormalMap === null;
+      pbr.applyAdmPbrMaterialSystemAnimation(
+        animated.material,
+        animated.admMaterial,
+        [{
+          target: {
+            kind: 'materialSystemParameter',
+            materialId: 'clearcoat-test',
+            scope: 'feature',
+            familyId: 'adm.family.standard_pbr',
+            familyVersion: '1.0.0',
+            featureId: 'adm.feature.clearcoat',
+            featureVersion: '1.0.0',
+            instanceId: 'coat',
+            parameterId: 'factor',
+          },
+          value: 1,
+        }],
+        animated.textureMaps,
+        true
+      );
+      const withClearcoat = render(animated.material);
+      const physicalMaterial = animated.material.type === 'MeshPhysicalMaterial'
+        ? animated.material as MeshPhysicalMaterial
+        : null;
+      const settings = {
+        plainMaterialIsPhysical: plain.material.type === 'MeshPhysicalMaterial',
+        zeroFactorMaterialIsPhysical: animated.material.type === 'MeshPhysicalMaterial',
+        zeroFactorNormalMapDisabled,
+        authoredFactorUnchanged: animated.admMaterial.extensions
+          ?.ADM_material_system_v1?.features[0].parameters?.factor === 0,
+        physicalMaterial: physicalMaterial !== null,
+        clearcoat: physicalMaterial?.clearcoat ?? -1,
+        roughness: physicalMaterial?.clearcoatRoughness ?? -1,
+        normalMapLinear: animated.textureMaps.clearcoatNormalMap?.colorSpace === THREE.NoColorSpace,
+        normalMapUv: animated.textureMaps.clearcoatNormalMap?.channel,
+      };
+      renderer.dispose();
+      target.dispose();
+      geometry.dispose();
+      plain.material.dispose();
+      animated.material.dispose();
+      decodedImage.clonedTextures?.forEach((texture) => texture.dispose());
+      sourceTexture.dispose();
+      return { withoutClearcoat, inactiveFeature, withClearcoat, settings };
+    }, {
+      three: '/node_modules/three/build/three.module.js',
+      pbr: '/src/adm/pbrMaterial.ts',
+    });
+
+    assert.ok(result.withClearcoat[0] > result.withoutClearcoat[0] + 8,
+      `clearcoat changes rendered direct-light response: ${result.withoutClearcoat} -> ${result.withClearcoat}`);
+    assert.deepEqual(result.inactiveFeature, result.withoutClearcoat,
+      'zero clearcoat factor preserves the Standard PBR response');
+    assert.deepEqual(result.settings, {
+      plainMaterialIsPhysical: false,
+      zeroFactorMaterialIsPhysical: true,
+      zeroFactorNormalMapDisabled: true,
+      authoredFactorUnchanged: true,
+      physicalMaterial: true,
+      clearcoat: 1,
+      roughness: 0.05,
+      normalMapLinear: true,
+      normalMapUv: 1,
+    });
+  });
+
+  it('renders and animates material-system emission through the Standard PBR factory', async () => {
+    const result = await page.evaluate(async (urls) => {
+      const THREE = await import(urls.three);
+      const pbr = await import(urls.pbr);
+      const pixels = new Uint8Array([0, 255, 0, 255]);
+      const sourceTexture = new THREE.DataTexture(pixels, 1, 1);
+      sourceTexture.needsUpdate = true;
+      const decodedImage: DecodedTextureInfo = {
+        imageIndex: 0, name: 'emission', mimeType: 'image/png',
+        containerFormat: 'PNG', codecDetails: '', width: 1, height: 1, mipLevels: 1,
+        byteLength: pixels.length, chunkId: 0, rawBytes: pixels, rgbaPixels: pixels,
+        previewUrl: 'emission', mipPreviews: [], threeTexture: sourceTexture,
+        isCompressedGpuFormat: false, strictValid: true, clonedTextures: [],
+      };
+      const admMaterial: AdmMaterial = {
+        baseColorFactor: [0, 0, 0, 1],
+        metallicFactor: 0,
+        roughnessFactor: 1,
+        extensions: {
+          ADM_material_system_v1: {
+            version: '1.0.0',
+            family: {
+              id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {},
+            },
+            features: [{
+              id: 'adm.feature.emission', version: '1.0.0', instanceId: 'glow',
+              required: true,
+              parameters: {
+                factor: [0, 0, 0],
+                texture: { index: 0, texCoord: 1 },
+              },
+            }],
+            vertexBindings: [],
+          },
+        },
+      };
+      const doc: AdmModelDocument = {
+        asset: {}, scene: 0, scenes: [], nodes: [], meshes: [], bufferViews: [], accessors: [],
+        textures: [{ source: 0 }],
+      };
+      const built = pbr.buildAdmPbrMaterial(admMaterial, doc, [decodedImage]);
+      const geometry = new THREE.PlaneGeometry(2, 2);
+      geometry.setAttribute('uv1', geometry.getAttribute('uv').clone());
+      const mesh = new THREE.Mesh(geometry, built.material);
+      const scene = new THREE.Scene();
+      scene.add(mesh);
+      const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+      camera.position.z = 2;
+      const renderer = new THREE.WebGLRenderer();
+      const target = new THREE.WebGLRenderTarget(4, 4);
+      const render = () => {
+        renderer.setRenderTarget(target);
+        renderer.render(scene, camera);
+        const pixel = new Uint8Array(4);
+        renderer.readRenderTargetPixels(target, 1, 1, 1, 1, pixel);
+        return Array.from(pixel);
+      };
+      const inactive = render();
+      pbr.applyAdmPbrMaterialSystemAnimation(
+        built.material,
+        admMaterial,
+        [{
+          target: {
+            kind: 'materialSystemParameter',
+            materialId: 'emission-test',
+            scope: 'feature',
+            familyId: 'adm.family.standard_pbr',
+            familyVersion: '1.0.0',
+            featureId: 'adm.feature.emission',
+            featureVersion: '1.0.0',
+            instanceId: 'glow',
+            parameterId: 'factor',
+          },
+          value: [0, 1, 0],
+        }],
+        built.textureMaps,
+        true
+      );
+      const active = render();
+      const authoredFactor = admMaterial.extensions
+        ?.ADM_material_system_v1?.features[0].parameters?.factor;
+      const result = {
+        inactive,
+        active,
+        emissive: built.material.emissive.toArray(),
+        mapSrgb: built.textureMaps.emissiveMap?.colorSpace === THREE.SRGBColorSpace,
+        mapUv: built.textureMaps.emissiveMap?.channel,
+        authoredFactorUnchanged: Array.isArray(authoredFactor) && authoredFactor[1] === 0,
+      };
+      renderer.dispose();
+      target.dispose();
+      geometry.dispose();
+      built.material.dispose();
+      decodedImage.clonedTextures?.forEach((texture) => texture.dispose());
+      sourceTexture.dispose();
+      return result;
+    }, {
+      three: '/node_modules/three/build/three.module.js',
+      pbr: '/src/adm/pbrMaterial.ts',
+    });
+
+    assert.ok(result.active[1] > result.inactive[1] + 50,
+      `animated emission changes rendered green output: ${result.inactive} -> ${result.active}`);
+    assert.deepEqual(result.emissive.slice(0, 3), [0, 1, 0]);
+    assert.equal(result.mapSrgb, true);
+    assert.equal(result.mapUv, 1);
+    assert.equal(result.authoredFactorUnchanged, true);
+  });
+
+  it('renders material-system sheen through the Standard PBR factory', async () => {
+    const result = await page.evaluate(async (urls) => {
+      const THREE = await import(urls.three);
+      const pbr = await import(urls.pbr);
+      const doc: AdmModelDocument = {
+        asset: {}, scene: 0, scenes: [], nodes: [], meshes: [], bufferViews: [], accessors: [],
+      };
+      const buildMaterial = (strength: number) => pbr.buildAdmPbrMaterial({
+        baseColorFactor: [0.2, 0.2, 0.2, 1],
+        metallicFactor: 0,
+        roughnessFactor: 1,
+        extensions: {
+          ADM_material_system_v1: {
+            version: '1.0.0',
+            family: {
+              id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {},
+            },
+            features: [{
+              id: 'adm.feature.sheen', version: '1.0.0', instanceId: 'fabric_sheen',
+              required: true,
+              parameters: { strength, tint: [1, 0.15, 0.05] },
+            }],
+            vertexBindings: [],
+          },
+        },
+      }, doc, []).material;
+      const lowMaterial = buildMaterial(0);
+      const highMaterial = buildMaterial(1);
+      const geometry = new THREE.PlaneGeometry(2, 2);
+      geometry.rotateY(Math.PI / 3);
+      const mesh = new THREE.Mesh(geometry, lowMaterial);
+      const scene = new THREE.Scene();
+      scene.add(mesh);
+      const light = new THREE.DirectionalLight(0xffffff, 3);
+      light.position.set(1.732, 0, 1);
+      scene.add(light);
+      const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+      camera.position.z = 3;
+      const renderer = new THREE.WebGLRenderer();
+      const target = new THREE.WebGLRenderTarget(8, 8);
+      const render = (material: typeof lowMaterial) => {
+        mesh.material = material;
+        renderer.setRenderTarget(target);
+        renderer.render(scene, camera);
+        const pixel = new Uint8Array(4);
+        renderer.readRenderTargetPixels(target, 4, 4, 1, 1, pixel);
+        return Array.from(pixel);
+      };
+      const low = render(lowMaterial);
+      const high = render(highMaterial);
+      const physicalMaterial = 'sheen' in highMaterial
+        ? highMaterial
+        : null;
+      const result = {
+        low,
+        high,
+        physicalMaterial: physicalMaterial !== null,
+        sheen: physicalMaterial?.sheen ?? -1,
+        tint: physicalMaterial?.sheenColor.toArray() ?? [],
+      };
+      renderer.dispose();
+      target.dispose();
+      geometry.dispose();
+      lowMaterial.dispose();
+      highMaterial.dispose();
+      return result;
+    }, {
+      three: '/node_modules/three/build/three.module.js',
+      pbr: '/src/adm/pbrMaterial.ts',
+    });
+
+    assert.ok(result.high[0] > result.low[0] + 1,
+      `sheen changes the grazing-angle lit output: ${result.low} -> ${result.high}`);
+    assert.ok(result.high[0] > result.high[1],
+      `linear red sheen tint affects the rendered response: ${result.high}`);
+    assert.equal(result.physicalMaterial, true);
+    assert.equal(result.sheen, 1);
+    assert.deepEqual(result.tint, [1, 0.15, 0.05]);
+  });
+
+  it('renders the Scales dielectric specular-strength endpoints', async () => {
+    const result = await page.evaluate(async (urls) => {
+      const THREE = await import(urls.three);
+      const viewport = await import(urls.viewport);
+      const baseColorFactor: [number, number, number, number] = [0.35, 0.35, 0.35, 1];
+      const admMat: AdmMaterial = {
+        baseColorFactor,
+        metallicFactor: 0,
+        roughnessFactor: 0.2,
+        shader: { id: 'adm.animal.scales', version: '1.0.0' },
+        shaderParameters: { scale_metallic: 0 },
+      };
+      const uniforms = viewport.createAdmMaterialShaderUniforms();
+      let strength = 0;
+      const update = () => viewport.updateAdmMaterialShaderUniforms({
+        uniforms,
+        doc: { asset: {}, scene: 0, scenes: [], nodes: [], meshes: [], bufferViews: [], accessors: [] },
+        admMat,
+        decodedImages: [],
+        getParam: (name: string, fallback: unknown) =>
+          name === 'specular_strength' ? strength : fallback,
+        showTextures: true,
+        forceShaderFallback: false,
+        vertexPreviewMode: 'OFF',
+        evalTime: 0,
+        hasVertexControlMesh: false,
+        tintMode: 'MULTIPLY',
+        tintOffset: 0,
+        normalMultiplier: 1,
+        reflectionMultiplier: 1,
+        wetnessOffset: 0,
+      });
+      update();
+
+      const material = new THREE.MeshStandardMaterial({
+        color: new THREE.Color(
+          baseColorFactor[0], baseColorFactor[1], baseColorFactor[2]),
+        roughness: admMat.roughnessFactor,
+        metalness: admMat.metallicFactor,
+      });
+      viewport.attachAdmShaderToMaterial(material, uniforms);
+      const compile = material.onBeforeCompile;
+      material.onBeforeCompile = (
+        shader: WebGLProgramParametersWithUniforms,
+        activeRenderer: WebGLRenderer
+      ) => {
+        compile(shader, activeRenderer);
+        shader.fragmentShader = shader.fragmentShader
+          .replace('#include <opaque_fragment>', 'gl_FragColor = vec4(outgoingLight, 1.0);')
+          .replace('#include <colorspace_fragment>', '');
+      };
+      material.customProgramCacheKey = () => 'adm-scales-specular-endpoints';
+
+      const scene = new THREE.Scene();
+      const geometry = new THREE.PlaneGeometry(2, 2);
+      scene.add(new THREE.Mesh(geometry, material));
+      const light = new THREE.DirectionalLight(0xffffff, 0.1);
+      light.position.set(0, 0, 2);
+      scene.add(light);
+      const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+      camera.position.z = 2;
+      const renderer = new THREE.WebGLRenderer();
+      renderer.setSize(4, 4, false);
+      const target = new THREE.WebGLRenderTarget(4, 4);
+      const sample = (value: number) => {
+        strength = value;
+        update();
+        renderer.setRenderTarget(target);
+        renderer.render(scene, camera);
+        const pixel = new Uint8Array(4);
+        renderer.readRenderTargetPixels(target, 1, 1, 1, 1, pixel);
+        return Array.from(pixel);
+      };
+      const low = sample(0);
+      const high = sample(1);
+      const uploadedStrength = uniforms.uProfileParams0.value.y;
+      renderer.dispose();
+      target.dispose();
+      material.dispose();
+      geometry.dispose();
+      return { low, high, uploadedStrength };
+    }, {
+      three: '/node_modules/three/build/three.module.js',
+      viewport: '/src/adm/viewportShader.ts',
+    });
+
+    assert.ok(result.high[0] > result.low[0] + 1,
+      `higher dielectric F0 changes the lit Scales preview: ${result.low} -> ${result.high}`);
+    assert.equal(result.uploadedStrength, 1);
+  });
+
+  it('renders Glass and Water Fresnel color and coverage at normal and grazing angles', async () => {
+    const result = await page.evaluate(async (urls) => {
+      const THREE = await import(urls.three);
+      const viewport = await import(urls.viewport);
+      const profiles = [
+        {
+          id: 'adm.surface.glass',
+          parameters: {
+            glass_tint: [0.72, 0.42, 0.18],
+            reflection_tint: [0.95, 0.88, 0.76],
+            transparency: 0.82,
+            ior: 1.6,
+          },
+          tint: [0.72, 0.42, 0.18],
+          reflection: [0.95, 0.88, 0.76],
+          transparency: 0.82,
+          ior: 1.6,
+        },
+        {
+          id: 'adm.nature.water',
+          parameters: {
+            water_tint: [0.04, 0.22, 0.38],
+            transparency: 0.74,
+            ior: 1.333,
+          },
+          tint: [0.04, 0.22, 0.38],
+          reflection: [1, 1, 1],
+          transparency: 0.74,
+          ior: 1.333,
+        },
+      ] as const;
+      const results = [];
+
+      for (const profile of profiles) {
+        const admMat: AdmMaterial = {
+          baseColorFactor: [1, 1, 1, 0.75],
+          shader: { id: profile.id, version: '1.0.0' },
+          shaderParameters: profile.parameters,
+        };
+        const uniforms = viewport.createAdmMaterialShaderUniforms();
+        viewport.updateAdmMaterialShaderUniforms({
+          uniforms,
+          doc: { asset: {}, scene: 0, scenes: [], nodes: [], meshes: [], bufferViews: [], accessors: [] },
+          admMat,
+          decodedImages: [],
+          getParam: (name: string, fallback: unknown) =>
+            name in profile.parameters
+              ? profile.parameters[name as keyof typeof profile.parameters]
+              : fallback,
+          showTextures: true,
+          forceShaderFallback: false,
+          vertexPreviewMode: 'OFF',
+          evalTime: 0,
+          hasVertexControlMesh: false,
+          tintMode: 'MULTIPLY',
+          tintOffset: 0,
+          normalMultiplier: 1,
+          reflectionMultiplier: 1,
+          wetnessOffset: 0,
+        });
+
+        const material = new THREE.MeshStandardMaterial({
+          color: 0xffffff,
+          transparent: true,
+          opacity: 0.75,
+        });
+        viewport.attachAdmShaderToMaterial(material, uniforms);
+        const compile = material.onBeforeCompile;
+        material.onBeforeCompile = (
+          shader: WebGLProgramParametersWithUniforms,
+          activeRenderer: WebGLRenderer
+        ) => {
+          compile(shader, activeRenderer);
+          shader.fragmentShader = shader.fragmentShader
+            .replace('#include <opaque_fragment>', 'gl_FragColor = vec4(diffuseColor.rgb, diffuseColor.a);')
+            .replace('#include <colorspace_fragment>', '');
+        };
+        material.customProgramCacheKey = () => `adm-${profile.id}-fresnel`;
+
+        const scene = new THREE.Scene();
+        const geometry = new THREE.PlaneGeometry(2, 2);
+        const mesh = new THREE.Mesh(geometry, material);
+        scene.add(mesh);
+        const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+        camera.position.z = 2;
+        const renderer = new THREE.WebGLRenderer();
+        renderer.setSize(9, 9, false);
+        renderer.setClearColor(0x000000, 0);
+        const target = new THREE.WebGLRenderTarget(9, 9);
+        const sample = (angle: number) => {
+          mesh.rotation.y = angle;
+          renderer.setRenderTarget(target);
+          renderer.clear();
+          renderer.render(scene, camera);
+          const pixel = new Uint8Array(4);
+          renderer.readRenderTargetPixels(target, 4, 4, 1, 1, pixel);
+          const alpha = pixel[3] / 255;
+          return {
+            color: Array.from(pixel.slice(0, 3), (value) => alpha > 0 ? value / 255 / alpha : 0),
+            alpha,
+          };
+        };
+        results.push({
+          id: profile.id,
+          normal: sample(0),
+          grazing: sample(1.4),
+          tint: profile.tint,
+          reflection: profile.reflection,
+          transparency: profile.transparency,
+          ior: profile.ior,
+        });
+        renderer.dispose();
+        target.dispose();
+        material.dispose();
+        geometry.dispose();
+      }
+
+      return results;
+    }, {
+      three: '/node_modules/three/build/three.module.js',
+      viewport: '/src/adm/viewportShader.ts',
+    });
+
+    for (const profile of result) {
+      const f0 = ((profile.ior - 1) / (profile.ior + 1)) ** 2;
+      for (const [sample, angle] of [[profile.normal, 0], [profile.grazing, 1.4]] as const) {
+        const cosine = Math.cos(angle);
+        const fresnel = f0 + (1 - f0) * (1 - cosine) ** 5;
+        const expectedAlpha = 0.75 * (1 - profile.transparency * (1 - fresnel));
+        const expectedColor = profile.tint.map(
+          (color, index) => color * (1 - fresnel) + profile.reflection[index] * fresnel
+        );
+        assert.ok(Math.abs(sample.alpha - expectedAlpha) < 0.025,
+          `${profile.id} alpha at ${angle}: ${sample.alpha} vs ${expectedAlpha}`);
+        expectedColor.forEach((color, index) => {
+          assert.ok(Math.abs(sample.color[index] - color) < 0.04,
+            `${profile.id} channel ${index} at ${angle}: ${sample.color[index]} vs ${color}`);
+        });
+      }
+      assert.ok(profile.grazing.alpha > profile.normal.alpha + 0.1,
+        `${profile.id} grazing coverage increases with Fresnel reflection`);
+    }
+  });
+
+  it('animates Water base and normal UVs with fract wrapping', async () => {
+    const result = await page.evaluate(async (urls) => {
+      const THREE = await import(urls.three);
+      const pbr = await import(urls.pbr);
+      const viewport = await import(urls.viewport);
+      const pixels = [
+        new Uint8Array([255, 0, 0, 255, 0, 0, 255, 255]),
+        new Uint8Array([255, 128, 128, 255, 128, 128, 255, 255]),
+      ];
+      const decodedImages: DecodedTextureInfo[] = pixels.map((rgbaPixels, imageIndex) => {
+        const threeTexture = new THREE.DataTexture(rgbaPixels, 2, 1, THREE.RGBAFormat);
+        threeTexture.needsUpdate = true;
+        return {
+          imageIndex,
+          name: `water-${imageIndex}`,
+          mimeType: 'image/png',
+          containerFormat: 'PNG',
+          codecDetails: '',
+          width: 2,
+          height: 1,
+          mipLevels: 1,
+          byteLength: rgbaPixels.length,
+          chunkId: 0,
+          rawBytes: rgbaPixels,
+          rgbaPixels,
+          previewUrl: `water-${imageIndex}`,
+          mipPreviews: [],
+          threeTexture,
+          isCompressedGpuFormat: false,
+          strictValid: true,
+          clonedTextures: [],
+        };
+      });
+      const doc: AdmModelDocument = {
+        asset: {}, scene: 0, scenes: [], nodes: [], meshes: [], bufferViews: [], accessors: [],
+        textures: [{ source: 0, sampler: 0 }, { source: 1, sampler: 0 }],
+        samplers: [{
+          magFilter: 'NEAREST',
+          minFilter: 'NEAREST',
+          wrapS: 'CLAMP_TO_EDGE',
+          wrapT: 'MIRRORED_REPEAT',
+        }],
+      };
+      const admMat: AdmMaterial = {
+        baseColorFactor: [1, 1, 1, 0.75],
+        baseColorTexture: { index: 0 },
+        normalTexture: { index: 1 },
+        alphaMode: 'BLEND',
+        shader: { id: 'adm.nature.water', version: '1.0.0' },
+        shaderParameters: { transparency: 0.8, ior: 1.333 },
+      };
+      const { material } = pbr.buildAdmPbrMaterial(admMat, doc, decodedImages);
+      material.transparent = true;
+      const uniforms = viewport.createAdmMaterialShaderUniforms();
+      viewport.updateAdmMaterialShaderUniforms({
+        uniforms,
+        doc,
+        admMat,
+        decodedImages,
+        getParam: (name: string, fallback: unknown) =>
+          name in (admMat.shaderParameters ?? {})
+            ? admMat.shaderParameters?.[name] ?? fallback
+            : fallback,
+        showTextures: true,
+        forceShaderFallback: false,
+        vertexPreviewMode: 'OFF',
+        evalTime: 0,
+        hasVertexControlMesh: false,
+        tintMode: 'MULTIPLY',
+        tintOffset: 0,
+        normalMultiplier: 1,
+        reflectionMultiplier: 1,
+        wetnessOffset: 0,
+      });
+      viewport.attachAdmShaderToMaterial(material, uniforms);
+      const compile = material.onBeforeCompile;
+      material.onBeforeCompile = (
+        shader: WebGLProgramParametersWithUniforms,
+        activeRenderer: WebGLRenderer
+      ) => {
+        compile(shader, activeRenderer);
+        shader.fragmentShader = shader.fragmentShader
+          .replace('#include <opaque_fragment>', 'gl_FragColor = vec4(normal * 0.5 + 0.5, 1.0);')
+          .replace('#include <colorspace_fragment>', '');
+      };
+      material.customProgramCacheKey = () => 'adm-water-uv-fract';
+
+      const scene = new THREE.Scene();
+      const geometry = new THREE.PlaneGeometry(2, 2);
+      scene.add(new THREE.Mesh(geometry, material));
+      const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+      camera.position.z = 2;
+      const renderer = new THREE.WebGLRenderer();
+      renderer.setSize(9, 9, false);
+      const target = new THREE.WebGLRenderTarget(9, 9);
+      const sample = () => {
+        renderer.setRenderTarget(target);
+        renderer.render(scene, camera);
+        const pixel = new Uint8Array(4);
+        renderer.readRenderTargetPixels(target, 4, 4, 1, 1, pixel);
+        return Array.from(pixel);
+      };
+      const unanimated = sample();
+      pbr.applyAdmWaterUvAnimation(material, [0.75, 0], 1);
+      const animated = sample();
+      const activeWrap = [material.map?.wrapS, material.normalMap?.wrapS];
+      const activeWrapT = [material.map?.wrapT, material.normalMap?.wrapT];
+      const activeOffset = [
+        material.map?.offset.toArray(),
+        material.normalMap?.offset.toArray(),
+      ];
+      const wrapConstants = {
+        repeat: THREE.RepeatWrapping,
+        clamp: THREE.ClampToEdgeWrapping,
+        mirrored: THREE.MirroredRepeatWrapping,
+      };
+      pbr.applyAdmWaterUvAnimation(material, [0, 0], 0);
+      const restoredWrap = [material.map?.wrapS, material.normalMap?.wrapS];
+      const restoredWrapT = [material.map?.wrapT, material.normalMap?.wrapT];
+
+      renderer.dispose();
+      target.dispose();
+      material.dispose();
+      geometry.dispose();
+      viewport.disposeAdmMaterialShaderUniforms(uniforms);
+      decodedImages.forEach((image) => {
+        image.clonedTextures?.forEach((texture) => texture.dispose());
+        image.threeTexture.dispose();
+      });
+      return {
+        unanimated,
+        animated,
+        activeWrap,
+        activeWrapT,
+        activeOffset,
+        restoredWrap,
+        restoredWrapT,
+        wrapConstants,
+      };
+    }, {
+      three: '/node_modules/three/build/three.module.js',
+      pbr: '/src/adm/pbrMaterial.ts',
+      viewport: '/src/adm/viewportShader.ts',
+    });
+
+    assert.notDeepEqual(result.animated.slice(0, 3), result.unanimated.slice(0, 3));
+    assert.ok(Math.abs(result.animated[0] - result.unanimated[0]) > 30,
+      `wrapped normal map changes rendered normal: ${result.unanimated} -> ${result.animated}`);
+    assert.deepEqual(result.activeWrap, [result.wrapConstants.repeat, result.wrapConstants.repeat]);
+    assert.deepEqual(result.activeWrapT, [result.wrapConstants.repeat, result.wrapConstants.repeat]);
+    assert.deepEqual(result.activeOffset, [[0.75, 0], [0.75, 0]]);
+    assert.deepEqual(result.restoredWrap, [result.wrapConstants.clamp, result.wrapConstants.clamp]);
+    assert.deepEqual(result.restoredWrapT, [
+      result.wrapConstants.mirrored, result.wrapConstants.mirrored,
+    ]);
+  });
+
+  it('keeps physical surface IDs stable when the rendered PBR material changes', async () => {
+    const result = await page.evaluate(async (urls) => {
+      const THREE = await import(urls.three);
+      const pbr = await import(urls.pbr);
+      const primitive = {
+        attributes: { POSITION: 0 },
+        extensions: {
+          ADM_physical_surfaces_v1: { faceMaterials: ['stone', 'wet-rock'] },
+        },
+      };
+      const physicalIdsBefore = primitive.extensions.ADM_physical_surfaces_v1.faceMaterials.slice();
+      const materialForEmission = (emission: [number, number, number]) =>
+        pbr.buildAdmPbrMaterial(
+          {
+            baseColorFactor: [0.2, 0.2, 0.2, 1],
+            emissiveFactor: emission,
+            roughnessFactor: 0.8,
+          },
+          { asset: {}, scene: 0, scenes: [], nodes: [], meshes: [], bufferViews: [], accessors: [] },
+          []
+        ).material;
+
+      const scene = new THREE.Scene();
+      const geometry = new THREE.PlaneGeometry(2, 2);
+      const firstMaterial = materialForEmission([0, 0, 0]);
+      const mesh = new THREE.Mesh(geometry, firstMaterial);
+      scene.add(mesh);
+      const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+      camera.position.z = 2;
+      const renderer = new THREE.WebGLRenderer();
+      renderer.setSize(4, 4, false);
+      renderer.setClearColor(0x000000, 1);
+      const target = new THREE.WebGLRenderTarget(4, 4);
+      const sample = () => {
+        renderer.setRenderTarget(target);
+        renderer.render(scene, camera);
+        const pixel = new Uint8Array(4);
+        renderer.readRenderTargetPixels(target, 1, 1, 1, 1, pixel);
+        return Array.from(pixel);
+      };
+      const before = sample();
+      const secondMaterial = materialForEmission([0.8, 0.1, 0.02]);
+      mesh.material = secondMaterial;
+      const after = sample();
+      const physicalIdsAfter = primitive.extensions.ADM_physical_surfaces_v1.faceMaterials.slice();
+
+      renderer.dispose();
+      target.dispose();
+      firstMaterial.dispose();
+      secondMaterial.dispose();
+      geometry.dispose();
+      return { before, after, physicalIdsBefore, physicalIdsAfter };
+    }, {
+      three: '/node_modules/three/build/three.module.js',
+      pbr: '/src/adm/pbrMaterial.ts',
+    });
+
+    assert.ok(result.after[0] > result.before[0] + 4,
+      `emissive PBR edit changes rendered pixels: ${result.before} -> ${result.after}`);
+    assert.notDeepEqual(result.after.slice(0, 3), result.before.slice(0, 3));
+    assert.deepEqual(result.physicalIdsAfter, result.physicalIdsBefore);
+    assert.deepEqual(result.physicalIdsAfter, ['stone', 'wet-rock']);
   });
 
   it('uses the actual shader sampler, sRGB conversion, wrapping, mip levels and BC5 reconstruction', async () => {
@@ -972,6 +2051,243 @@ describe('Material shader WebGL sampling', () => {
     });
   });
 
+  it('renders material-system layer textures, factors, and weight modes in WebGL', async () => {
+    const result = await page.evaluate(async (urls) => {
+      const THREE = await import(urls.three);
+      const viewport = await import(urls.viewport);
+      const redWeights = new Uint8Array([255, 0, 0, 0]);
+      const rgbWeights = new Uint8Array([51, 76, 102, 255]);
+      const baseColorPixels = new Uint8Array([128, 255, 255, 255]);
+      const highLayerHeight = new Uint8Array([204, 204, 204, 255]);
+      const lowLayerHeight = new Uint8Array([51, 51, 51, 255]);
+      const uvSelectionPixels = new Uint8Array([255, 0, 0, 255, 0, 0, 255, 255]);
+      const occlusionPixels = new Uint8Array([64, 255, 255, 255]);
+      const image = (
+        pixels: Uint8Array, name: string, index: number, width = 1, height = 1,
+      ) => ({
+        imageIndex: index, name, mimeType: 'image/png', containerFormat: 'PNG',
+        codecDetails: '', width, height, mipLevels: 1, byteLength: pixels.length,
+        chunkId: 0, rawBytes: pixels, rgbaPixels: pixels, previewUrl: name,
+        mipPreviews: [], threeTexture: new THREE.DataTexture(pixels, width, height),
+        isCompressedGpuFormat: false, strictValid: true,
+      });
+      const images = [
+        image(redWeights, 'red weights', 0),
+        image(rgbWeights, 'rgb weights', 1),
+        image(baseColorPixels, 'half-red base color', 2),
+        image(highLayerHeight, 'high layer height', 3),
+        image(lowLayerHeight, 'low layer height', 4),
+        image(uvSelectionPixels, 'uv selection', 5, 2, 1),
+        image(occlusionPixels, 'layer occlusion', 6),
+      ];
+      const doc = {
+        asset: {}, scene: 0, scenes: [], nodes: [], meshes: [], bufferViews: [], accessors: [],
+        textures: [
+          { source: 0, sampler: 0 }, { source: 1, sampler: 0 }, { source: 2, sampler: 0 },
+          { source: 3, sampler: 0 }, { source: 4, sampler: 0 },
+          { source: 5, sampler: 0 },
+          { source: 6, sampler: 0 },
+        ],
+        samplers: [{ wrapS: 'CLAMP_TO_EDGE', wrapT: 'CLAMP_TO_EDGE' }],
+      };
+      const layers: AdmMaterialSystemLayer[] = [
+        { id: 'a', parameters: {
+          base_color_factor: [0.1, 0.1, 0.1, 1], metallic_factor: 0.1,
+          roughness_factor: 0.2, emissive_factor: [0.2, 0, 0], base_color_texture: null,
+        } },
+        { id: 'b', parameters: {
+          base_color_factor: [0.3, 0.3, 0.3, 1], metallic_factor: 0.3,
+          roughness_factor: 0.4, emissive_factor: [0.4, 0, 0],
+        } },
+        { id: 'c', parameters: {
+          base_color_factor: [0.5, 0.5, 0.5, 1], metallic_factor: 0.5,
+          roughness_factor: 0.6, emissive_factor: [0.6, 0, 0],
+        } },
+        { id: 'd', parameters: {
+          base_color_factor: [0.9, 0.9, 0.9, 1], metallic_factor: 0.9,
+          roughness_factor: 0.8, emissive_factor: [0.8, 0, 0],
+        } },
+      ];
+      const feature: AdmMaterialSystemFeature = {
+        id: 'adm.feature.vertex_masks', version: '1.0.0', instanceId: 'weights', required: true,
+        parameters: {
+          weight_texture: { index: 0 }, weight_mode: 'VERTEX_ONLY', strength: 0.5,
+          override_mask: [0.5, 1, 1, 1], normalization: 'NORMALIZE_SUM',
+          zero_sum_behavior: 'FIRST_STABLE_LAYER',
+        },
+      };
+      const featureParameters = feature.parameters!;
+      const heightBlendFeature: AdmMaterialSystemFeature = {
+        id: 'adm.feature.height_blending', version: '1.0.0', instanceId: 'height', required: false,
+        parameters: { enabled: false, transition: 0.2, strength: 1 },
+      };
+      const admMat = {
+        shader: { id: 'adm.pbr.metallic_roughness', version: '1.0.0' },
+        extensions: {
+          ADM_material_system_v1: {
+            version: '1.0.0',
+            family: { id: 'adm.family.layered_surface', version: '1.0.0', parameters: {}, layers },
+            features: [feature, heightBlendFeature],
+            vertexBindings: [
+              { attribute: 'COLOR_0', channel: 'R', semantic: 'LAYER_WEIGHT', layerId: 'a' },
+              { attribute: 'COLOR_1', channel: 'G', semantic: 'LAYER_WEIGHT', layerId: 'b' },
+            ],
+          },
+        },
+      };
+      const uniforms = viewport.createAdmMaterialShaderUniforms();
+      const update = () => viewport.updateAdmMaterialShaderUniforms({
+        uniforms, doc, admMat, decodedImages: images,
+        getParam: (_name: string, fallback: unknown) => fallback,
+        showTextures: true, forceShaderFallback: false, vertexPreviewMode: 'OFF', evalTime: 0,
+        hasVertexControlMesh: false, hasVertexColor0Attr: true,
+        tintMode: 'MULTIPLY', tintOffset: 0, normalMultiplier: 1,
+        reflectionMultiplier: 1, wetnessOffset: 0,
+      });
+      update();
+      const material = new THREE.MeshStandardMaterial();
+      viewport.attachAdmShaderToMaterial(material, uniforms);
+      const actualCompile = material.onBeforeCompile;
+      material.customProgramCacheKey = () => 'adm-material-system-layered-test';
+      const debugAo = { value: 0 };
+      material.onBeforeCompile = (shader: {
+        fragmentShader: string;
+        uniforms: Record<string, { value: number }>;
+      }, activeRenderer: unknown) => {
+        actualCompile(shader, activeRenderer);
+        shader.uniforms.debugAo = debugAo;
+        shader.fragmentShader = shader.fragmentShader
+          .replace('#include <common>', '#include <common>\nuniform float debugAo;')
+          .replace('#include <opaque_fragment>',
+            'gl_FragColor = debugAo > 0.5 ? vec4(admLayerAo, admLayerAo, admLayerAo, 1.0) : vec4(diffuseColor.r, roughnessFactor, metalnessFactor, totalEmissiveRadiance.r);')
+          .replace('#include <colorspace_fragment>', '');
+      };
+      const geometry = new THREE.PlaneGeometry(2, 2);
+      const uv = geometry.getAttribute('uv');
+      geometry.setAttribute('aAdmUv0', uv.clone());
+      geometry.setAttribute('aAdmUv1', new THREE.Float32BufferAttribute(
+        Array.from({ length: uv.count }, () => [0.75, 0.5]).flat(), 2));
+      geometry.setAttribute('aAdmColor0', new THREE.Float32BufferAttribute(
+        Array.from({ length: uv.count }, () => [0.25, 0, 0, 0]).flat(), 4));
+      const color1 = new THREE.Float32BufferAttribute(
+        Array.from({ length: uv.count }, () => [0, 0.75, 0, 0]).flat(), 4);
+      geometry.setAttribute('aAdmColor1', color1);
+      const scene = new THREE.Scene();
+      scene.add(new THREE.Mesh(geometry, material));
+      const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+      camera.position.z = 2;
+      const renderer = new THREE.WebGLRenderer();
+      const target = new THREE.WebGLRenderTarget(4, 4);
+      const sample = () => {
+        renderer.setRenderTarget(target);
+        renderer.render(scene, camera);
+        const pixel = new Uint8Array(4);
+        renderer.readRenderTargetPixels(target, 0, 1, 1, 1, pixel);
+        return [...pixel];
+      };
+      const renderMode = (mode: string, textureIndex = 0, strength = 0.5) => {
+        featureParameters.weight_mode = mode;
+        featureParameters.weight_texture = { index: textureIndex };
+        featureParameters.strength = strength;
+        update();
+        return sample();
+      };
+      const vertexOnly = renderMode('VERTEX_ONLY');
+      debugAo.value = 1;
+      const unoccluded = sample();
+      layers[0].parameters.occlusion_texture = { index: 6, texCoord: 0 };
+      update();
+      const layerOcclusion = sample();
+      debugAo.value = 0;
+      layers[0].parameters.occlusion_texture = null;
+      update();
+      layers[0].parameters.base_color_texture = { index: 2, texCoord: 0 };
+      update();
+      const layerBaseColorTexture = sample();
+      layers[0].parameters.base_color_factor = [1, 1, 1, 1];
+      layers[0].parameters.base_color_texture = { index: 5, texCoord: 0 };
+      update();
+      const baseTextureUv0 = sample();
+      layers[0].parameters.base_color_texture = { index: 5, texCoord: 1 };
+      update();
+      const baseTextureUv1 = sample();
+      layers[0].parameters.base_color_factor = [0.1, 0.1, 0.1, 1];
+      layers[0].parameters.base_color_texture = null;
+      layers[0].parameters.height_texture = { index: 3, texCoord: 0 };
+      layers[1].parameters.height_texture = { index: 4, texCoord: 0 };
+      heightBlendFeature.parameters!.enabled = true;
+      update();
+      const heightBlended = sample();
+      heightBlendFeature.parameters!.enabled = false;
+      layers[0].parameters.height_texture = null;
+      layers[1].parameters.height_texture = null;
+      update();
+      const textureRgba = renderMode('TEXTURE_RGBA');
+      const textureImplicit = renderMode('TEXTURE_RGB_IMPLICIT', 1, 1);
+      const vertexMultiply = renderMode('VERTEX_MULTIPLY');
+      const vertexOverride = renderMode('VERTEX_OVERRIDE');
+      const vertexModulate = renderMode('VERTEX_MODULATE');
+      featureParameters.weight_mode = 'TEXTURE_RGBA';
+      featureParameters.weight_texture = null;
+      update();
+      const missingTexture = sample();
+      featureParameters.weight_mode = 'VERTEX_ONLY';
+      featureParameters.zero_sum_behavior = 'UNWEIGHTED';
+      for (let i = 0; i < color1.count; i++) color1.setXYZW(i, 0, 0, 0, 0);
+      color1.needsUpdate = true;
+      const color0 = geometry.getAttribute('aAdmColor0');
+      for (let i = 0; i < color0.count; i++) color0.setXYZW(i, 0, 0, 0, 0);
+      color0.needsUpdate = true;
+      update();
+      const unweighted = sample();
+      featureParameters.zero_sum_behavior = 'FIRST_STABLE_LAYER';
+      update();
+      const firstStableLayer = sample();
+      featureParameters.normalization = 'CLAMP';
+      for (let i = 0; i < color1.count; i++) color1.setXYZW(i, 0, 0.5, 0, 0);
+      color1.needsUpdate = true;
+      for (let i = 0; i < color0.count; i++) color0.setXYZW(i, 1.5, 0, 0, 0);
+      color0.needsUpdate = true;
+      update();
+      const clampedWeights = sample();
+      viewport.disposeAdmMaterialShaderUniforms(uniforms);
+      images.forEach((info) => info.threeTexture.dispose());
+      geometry.dispose();
+      material.dispose();
+      target.dispose();
+      renderer.dispose();
+      return {
+        vertexOnly, unoccluded, layerOcclusion, layerBaseColorTexture, baseTextureUv0, baseTextureUv1,
+        heightBlended, textureRgba, textureImplicit,
+        vertexMultiply, vertexOverride,
+        vertexModulate, missingTexture, unweighted, firstStableLayer, clampedWeights,
+      };
+    }, { three: '/node_modules/three/build/three.module.js', viewport: '/src/adm/viewportShader.ts' });
+
+    const near = (pixel: number[], expected: number[], label: string) => {
+      pixel.forEach((value, index) => assert.ok(
+        Math.abs(value - expected[index]) <= 3,
+        `${label} component ${index}: expected ${expected[index]}, got ${value}; samples=${JSON.stringify(result)}`
+      ));
+    };
+    near(result.vertexOnly, [64, 89, 64, 89], 'vertex-only COLOR_0/COLOR_1 weights');
+    near(result.unoccluded, [255, 255, 255, 255], 'neutral layer occlusion');
+    near(result.layerOcclusion, [207, 207, 207, 255], 'weighted layer occlusion texture');
+    near(result.layerBaseColorTexture, [59, 89, 64, 89], 'sRGB per-layer base-color texture');
+    assert.ok(result.baseTextureUv0[0] - result.baseTextureUv1[0] > 40,
+      `TEXCOORD_1 selection should sample a distinct texel: ${JSON.stringify(result)}`);
+    near(result.heightBlended, [32, 58, 32, 58], 'per-layer height blending');
+    near(result.textureRgba, [45, 70, 45, 70], 'texture RGBA blend');
+    near(result.textureImplicit, [102, 122, 102, 122], 'RGB implicit layer order');
+    near(result.vertexMultiply, [45, 70, 45, 70], 'vertex multiply');
+    near(result.vertexOverride, [49, 75, 49, 75], 'per-layer vertex override');
+    near(result.vertexModulate, [45, 70, 45, 70], 'four-layer vertex modulation');
+    near(result.missingTexture, result.vertexOnly, 'missing weight-texture fallback');
+    near(result.unweighted, [115, 128, 115, 128], 'unweighted zero-sum policy');
+    near(result.firstStableLayer, [26, 51, 26, 51], 'first stable layer zero-sum policy');
+    near(result.clampedWeights, [43, 68, 43, 68], 'clamped weight normalization');
+  });
+
   it('refuses a valid model requiring unverified Control Map rendering', async () => {
     const bytes = readFileSync(new URL(
       '../../../public/assets/adm/reference_world/x000_y000.adm', import.meta.url));
@@ -998,5 +2314,200 @@ describe('Material shader WebGL sampling', () => {
     const alert = page.getByRole('alert').filter({ hasText: 'ADM_terrain_control_map_v1' });
     await alert.waitFor({ state: 'visible', timeout: 10000 });
     assert.match(await alert.innerText(), /renderer nepodporuje povinná rozšíření/);
+  });
+
+  it('renders Fur and Fabric tangent fiber response with profile weights and linear detail', async () => {
+    const result = await page.evaluate(async (urls) => {
+      const THREE = await import(urls.three);
+      const viewport = await import(urls.viewport);
+      const image = (index: number, value: number) => {
+        const pixels = new Uint8Array([value, value, value, 255]);
+        const texture = new THREE.DataTexture(pixels, 1, 1);
+        texture.needsUpdate = true;
+        return {
+          imageIndex: index, name: `fiber detail ${index}`, mimeType: 'image/png',
+          containerFormat: 'PNG', codecDetails: '', width: 1, height: 1, mipLevels: 1,
+          byteLength: pixels.length, chunkId: 0, rawBytes: pixels, rgbaPixels: pixels,
+          previewUrl: `fiber-${index}`, mipPreviews: [], threeTexture: texture,
+          isCompressedGpuFormat: false, strictValid: true,
+        };
+      };
+      const images = [image(0, 64), image(1, 255)];
+      const doc = {
+        asset: {}, scene: 0, scenes: [], nodes: [], meshes: [], bufferViews: [], accessors: [],
+        textures: [{ source: 0, sampler: 0 }, { source: 1, sampler: 0 }],
+        samplers: [{ wrapS: 'REPEAT', wrapT: 'REPEAT', minFilter: 'NEAREST', magFilter: 'NEAREST' }],
+      };
+      const admMat: { shader: { id: string; version: string } } = {
+        shader: { id: 'adm.animal.fur', version: '1.0.0' },
+      };
+      const uniforms = viewport.createAdmMaterialShaderUniforms();
+      const profileParameters: Record<string, unknown> = {
+        fiber_roughness: 0.35,
+        fiber_strength: 1,
+        anisotropy: 1,
+        fiber_tint: [1, 0.08, 0.03],
+        fur_detail: null,
+        fiber_detail: null,
+        detail_normal: null,
+      };
+      let forceFallback = false;
+      const update = () => viewport.updateAdmMaterialShaderUniforms({
+        uniforms, doc, admMat, decodedImages: images,
+        getParam: (name: string, fallback: unknown) =>
+          Object.prototype.hasOwnProperty.call(profileParameters, name)
+            ? profileParameters[name] : fallback,
+        showTextures: true, forceShaderFallback: forceFallback, vertexPreviewMode: 'OFF',
+        evalTime: 0, hasVertexControlMesh: false, tintMode: 'MULTIPLY', tintOffset: 0,
+        normalMultiplier: 1, reflectionMultiplier: 1, wetnessOffset: 0,
+      });
+      update();
+
+      const material = new THREE.MeshStandardMaterial({
+        color: new THREE.Color(0, 0, 0), roughness: 0.35, metalness: 0,
+      });
+      viewport.attachAdmShaderToMaterial(material, uniforms, admMat);
+      const compile = material.onBeforeCompile;
+      material.onBeforeCompile = (shader: { fragmentShader: string }, activeRenderer: unknown) => {
+        compile(shader, activeRenderer);
+        shader.fragmentShader = shader.fragmentShader
+          .replace('#include <opaque_fragment>', 'gl_FragColor = vec4(outgoingLight, 1.0);')
+          .replace('#include <colorspace_fragment>', '')
+          .replace('#include <tonemapping_fragment>', '');
+      };
+
+      const geometry = new THREE.PlaneGeometry(2, 2);
+      const uv = geometry.getAttribute('uv');
+      geometry.setAttribute('aAdmUv0', uv.clone());
+      geometry.setAttribute('aAdmUv1', uv.clone());
+      geometry.setAttribute('aAdmColor0', new THREE.Float32BufferAttribute(
+        Array.from({ length: uv.count }, () => [0, 0, 0, 0]).flat(), 4));
+      geometry.setAttribute('aAdmColor1', new THREE.Float32BufferAttribute(
+        Array.from({ length: uv.count }, () => [0, 0, 0, 0]).flat(), 4));
+      geometry.setAttribute('aAdmCurvature', new THREE.Float32BufferAttribute(
+        Array.from({ length: uv.count }, () => [0, 0, 0]).flat(), 3));
+      geometry.setAttribute('aAdmFiberTangent', new THREE.Float32BufferAttribute(
+        Array.from({ length: uv.count }, () => [1, 0, 0, 1]).flat(), 4));
+
+      const scene = new THREE.Scene();
+      scene.add(new THREE.Mesh(geometry, material));
+      const directionalLight = new THREE.DirectionalLight(0xffffff, 20);
+      directionalLight.position.set(0, 1, 1);
+      scene.add(directionalLight);
+      const pointLight = new THREE.PointLight(0xffffff, 0, 0, 2);
+      pointLight.position.set(0, 1, 1);
+      scene.add(pointLight);
+      const spotLight = new THREE.SpotLight(0xffffff, 0, 0, Math.PI / 3, 0.2, 2);
+      spotLight.position.set(0, 1, 1);
+      scene.add(spotLight);
+      const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+      camera.position.z = 2;
+      const renderer = new THREE.WebGLRenderer();
+      renderer.toneMapping = THREE.NoToneMapping;
+      const target = new THREE.WebGLRenderTarget(4, 4);
+      const sample = () => {
+        update();
+        renderer.setRenderTarget(target);
+        renderer.render(scene, camera);
+        const pixel = new Uint8Array(4);
+        renderer.readRenderTargetPixels(target, 2, 2, 1, 1, pixel);
+        return [...pixel];
+      };
+      const renderProfile = (kind: 'FUR' | 'FABRIC') => {
+        admMat.shader.id = kind === 'FUR' ? 'adm.animal.fur' : 'adm.surface.fabric';
+        profileParameters.anisotropy = 0;
+        profileParameters.fur_detail = null;
+        profileParameters.fiber_detail = null;
+        const baseline = sample();
+        profileParameters.anisotropy = 1;
+        if (kind === 'FUR') {
+          profileParameters.fiber_roughness = 1;
+        } else {
+          profileParameters.fiber_strength = 0;
+        }
+        const zeroWeight = sample();
+        profileParameters.fiber_roughness = 0.35;
+        profileParameters.fiber_strength = 1;
+        const untextured = sample();
+        const detailKey = kind === 'FUR' ? 'fur_detail' : 'fiber_detail';
+        profileParameters[detailKey] = { index: 0, texCoord: 0 };
+        const lowDetail = sample();
+        profileParameters[detailKey] = { index: 1, texCoord: 0 };
+        const fullDetail = sample();
+        profileParameters.fiber_tint = [0.03, 0.08, 1];
+        const blueTint = sample();
+        profileParameters.fiber_tint = [1, 0.08, 0.03];
+        const redTint = sample();
+        profileParameters[detailKey] = null;
+        profileParameters.anisotropy = 0;
+        directionalLight.position.set(1, 0, 1);
+        const alternateDirectionBaseline = sample();
+        profileParameters.anisotropy = 1;
+        const alternateDirectionResponse = sample();
+        directionalLight.position.set(0, 1, 1);
+        const responseForLight = (activeLight: {
+          intensity: number;
+        }) => {
+          directionalLight.intensity = activeLight === directionalLight ? 20 : 0;
+          pointLight.intensity = activeLight === pointLight ? 20 : 0;
+          spotLight.intensity = activeLight === spotLight ? 20 : 0;
+          profileParameters.anisotropy = 0;
+          const noFiber = sample();
+          profileParameters.anisotropy = 1;
+          const withFiber = sample();
+          return { noFiber, withFiber };
+        };
+        const pointResponse = responseForLight(pointLight);
+        const spotResponse = responseForLight(spotLight);
+        directionalLight.intensity = 20;
+        pointLight.intensity = 0;
+        spotLight.intensity = 0;
+        forceFallback = true;
+        const fallback = sample();
+        forceFallback = false;
+        return {
+          baseline, zeroWeight, untextured, lowDetail, fullDetail, blueTint, redTint,
+          alternateDirectionBaseline, alternateDirectionResponse, pointResponse,
+          spotResponse, fallback,
+        };
+      };
+
+      try {
+        return { fur: renderProfile('FUR'), fabric: renderProfile('FABRIC') };
+      } finally {
+        target.dispose();
+        geometry.dispose();
+        material.dispose();
+        renderer.dispose();
+        viewport.disposeAdmMaterialShaderUniforms(uniforms);
+        images.forEach((entry) => entry.threeTexture.dispose());
+      }
+    }, {
+      three: '/node_modules/three/build/three.module.js',
+      viewport: '/src/adm/viewportShader.ts',
+    });
+
+    for (const [kind, samples] of Object.entries(result)) {
+      const diff = (a: number[], b: number[]) =>
+        Math.max(...a.slice(0, 3).map((value, i) => Math.abs(value - b[i])));
+      assert.ok(diff(samples.untextured, samples.baseline) > 3,
+        `${kind} anisotropy adds visible fiber response: ${JSON.stringify(samples)}`);
+      assert.ok(diff(samples.zeroWeight, samples.baseline) <= 2,
+        `${kind} profile weight endpoint suppresses the fiber response`);
+      assert.ok(diff(samples.fullDetail, samples.lowDetail) > 3, `${kind} linear detail modulates the fiber lobe`);
+      assert.ok(samples.redTint[0] > samples.redTint[2], `${kind} tint affects fiber color`);
+      assert.ok(samples.blueTint[2] > samples.blueTint[0], `${kind} tint can shift fiber color`);
+      const firstDirectionResponse = samples.untextured.slice(0, 3)
+        .map((value, i) => value - samples.baseline[i]);
+      const alternateDirectionResponse = samples.alternateDirectionResponse.slice(0, 3)
+        .map((value, i) => value - samples.alternateDirectionBaseline[i]);
+      assert.ok(diff(firstDirectionResponse, alternateDirectionResponse) > 2,
+        `${kind} fiber lobe follows the tangent-relative light direction`);
+      assert.ok(diff(samples.pointResponse.withFiber, samples.pointResponse.noFiber) > 2,
+        `${kind} fiber lobe responds to point lights`);
+      assert.ok(diff(samples.spotResponse.withFiber, samples.spotResponse.noFiber) > 2,
+        `${kind} fiber lobe responds to spot lights`);
+      assert.ok(diff(samples.fallback, samples.baseline) <= 2, `${kind} forced fallback omits the fiber lobe`);
+    }
   });
 });

@@ -16,8 +16,9 @@ from adm_blender.core.container import ChunkCollection, read_container, write_co
 from adm_blender.core.png import encode_png
 from adm_blender.core import physical_surfaces as PS
 from adm_blender.core.validate import (
-    AdmValidator, Report, validate_adm, validate_adm_resolved, validate_anim,
+    AdmValidator, Report, material_binding_issues, validate_adm, validate_adm_resolved, validate_anim,
 )
+from adm_blender.core.material_system import resolve_material_system_animation_target
 
 
 FIXTURES = Path(__file__).resolve().parents[2] / "adm-standard" / "fixtures" / "valid"
@@ -1572,6 +1573,168 @@ class InteractiveSurfaceTests(unittest.TestCase):
                 path = FIXTURES.parent / "invalid" / f"bad_interactive_{name}.adm"
                 report = validate_adm(path.read_bytes())
                 self.assertIn(code, {issue.code for issue in report.errors}, report.format())
+
+
+class MaterialSystemAnimationTests(unittest.TestCase):
+    def target(self, scope, parameter_id, **owner):
+        target = {
+            "kind": "materialSystemParameter",
+            "materialId": "body",
+            "scope": scope,
+            "familyId": owner.pop("family_id"),
+            "familyVersion": "1.0.0",
+            "parameterId": parameter_id,
+        }
+        target.update(owner)
+        return target
+
+    def animation(self, target, values, interpolation="LINEAR"):
+        builder = BinBuilder(chunk_type="ANIM")
+        input_index = builder.add_accessor([0.0, 1.0], "F32", "SCALAR")
+        dimension = len(values[0]) if isinstance(values[0], (list, tuple)) else 1
+        output_type = {1: "SCALAR", 2: "VEC2", 3: "VEC3", 4: "VEC4"}[dimension]
+        if interpolation == "CUBICSPLINE":
+            zeros = [0.0] * dimension
+            first = values[0] if dimension > 1 else [values[0]]
+            second = values[1] if dimension > 1 else [values[1]]
+            values = [zeros, first, zeros, zeros, second, zeros]
+        output_index = builder.add_accessor(values, "F32", output_type)
+        doc = {
+            "asset": {"generator": "material-system-animation-test"},
+            "library": {
+                "id": "material@animation",
+                "title": "Material Animation",
+                "description": "Test material-system parameter channels.",
+                "language": "en",
+                "targetProfile": K.MODEL_ANY_PROFILE,
+                "binding": "SEMANTIC",
+            },
+            "clips": [{
+                "id": "animate",
+                "title": "Animate Material",
+                "description": "Animate one registered material-system parameter.",
+                "language": "en",
+                "duration": 1.0,
+                "loop": "ONCE",
+                "rootMotion": "IGNORE",
+                "channels": [{"target": target, "path": "value", "sampler": 0}],
+                "samplers": [{
+                    "input": input_index,
+                    "output": output_index,
+                    "interpolation": interpolation,
+                }],
+            }],
+            "accessors": builder.accessors,
+            "bufferViews": builder.buffer_views,
+            "extensionsUsed": [K.MATERIAL_SYSTEM_EXT],
+            "extensionsRequired": [K.MATERIAL_SYSTEM_EXT],
+        }
+        return write_container(K.ANIM_MAGIC, doc, builder.bytes())
+
+    def payload_for(self, target):
+        family = {
+            "id": target["familyId"],
+            "version": target["familyVersion"],
+            "parameters": {},
+        }
+        if target["familyId"] == "adm.family.layered_surface":
+            family["layers"] = [{"id": target.get("layerId", "soil"), "parameters": {}}]
+        features = []
+        if target["scope"] == "feature":
+            features = [{
+                "id": target["featureId"],
+                "version": target["featureVersion"],
+                "instanceId": target["instanceId"],
+                "required": False,
+                "parameters": {},
+            }]
+        return {
+            "version": "1.0.0",
+            "family": family,
+            "features": features,
+            "vertexBindings": [],
+        }
+
+    def test_numeric_family_layer_and_feature_targets_validate(self):
+        cases = [
+            (self.target("family", "transmission", family_id="adm.family.transmission"), [0.0, 1.0]),
+            (self.target("layer", "roughness_factor", family_id="adm.family.layered_surface",
+                         layerId="soil"), [0.8, 0.2]),
+            (self.target("feature", "factor", family_id="adm.family.layered_surface",
+                         featureId="adm.feature.emission", featureVersion="1.0.0",
+                         instanceId="glow"), [[0.0, 0.0, 0.0], [1.0, 0.5, 0.25]]),
+        ]
+        for target, values in cases:
+            with self.subTest(target=target):
+                report = validate_anim(self.animation(target, values))
+                self.assertTrue(report.ok, report.format())
+
+    def test_discrete_enum_requires_step_and_integer_registry_index(self):
+        target = self.target("family", "mode", family_id="adm.family.transmission")
+        self.assertTrue(validate_anim(self.animation(target, [0.0, 1.0], "STEP")).ok)
+        linear = validate_anim(self.animation(target, [0.0, 1.0], "LINEAR"))
+        self.assertIn(
+            "CHANNEL_MATERIAL_SYSTEM_INTERPOLATION",
+            {issue.code for issue in linear.errors},
+        )
+        fractional = validate_anim(self.animation(target, [0.0, 0.5], "STEP"))
+        self.assertIn("CHANNEL_DISCRETE_VALUE", {issue.code for issue in fractional.errors})
+        cubic = validate_anim(self.animation(target, [0.0, 1.0], "CUBICSPLINE"))
+        self.assertIn(
+            "CHANNEL_MATERIAL_SYSTEM_INTERPOLATION",
+            {issue.code for issue in cubic.errors},
+        )
+
+    def test_feature_target_must_be_compatible_with_family(self):
+        target = self.target(
+            "feature",
+            "speed",
+            family_id="adm.family.transmission",
+            featureId="adm.feature.water_waves",
+            featureVersion="1.0.0",
+            instanceId="waves",
+        )
+        report = validate_anim(self.animation(target, [[0.0, 0.0], [1.0, 1.0]]))
+        self.assertIn(
+            "MATERIAL_SYSTEM_ANIMATION_TARGET",
+            {issue.code for issue in report.errors},
+        )
+
+    def test_binding_rejects_missing_and_version_mismatched_targets(self):
+        target = self.target("layer", "roughness_factor", family_id="adm.family.layered_surface",
+                             layerId="soil")
+        animation_doc = validate_anim(self.animation(target, [0.8, 0.2])).doc
+        payload = self.payload_for(target)
+        model_doc = {
+            "materials": [{
+                "animationId": "body",
+                "extensions": {K.MATERIAL_SYSTEM_EXT: payload},
+            }],
+        }
+        self.assertEqual(material_binding_issues(model_doc, animation_doc), [])
+        definition, default = resolve_material_system_animation_target(payload, target)
+        self.assertEqual(definition["id"], "roughness_factor")
+        self.assertEqual(default, 0.8)
+        self.assertEqual(
+            material_binding_issues({"materials": []}, animation_doc)[0][1],
+            "BIND_MATERIAL_MISSING",
+        )
+
+        missing_layer = copy.deepcopy(animation_doc)
+        missing_layer["clips"][0]["channels"][0]["target"]["layerId"] = "missing"
+        issue_codes = {item[1] for item in material_binding_issues(model_doc, missing_layer)}
+        self.assertIn("BIND_MATERIAL_SYSTEM_TARGET", issue_codes)
+
+        mismatched = copy.deepcopy(animation_doc)
+        mismatched["clips"][0]["channels"][0]["target"]["familyVersion"] = "1.0.1"
+        issue_codes = {item[1] for item in material_binding_issues(model_doc, mismatched)}
+        self.assertIn("BIND_MATERIAL_SYSTEM_TARGET", issue_codes)
+        invalid_version = validate_anim(self.animation(
+            mismatched["clips"][0]["channels"][0]["target"], [0.8, 0.2]))
+        self.assertIn(
+            "MATERIAL_SYSTEM_ANIMATION_TARGET",
+            {issue.code for issue in invalid_version.errors},
+        )
 
 
 if __name__ == "__main__":

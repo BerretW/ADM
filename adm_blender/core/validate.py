@@ -20,6 +20,12 @@ from .buffers import read_accessor_flat, read_accessor_np, read_view
 from .container import (AdmFormatError, DEFAULT_LIMITS, MAX_CHUNK, ResourceLimitError, read_container)
 from .mathutil import (IDENTITY, det3, mat_col3, mat_mul, mat_translation, node_local_matrix,
                        reference_correction_from_nodes, vcross, vlen, vsub)
+from .material_system import (
+    MaterialSystemError, material_system_requires_extension,
+    material_system_animation_accessor, material_system_animation_parameter_definition,
+    material_texture_parameter_values, validate_material_payload,
+    resolve_material_system_animation_target,
+)
 from .rigid import rig_id_from_document
 from . import skeleton as SK
 from . import skeleton_profiles as SP
@@ -276,6 +282,9 @@ class _Base:
             if name == K.MATERIAL_DISTANCE_LOD_EXT and not path.startswith("materials["):
                 self.r.error("MATERIAL_DISTANCE_LOD_SCOPE", path,
                              f"'{K.MATERIAL_DISTANCE_LOD_EXT}' is valid only on materials")
+            if name == K.MATERIAL_SYSTEM_EXT and not path.startswith("materials["):
+                self.r.error("MATERIAL_SYSTEM_SCOPE", path,
+                             f"'{K.MATERIAL_SYSTEM_EXT}' is valid only on materials")
             if name == K.TEXTURE_ROLE_FALLBACK_EXT and not path.startswith("textures["):
                 self.r.error("TEXTURE_ROLE_FALLBACK_SCOPE", path,
                              f"'{K.TEXTURE_ROLE_FALLBACK_EXT}' is valid only on textures")
@@ -1131,6 +1140,45 @@ class AdmValidator(_Base):
                     needs.add("@normalmap")
             self.material_uv_needs[i] = needs
             self._mi = i
+            extensions = m.get("extensions")
+            if isinstance(extensions, dict) and K.MATERIAL_SYSTEM_EXT in extensions:
+                extension_path = f"{p}.extensions.{K.MATERIAL_SYSTEM_EXT}"
+                try:
+                    validate_material_payload(
+                        extensions[K.MATERIAL_SYSTEM_EXT], texture_count=ntex
+                    )
+                except MaterialSystemError as error:
+                    detail = "" if error.path == "$" else "." + error.path
+                    self.r.error(error.code, extension_path + detail, error.message)
+                else:
+                    material_system = extensions[K.MATERIAL_SYSTEM_EXT]
+                    if material_system_requires_extension(material_system):
+                        required = self.doc.get("extensionsRequired", [])
+                        if not isinstance(required, list) or K.MATERIAL_SYSTEM_EXT not in required:
+                            self.r.error(
+                                "MATERIAL_SYSTEM_REQUIRED_DECLARATION",
+                                extension_path,
+                                "required material-system behavior must be listed in extensionsRequired",
+                            )
+                    physical_ids = {
+                        item["id"]
+                        for item in self.array("physicalMaterials")
+                        if isinstance(item, dict) and isinstance(item.get("id"), str)
+                    }
+                    for layer_index, layer in enumerate(
+                        material_system["family"].get("layers", [])
+                    ):
+                        physical_id = layer.get("physicalSurfaceId")
+                        if physical_id is not None and physical_id not in physical_ids:
+                            self.r.error(
+                                "MATERIAL_SYSTEM_PHYSICAL_SURFACE_REFERENCE",
+                                f"{extension_path}.family.layers[{layer_index}].physicalSurfaceId",
+                                "must reference an existing physicalMaterials id",
+                            )
+                    for _texture_path, texture_ref in material_texture_parameter_values(
+                        material_system
+                    ):
+                        needs.add("TEXCOORD_%d" % texture_ref.get("texCoord", 0))
             self.check_material_shader(m, p, ntex)
             self.check_material_height(m, p, ntex)
             self.check_parallax_self_shadow(m, p)
@@ -4068,6 +4116,42 @@ class AnimValidator(_Base):
                                                               "clamped by the evaluator")
                     return
 
+    def check_material_system_values(self, definition, info, cp):
+        _typ, interpolation, acc_index = info
+        values = self.acc(acc_index)
+        kind = definition["type"]
+        if kind == "BOOL":
+            invalid = next((value[0] for value in values if value[0] not in (0.0, 1.0)), None)
+            if invalid is not None:
+                self.r.error("CHANNEL_DISCRETE_VALUE", cp,
+                             f"Boolean STEP samples must be 0 or 1, found {invalid}")
+            return
+        if kind == "ENUM":
+            count = len(definition["values"])
+            invalid = next(
+                (value[0] for value in values
+                 if not float(value[0]).is_integer() or value[0] < 0 or value[0] >= count),
+                None,
+            )
+            if invalid is not None:
+                self.r.error("CHANNEL_DISCRETE_VALUE", cp,
+                             f"enum STEP samples must be integer indexes in [0,{count - 1}], found {invalid}")
+            return
+        minimum, maximum = definition.get("minimum"), definition.get("maximum")
+        key_indices = range(1, len(values), 3) if interpolation == "CUBICSPLINE" else range(len(values))
+        for key in key_indices:
+            for component, value in enumerate(values[key]):
+                lo = minimum if isinstance(minimum, (int, float)) else (
+                    minimum[component] if minimum is not None else None)
+                hi = maximum if isinstance(maximum, (int, float)) else (
+                    maximum[component] if maximum is not None else None)
+                if (lo is not None and value < lo - 1e-6) or (hi is not None and value > hi + 1e-6):
+                    self.r.warning(
+                        "CHANNEL_VALUE_RANGE", cp,
+                        f"key {key} component {component} value {value} outside [{lo}, {hi}]; "
+                        "clamped by the evaluator")
+                    return
+
     def check_channels(self, clip, p, binding, roles, sampler_kind):
         chans = clip["channels"]
         if not isinstance(chans, list):
@@ -4194,6 +4278,43 @@ class AnimValidator(_Base):
                 if path != "value":
                     self.r.error("CHANNEL_PATH", cp + ".path", "shaderParameter targets only support path 'value'")
                 ident = f"{t['materialId']}:{sid}@{ver}:{t['parameter']}"
+            elif kind == "materialSystemParameter":
+                scope = t.get("scope")
+                required = {
+                    "family": ("kind", "materialId", "scope", "familyId", "familyVersion", "parameterId"),
+                    "layer": ("kind", "materialId", "scope", "familyId", "familyVersion",
+                              "parameterId", "layerId"),
+                    "feature": ("kind", "materialId", "scope", "familyId", "familyVersion", "parameterId",
+                                "featureId", "featureVersion", "instanceId"),
+                }.get(scope)
+                if required is None:
+                    self.r.error("CHANNEL_MATERIAL_SYSTEM_SCOPE", cp + ".target.scope",
+                                 "must be family, layer, or feature")
+                    continue
+                if not self.keys(t, cp + ".target", required):
+                    continue
+                if not isinstance(t["materialId"], str) or not ANIMATION_ID_RE.match(t["materialId"]):
+                    self.r.error("CHANNEL_MATERIAL_ID", cp + ".target.materialId", "invalid materialId")
+                if path != "value":
+                    self.r.error("CHANNEL_PATH", cp + ".path",
+                                 "materialSystemParameter targets only support path 'value'")
+                definition = None
+                discrete = False
+                try:
+                    definition = material_system_animation_parameter_definition(t)
+                    want, discrete = material_system_animation_accessor(definition)
+                except MaterialSystemError as exc:
+                    self.r.error(exc.code, cp + "." + exc.path, exc.message)
+                if definition is not None:
+                    if K.MATERIAL_SYSTEM_EXT not in self.doc.get("extensionsUsed", []):
+                        self.r.error("CHANNEL_MATERIAL_SYSTEM_EXTENSION", cp + ".target",
+                                     f"{K.MATERIAL_SYSTEM_EXT} must be listed in extensionsUsed")
+                    if K.MATERIAL_SYSTEM_EXT not in self.doc.get("extensionsRequired", []):
+                        self.r.error("CHANNEL_MATERIAL_SYSTEM_EXTENSION", cp + ".target",
+                                     f"{K.MATERIAL_SYSTEM_EXT} must be listed in extensionsRequired")
+                    ident = json.dumps(t, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                else:
+                    ident = repr(t)
             else:
                 self.r.error("CHANNEL_KIND", cp + ".target.kind", f"invalid target kind {kind!r}")
                 continue
@@ -4204,6 +4325,19 @@ class AnimValidator(_Base):
             if self.index(ch["sampler"], nsamp, cp + ".sampler", "clip samplers"):
                 info = sampler_kind.get(ch["sampler"])
                 out_type = info[0] if info else None
+                if kind == "materialSystemParameter" and info is not None and definition is not None:
+                    expected = want
+                    if expected is not None and out_type is not None and out_type != expected:
+                        self.r.error("CHANNEL_SAMPLER_TYPE", cp,
+                                     f"material-system parameter needs {expected} output, sampler has {out_type}")
+                    if info[1] not in ("STEP", "LINEAR"):
+                        self.r.error("CHANNEL_MATERIAL_SYSTEM_INTERPOLATION", cp,
+                                     "material-system parameters support only STEP or LINEAR interpolation")
+                    if discrete and info[1] != "STEP":
+                        self.r.error("CHANNEL_MATERIAL_SYSTEM_INTERPOLATION", cp,
+                                     "Boolean and enum parameters require STEP interpolation")
+                    if expected is not None and out_type == expected:
+                        self.check_material_system_values(definition, info, cp)
                 if want is None:
                     want = {"translation": "VEC3", "scale": "VEC3", "rotation": "VEC4", "weight": "SCALAR"}.get(path)
                 if out_type is not None and want is not None and out_type != want:
@@ -4253,7 +4387,7 @@ class AnimValidator(_Base):
 
 # ------------------------------------------------------------------------------------------------
 def material_binding_issues(model_doc, anim_doc):
-    """Check shader/PBR channel targets of a library against a model (§15, §18.1).
+    """Check shader, PBR, and material-system channel targets against a model.
 
     Returns a list of ``(severity, code, path, message)``; non-optional unresolved targets are errors.
     """
@@ -4267,7 +4401,7 @@ def material_binding_issues(model_doc, anim_doc):
         for chi, ch in enumerate(clip.get("channels", []) or []):
             t = ch.get("target", {})
             kind = t.get("kind")
-            if kind not in ("pbrParameter", "shaderParameter"):
+            if kind not in ("pbrParameter", "shaderParameter", "materialSystemParameter"):
                 continue
             p = f"clips[{ci}].channels[{chi}]"
             sev = "warning" if ch.get("optional") else "error"
@@ -4278,6 +4412,19 @@ def material_binding_issues(model_doc, anim_doc):
             if kind == "pbrParameter":
                 if t.get("parameter") == "normalScale" and "normalTexture" not in m:
                     out.append((sev, "BIND_NORMAL_SCALE", p, "normalScale requires the material to have normalTexture"))
+                continue
+            if kind == "materialSystemParameter":
+                payload = ((m.get("extensions") or {}).get(K.MATERIAL_SYSTEM_EXT)
+                           if isinstance(m.get("extensions"), dict) else None)
+                if payload is None:
+                    out.append((sev, "BIND_MATERIAL_SYSTEM_MISSING", p,
+                                f"material has no {K.MATERIAL_SYSTEM_EXT} payload"))
+                    continue
+                try:
+                    resolve_material_system_animation_target(payload, t)
+                except (MaterialSystemError, TypeError, KeyError) as exc:
+                    message = exc.message if isinstance(exc, MaterialSystemError) else str(exc)
+                    out.append((sev, "BIND_MATERIAL_SYSTEM_TARGET", p, message))
                 continue
             key = (t.get("shaderId"), t.get("shaderVersion"))
             if material_shader(m) != key:

@@ -144,6 +144,98 @@ def render_socket(obj, mat, socket, camera_distance, resolution=RES):
         bpy.data.cameras.remove(camera_data)
 
 
+def render_lit_pixel(mat, resolution=32, x=27, y=16):
+    scene = bpy.context.scene
+    hidden_objects = [(obj, obj.hide_render) for obj in scene.objects]
+    for obj, _hide_render in hidden_objects:
+        obj.hide_render = True
+    old_state = {
+        "camera": scene.camera,
+        "world": scene.world,
+        "resolution_x": scene.render.resolution_x,
+        "resolution_y": scene.render.resolution_y,
+        "resolution_percentage": scene.render.resolution_percentage,
+        "filepath": scene.render.filepath,
+        "file_format": scene.render.image_settings.file_format,
+        "color_mode": scene.render.image_settings.color_mode,
+        "view_transform": scene.view_settings.view_transform,
+        "look": scene.view_settings.look,
+        "cycles_samples": scene.cycles.samples,
+        "film_transparent": scene.render.film_transparent,
+    }
+    world = bpy.data.worlds.new("material_system_sheen_world")
+    world.use_nodes = True
+    background = world.node_tree.nodes.get("Background")
+    background.inputs["Color"].default_value = (0.0, 0.0, 0.0, 1.0)
+    background.inputs["Strength"].default_value = 0.0
+    scene.world = world
+
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=24, ring_count=12, radius=1.0)
+    sphere = bpy.context.active_object
+    sphere.data.materials.append(mat)
+    for polygon in sphere.data.polygons:
+        polygon.use_smooth = True
+
+    camera_data = bpy.data.cameras.new("material_system_sheen_camera")
+    camera = bpy.data.objects.new("material_system_sheen_camera", camera_data)
+    scene.collection.objects.link(camera)
+    camera.location = (0.0, 0.0, 4.0)
+    camera_data.type = "ORTHO"
+    camera_data.ortho_scale = 2.4
+    scene.camera = camera
+
+    light_data = bpy.data.lights.new("material_system_sheen_light", "AREA")
+    light_data.energy = 1200.0
+    light_data.shape = "DISK"
+    light_data.size = 0.5
+    light = bpy.data.objects.new("material_system_sheen_light", light_data)
+    scene.collection.objects.link(light)
+    light.location = (0.0, 0.0, 3.5)
+
+    scene.render.resolution_x = resolution
+    scene.render.resolution_y = resolution
+    scene.render.resolution_percentage = 100
+    scene.render.image_settings.file_format = "PNG"
+    scene.render.image_settings.color_mode = "RGBA"
+    scene.render.film_transparent = False
+    scene.view_settings.view_transform = "Standard"
+    scene.cycles.samples = 4
+    sphere_mesh = sphere.data
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "material_system_sheen.png")
+            scene.render.filepath = path
+            bpy.ops.render.render(write_still=True)
+            rendered = bpy.data.images.load(path, check_existing=False)
+            try:
+                pixels = np.array(rendered.pixels[:], dtype=np.float32)
+                return pixels.reshape(resolution, resolution, 4)[y, x, :3]
+            finally:
+                bpy.data.images.remove(rendered)
+    finally:
+        scene.camera = old_state["camera"]
+        scene.world = old_state["world"]
+        scene.render.resolution_x = old_state["resolution_x"]
+        scene.render.resolution_y = old_state["resolution_y"]
+        scene.render.resolution_percentage = old_state["resolution_percentage"]
+        scene.render.filepath = old_state["filepath"]
+        scene.render.image_settings.file_format = old_state["file_format"]
+        scene.render.image_settings.color_mode = old_state["color_mode"]
+        scene.view_settings.view_transform = old_state["view_transform"]
+        scene.view_settings.look = old_state["look"]
+        scene.cycles.samples = old_state["cycles_samples"]
+        scene.render.film_transparent = old_state["film_transparent"]
+        bpy.data.objects.remove(sphere, do_unlink=True)
+        bpy.data.meshes.remove(sphere_mesh)
+        bpy.data.objects.remove(camera, do_unlink=True)
+        bpy.data.cameras.remove(camera_data)
+        bpy.data.objects.remove(light, do_unlink=True)
+        bpy.data.lights.remove(light_data)
+        bpy.data.worlds.remove(world)
+        for obj, hide_render in hidden_objects:
+            obj.hide_render = hide_render
+
+
 def set_param(mat, name, value):
     v = mat.adm.params[name]
     if isinstance(value, bpy.types.Image):
@@ -202,6 +294,1047 @@ def main():
     root = bpy.data.objects["PreviewRoot"]
     tex = image("any_tex", lambda x, y: (0.5, 0.5, 1.0, 1.0))
     plane[SP.PREVIEW_WEAR_AMOUNT] = 0.6
+
+    # ADM_material_system_v1 Layered Surface must render its bound weights.
+    bpy.ops.mesh.primitive_plane_add(size=2.0)
+    system_plane = bpy.context.active_object
+    system_mat = bpy.data.materials.new("material_system_layered_preview")
+    M.convert_to_adm_material(system_mat)
+    system_plane.data.materials.append(system_mat)
+
+    def configure_system_layers(colors):
+        layers = []
+        bindings = []
+        for index, color in enumerate(colors):
+            layer_id = f"layer_{index}"
+            layers.append({
+                "id": layer_id,
+                "parameters": {"base_color_factor": list(color)},
+            })
+            bindings.append({
+                "attribute": "COLOR_1",
+                "channel": ("R", "G", "B", "A")[index],
+                "semantic": "LAYER_WEIGHT",
+                "layerId": layer_id,
+            })
+        system_mat[M.MATERIAL_SYSTEM_DATA] = json.dumps({
+            "version": "1.0.0",
+            "family": {
+                "id": "adm.family.layered_surface",
+                "version": "1.0.0",
+                "parameters": {},
+                "layers": layers,
+            },
+            "features": [{
+                "id": "adm.feature.vertex_masks",
+                "version": "1.0.0",
+                "instanceId": "weights",
+                "required": True,
+                "parameters": {"weight_mode": "VERTEX_ONLY"},
+            }],
+            "vertexBindings": bindings,
+        })
+
+    configure_system_layers(((1.0, 0.0, 0.0, 0.25), (0.0, 0.0, 1.0, 0.75)))
+    for weights, expected, label in (
+        ((1.0, 0.0, 0.0, 0.0), (1.0, 0.0, 0.0), "red weight"),
+        ((0.0, 1.0, 0.0, 0.0), (0.0, 0.0, 1.0), "blue weight"),
+        ((0.0, 0.0, 0.0, 0.0), (1.0, 0.0, 0.0), "zero-weight stable fallback"),
+        ((0.25, 0.75, 0.0, 0.0), (0.25, 0.0, 0.75), "normalized layer blend"),
+    ):
+        set_color1(system_plane, weights)
+        M.refresh_shader_preview(system_mat)
+        system_bsdf = preview_bsdf(system_mat, M)
+        check(system_bsdf is not None, f"ADM material system: preview builds for {label}")
+        if system_bsdf is not None:
+            pixel = bake_socket(
+                system_plane, system_mat,
+                system_bsdf.inputs["Base Color"].links[0].from_socket,
+            )[8, 8, :3]
+            check(close(pixel, expected), f"ADM material system: {label} renders {pixel}")
+    alpha = bake_socket(
+        system_plane, system_mat,
+        system_bsdf.inputs["Alpha"].links[0].from_socket,
+    )[8, 8, 0]
+    check(close((alpha,), (0.625,)),
+          f"ADM material system: layered alpha is weighted independently ({alpha})")
+
+    configure_system_layers(((0.2, 0.4, 0.6, 0.5),))
+    set_color1(system_plane, (1.0, 0.0, 0.0, 0.0))
+    M.refresh_shader_preview(system_mat)
+    system_bsdf = preview_bsdf(system_mat, M)
+    one_layer = bake_socket(
+        system_plane, system_mat,
+        system_bsdf.inputs["Base Color"].links[0].from_socket,
+    )[8, 8, :3]
+    check(close(one_layer, (0.2, 0.4, 0.6)),
+          f"ADM material system: one-layer preview renders its factor ({one_layer})")
+
+    weight_layers = [
+        {"id": f"weight_{index}", "parameters": {
+            "base_color_factor": color + (1.0,),
+        }}
+        for index, color in enumerate((
+            (1.0, 0.0, 0.0),
+            (0.0, 1.0, 0.0),
+            (0.0, 0.0, 1.0),
+            (1.0, 1.0, 0.0),
+        ))
+    ]
+    weight_bindings = [
+        {
+            "attribute": "COLOR_1",
+            "channel": ("R", "G", "B", "A")[index],
+            "semantic": "LAYER_WEIGHT",
+            "layerId": layer["id"],
+        }
+        for index, layer in enumerate(weight_layers)
+    ]
+    weight_payload = {
+        "version": "1.0.0",
+        "family": {
+            "id": "adm.family.layered_surface",
+            "version": "1.0.0",
+            "parameters": {},
+            "layers": weight_layers,
+        },
+        "features": [{
+            "id": "adm.feature.vertex_masks",
+            "version": "1.0.0",
+            "instanceId": "weights",
+            "required": True,
+            "parameters": {
+                "weight_mode": "TEXTURE_RGBA",
+                "weight_texture": {"index": 0, "texCoord": 0},
+            },
+        }],
+        "vertexBindings": weight_bindings,
+    }
+    system_mat[M.MATERIAL_SYSTEM_DATA] = json.dumps(weight_payload)
+    weight_map = image(
+        "material_system_weight_map", lambda x, y: (0.0, 1.0, 0.0, 0.0))
+    weight_record = system_mat.adm.material_system_textures.add()
+    weight_record.parameter_path = "features[0].parameters.weight_texture"
+    weight_record.image = weight_map
+    weight_record.color_space = "LINEAR"
+    weight_record.tex_coord = 0
+    for mode, weights, strength, override_mask, texture_sample, expected in (
+        ("TEXTURE_RGBA", (0.75, 0.25, 0.0, 0.0), 0.5, (1.0,) * 4,
+         (0.0, 1.0, 0.0, 0.0), (0.375, 0.625, 0.0)),
+        ("TEXTURE_RGB_IMPLICIT", (0.75, 0.25, 0.0, 0.0), 1.0, (1.0,) * 4,
+         (0.25, 0.25, 0.5, 0.0), (0.25, 0.25, 0.5)),
+        ("VERTEX_MULTIPLY", (0.75, 0.25, 0.0, 0.0), 0.5, (1.0,) * 4,
+         (0.0, 1.0, 0.0, 0.0), (0.375, 0.625, 0.0)),
+        ("VERTEX_OVERRIDE", (0.75, 0.25, 0.0, 0.0), 0.5, (0.5, 1.0, 1.0, 1.0),
+         (0.0, 1.0, 0.0, 0.0), (9.0 / 19.0, 10.0 / 19.0, 0.0)),
+        ("VERTEX_MODULATE", (0.75, 0.25, 0.0, 0.0), 0.5, (1.0,) * 4,
+         (0.0, 1.0, 0.0, 0.0), (0.375, 0.625, 0.0)),
+        ("VERTEX_ONLY", (0.75, 0.25, 0.0, 0.0), 1.0, (1.0,) * 4,
+         (0.0, 1.0, 0.0, 0.0), (0.75, 0.25, 0.0)),
+    ):
+        weight_payload["features"][0]["parameters"].update({
+            "weight_mode": mode,
+            "strength": strength,
+            "override_mask": list(override_mask),
+        })
+        system_mat[M.MATERIAL_SYSTEM_DATA] = json.dumps(weight_payload)
+        weight_record.image = image(
+            "weight_map_" + mode.lower(),
+            lambda x, y, rgba=texture_sample: rgba,
+        )
+        set_color1(system_plane, weights)
+        system_plane.data.update()
+        bpy.context.view_layer.update()
+        M.refresh_shader_preview(system_mat)
+        weight_bsdf = preview_bsdf(system_mat, M)
+        weight_pixel = bake_socket(
+            system_plane,
+            system_mat,
+            weight_bsdf.inputs["Base Color"].links[0].from_socket,
+        )[8, 8, :3]
+        check(
+            close(weight_pixel, expected),
+            f"ADM material system: {mode} weight mode renders {weight_pixel}",
+        )
+
+    for normalization, expected in (
+        ("NORMALIZE_SUM", (0.9, 0.1, 0.0)),
+        ("CLAMP", (0.8, 0.2, 0.0)),
+    ):
+        weight_payload["features"][0]["parameters"].update({
+            "weight_mode": "VERTEX_MODULATE",
+            "strength": 1.0,
+            "normalization": normalization,
+            "zero_sum_behavior": "FIRST_STABLE_LAYER",
+        })
+        system_mat[M.MATERIAL_SYSTEM_DATA] = json.dumps(weight_payload)
+        weight_record.image = image(
+            "weight_map_normalization_" + normalization.lower(),
+            lambda x, y: (0.75, 0.25, 0.0, 0.0),
+        )
+        set_color1(system_plane, (0.75, 0.25, 0.0, 0.0))
+        system_plane.data.update()
+        bpy.context.view_layer.update()
+        M.refresh_shader_preview(system_mat)
+        weight_bsdf = preview_bsdf(system_mat, M)
+        weight_pixel = bake_socket(
+            system_plane,
+            system_mat,
+            weight_bsdf.inputs["Base Color"].links[0].from_socket,
+        )[8, 8, :3]
+        check(
+            close(weight_pixel, expected),
+            f"ADM material system: {normalization} weights render {weight_pixel}",
+        )
+
+    weight_payload["features"][0]["parameters"].update({
+        "weight_mode": "VERTEX_ONLY",
+        "normalization": "NORMALIZE_SUM",
+        "zero_sum_behavior": "UNWEIGHTED",
+    })
+    system_mat[M.MATERIAL_SYSTEM_DATA] = json.dumps(weight_payload)
+    set_color1(system_plane, (0.0, 0.0, 0.0, 0.0))
+    system_plane.data.update()
+    bpy.context.view_layer.update()
+    M.refresh_shader_preview(system_mat)
+    weight_bsdf = preview_bsdf(system_mat, M)
+    unweighted_pixel = bake_socket(
+        system_plane,
+        system_mat,
+        weight_bsdf.inputs["Base Color"].links[0].from_socket,
+    )[8, 8, :3]
+    check(
+        close(unweighted_pixel, (0.5, 0.5, 0.25)),
+        f"ADM material system: UNWEIGHTED fallback renders {unweighted_pixel}",
+    )
+
+    texture_payload = {
+        "version": "1.0.0",
+        "family": {
+            "id": "adm.family.layered_surface",
+            "version": "1.0.0",
+            "parameters": {},
+            "layers": [{
+                "id": "textured",
+                "parameters": {
+                    "base_color_factor": [1.0, 1.0, 1.0, 1.0],
+                    "base_color_texture": {"index": 0, "texCoord": 0},
+                    "metallic_factor": 1.0,
+                    "metallic_texture": {"index": 2, "texCoord": 0},
+                    "roughness_factor": 1.0,
+                    "roughness_texture": {"index": 1, "texCoord": 0},
+                    "emissive_factor": [1.0, 1.0, 1.0],
+                    "emissive_texture": {"index": 3, "texCoord": 0},
+                    "normal_strength": 1.0,
+                    "normal_texture": {"index": 4, "texCoord": 0},
+                },
+            }],
+        },
+        "features": [],
+        "vertexBindings": [],
+    }
+    system_mat[M.MATERIAL_SYSTEM_DATA] = json.dumps(texture_payload)
+    base_texture = image(
+        "material_system_base_texture",
+        lambda x, y: (0.0, 1.0, 0.0, 0.5), non_color=False)
+    roughness_texture = image(
+        "material_system_roughness_texture",
+        lambda x, y: (0.25, 0.25, 0.25, 1.0))
+    metallic_texture = image(
+        "material_system_metallic_texture",
+        lambda x, y: (0.35, 0.35, 0.35, 1.0))
+    emissive_texture = image(
+        "material_system_emissive_texture",
+        lambda x, y: (0.0, 1.0, 0.0, 1.0), non_color=False)
+    normal_texture = image(
+        "material_system_normal_texture",
+        lambda x, y: (0.75, 0.5, 1.0, 1.0))
+    for path, texture_image, color_space in (
+        ("family.layers[0].parameters.base_color_texture", base_texture, "SRGB"),
+        ("family.layers[0].parameters.roughness_texture", roughness_texture, "LINEAR"),
+        ("family.layers[0].parameters.metallic_texture", metallic_texture, "LINEAR"),
+        ("family.layers[0].parameters.emissive_texture", emissive_texture, "SRGB"),
+        ("family.layers[0].parameters.normal_texture", normal_texture, "LINEAR"),
+    ):
+        record = system_mat.adm.material_system_textures.add()
+        record.parameter_path = path
+        record.image = texture_image
+        record.color_space = color_space
+        record.sampler_json = json.dumps(
+            {"magFilter": "LINEAR", "minFilter": "NEAREST",
+             "wrapS": "CLAMP_TO_EDGE", "wrapT": "REPEAT"}
+            if color_space == "SRGB" else {})
+    M.refresh_shader_preview(system_mat)
+    textured_bsdf = preview_bsdf(system_mat, M)
+    textured_alpha = bake_socket(
+        system_plane, system_mat,
+        textured_bsdf.inputs["Alpha"].links[0].from_socket,
+    )[8, 8, 0]
+    check(close((textured_alpha,), (0.5,)),
+          f"ADM material system: base-color texture alpha affects preview opacity ({textured_alpha})")
+    base_pixels = np.array(base_texture.pixels[:], dtype=np.float32).reshape(RES, RES, 4)
+    base_pixels[..., 3] = 1.0
+    base_texture.pixels.foreach_set(base_pixels.ravel())
+    base_texture.update()
+    textured_color = bake_socket(
+        system_plane, system_mat,
+        textured_bsdf.inputs["Base Color"].links[0].from_socket,
+    )[8, 8, :3]
+    check(close(textured_color, (0.0, 1.0, 0.0)),
+          f"ADM material system: base-color texture affects the rendered preview ({textured_color})")
+    textured_roughness = bake_socket(
+        system_plane, system_mat,
+        textured_bsdf.inputs["Roughness"].links[0].from_socket,
+    )[8, 8, 0]
+    check(close((textured_roughness,), (0.25,)),
+          f"ADM material system: roughness texture affects the rendered preview ({textured_roughness})")
+    textured_metallic = bake_socket(
+        system_plane, system_mat,
+        textured_bsdf.inputs["Metallic"].links[0].from_socket,
+    )[8, 8, 0]
+    check(close((textured_metallic,), (0.35,)),
+          f"ADM material system: metallic texture affects the rendered preview ({textured_metallic})")
+    textured_emission = bake_socket(
+        system_plane, system_mat,
+        textured_bsdf.inputs["Emission Color"].links[0].from_socket,
+    )[8, 8, :3]
+    check(close(textured_emission, (0.0, 1.0, 0.0)),
+          f"ADM material system: emissive texture affects the rendered preview ({textured_emission})")
+    check(
+        "min/mag filters use one Blender interpolation mode" in
+        system_mat.get("_adm_material_system_preview_diagnostic", ""),
+        "ADM material system: sampler preview limitations are reported",
+    )
+    normal_socket = textured_bsdf.inputs["Normal"].links[0].from_socket
+    textured_normal = bake_socket(
+        system_plane, system_mat, normal_socket,
+    )[8, 8, :3]
+    check(close(textured_normal, (1.0 / math.sqrt(5.0), 0.0, 2.0 / math.sqrt(5.0))),
+          f"ADM material system: tangent normal texture affects the rendered preview ({textured_normal})")
+    normal_payload = json.loads(system_mat[M.MATERIAL_SYSTEM_DATA])
+    normal_payload["family"]["layers"][0]["parameters"]["normal_strength"] = 0.5
+    system_mat[M.MATERIAL_SYSTEM_DATA] = json.dumps(normal_payload)
+    M.refresh_shader_preview(system_mat)
+    normal_bsdf = preview_bsdf(system_mat, M)
+    scaled_normal = bake_socket(
+        system_plane, system_mat,
+        normal_bsdf.inputs["Normal"].links[0].from_socket,
+    )[8, 8, :3]
+    check(close(scaled_normal, (0.25 / math.sqrt(1.0625), 0.0, 1.0 / math.sqrt(1.0625))),
+          f"ADM material system: normal_strength scales tangent XY ({scaled_normal})")
+    weighted_normal_payload = {
+        "version": "1.0.0",
+        "family": {
+            "id": "adm.family.layered_surface",
+            "version": "1.0.0",
+            "parameters": {},
+            "layers": [
+                {"id": "flat", "parameters": {
+                    "base_color_factor": [1.0, 1.0, 1.0, 1.0],
+                    "normal_strength": 1.0,
+                }},
+                {"id": "tilted", "parameters": {
+                    "base_color_factor": [1.0, 1.0, 1.0, 1.0],
+                    "normal_strength": 1.0,
+                    "normal_texture": {"index": 0, "texCoord": 0},
+                }},
+            ],
+        },
+        "features": [{
+            "id": "adm.feature.vertex_masks",
+            "version": "1.0.0",
+            "instanceId": "weights",
+            "required": True,
+            "parameters": {"weight_mode": "VERTEX_ONLY"},
+        }],
+        "vertexBindings": [
+            {"attribute": "COLOR_1", "channel": "R", "semantic": "LAYER_WEIGHT",
+             "layerId": "flat"},
+            {"attribute": "COLOR_1", "channel": "G", "semantic": "LAYER_WEIGHT",
+             "layerId": "tilted"},
+        ],
+    }
+    system_mat[M.MATERIAL_SYSTEM_DATA] = json.dumps(weighted_normal_payload)
+    weighted_normal_record = system_mat.adm.material_system_textures.add()
+    weighted_normal_record.parameter_path = "family.layers[1].parameters.normal_texture"
+    weighted_normal_record.image = normal_texture
+    weighted_normal_record.color_space = "LINEAR"
+    set_color1(system_plane, (0.25, 0.75, 0.0, 0.0))
+    M.refresh_shader_preview(system_mat)
+    weighted_normal_bsdf = preview_bsdf(system_mat, M)
+    weighted_normal_pixel = bake_socket(
+        system_plane, system_mat,
+        weighted_normal_bsdf.inputs["Normal"].links[0].from_socket,
+    )[8, 8, :3]
+    raw_weighted_normal = (
+        0.75 / math.sqrt(5.0),
+        0.0,
+        0.25 + 1.5 / math.sqrt(5.0),
+    )
+    weighted_normal_length = math.sqrt(sum(value * value for value in raw_weighted_normal))
+    expected_weighted_normal = tuple(
+        value / weighted_normal_length for value in raw_weighted_normal
+    )
+    check(close(weighted_normal_pixel, expected_weighted_normal),
+          f"ADM material system: per-layer normals blend with normalized layer weights "
+          f"({weighted_normal_pixel})")
+    check(
+        "normal_texture" not in system_mat.get("_adm_material_system_preview_diagnostic", ""),
+        "ADM material system: supported normal maps are not reported as omitted",
+    )
+
+    height_payload = {
+        "version": "1.0.0",
+        "family": {
+            "id": "adm.family.layered_surface",
+            "version": "1.0.0",
+            "parameters": {},
+            "layers": [
+                {"id": "low", "parameters": {
+                    "base_color_factor": [1.0, 0.0, 0.0, 1.0],
+                    "height_texture": {"index": 0},
+                }},
+                {"id": "high", "parameters": {
+                    "base_color_factor": [0.0, 0.0, 1.0, 1.0],
+                    "height_texture": {"index": 1},
+                }},
+            ],
+        },
+        "features": [
+            {"id": "adm.feature.vertex_masks", "version": "1.0.0",
+             "instanceId": "weights", "required": True,
+             "parameters": {"weight_mode": "VERTEX_ONLY"}},
+            {"id": "adm.feature.height_blending", "version": "1.0.0",
+             "instanceId": "height", "required": False,
+             "parameters": {"enabled": True, "transition": 0.2, "strength": 1.0}},
+        ],
+        "vertexBindings": [
+            {"attribute": "COLOR_1", "channel": "R", "semantic": "LAYER_WEIGHT",
+             "layerId": "low"},
+            {"attribute": "COLOR_1", "channel": "G", "semantic": "LAYER_WEIGHT",
+             "layerId": "high"},
+        ],
+    }
+    system_mat[M.MATERIAL_SYSTEM_DATA] = json.dumps(height_payload)
+    height_low = image("material_system_height_low", lambda x, y: (0.1, 0.1, 0.1, 1.0))
+    height_high = image("material_system_height_high", lambda x, y: (0.9, 0.9, 0.9, 1.0))
+    for path, texture_image in (
+        ("family.layers[0].parameters.height_texture", height_low),
+        ("family.layers[1].parameters.height_texture", height_high),
+    ):
+        record = system_mat.adm.material_system_textures.add()
+        record.parameter_path = path
+        record.image = texture_image
+        record.color_space = "LINEAR"
+        record.tex_coord = 0
+    set_color1(system_plane, (0.5, 0.5, 0.0, 0.0))
+    M.refresh_shader_preview(system_mat)
+    height_bsdf = preview_bsdf(system_mat, M)
+    height_pixel = bake_socket(
+        system_plane, system_mat,
+        height_bsdf.inputs["Base Color"].links[0].from_socket,
+    )[8, 8, :3]
+    height_weights = height_blend_weights(
+        (0.5, 0.5), (0.1, 0.9), transition=0.2, present=(True, True),
+    )
+    check(close(height_pixel, (height_weights[0], 0.0, height_weights[1])),
+          f"ADM material system: height textures change layer weights ({height_pixel})")
+    check(
+        "height_texture" not in
+        system_mat.get("_adm_material_system_preview_diagnostic", ""),
+        "ADM material system: supported height blending is not reported as omitted",
+    )
+
+    height_payload["features"][1]["parameters"]["enabled"] = False
+    height_payload["family"]["layers"][0]["parameters"]["occlusion_texture"] = {
+        "index": 2,
+    }
+    system_mat[M.MATERIAL_SYSTEM_DATA] = json.dumps(height_payload)
+    occlusion = image(
+        "material_system_occlusion",
+        lambda x, y: (0.4, 1.0, 1.0, 1.0),
+    )
+    occlusion_record = system_mat.adm.material_system_textures.add()
+    occlusion_record.parameter_path = "family.layers[0].parameters.occlusion_texture"
+    occlusion_record.image = occlusion
+    occlusion_record.color_space = "LINEAR"
+    occlusion_record.tex_coord = 0
+    set_color1(system_plane, (0.25, 0.75, 0.0, 0.0))
+    M.refresh_shader_preview(system_mat)
+    occlusion_bsdf = preview_bsdf(system_mat, M)
+    occlusion_pixel = bake_socket(
+        system_plane, system_mat,
+        occlusion_bsdf.inputs["Base Color"].links[0].from_socket,
+    )[8, 8, :3]
+    check(close(occlusion_pixel, (0.2125, 0.0, 0.6375)),
+          f"ADM material system: weighted layer occlusion affects base color ({occlusion_pixel})")
+    check(
+        "indirect-only ambient occlusion is unavailable" in
+        system_mat.get("_adm_material_system_preview_diagnostic", ""),
+        "ADM material system: AO approximation is diagnosed",
+    )
+
+    def configure_family_preview(family_id, overrides):
+        system_mat.adm.material_system_animation_values.clear()
+        family_definition = next(
+            item for item in K.MATERIAL_REGISTRY["families"]
+            if item["id"] == family_id
+        )
+        parameters = {
+            item["id"]: item["default"]
+            for item in family_definition["parameters"]
+        }
+        parameters.update(overrides)
+        system_mat[M.MATERIAL_SYSTEM_DATA] = json.dumps({
+            "version": "1.0.0",
+            "family": {
+                "id": family_id,
+                "version": family_definition["version"],
+                "parameters": parameters,
+            },
+            "features": [],
+            "vertexBindings": [],
+        })
+        M.refresh_shader_preview(system_mat)
+
+    def baked_bsdf_input(bsdf, input_name):
+        socket = bsdf.inputs[input_name]
+        if socket.links:
+            return bake_socket(
+                system_plane, system_mat, socket.links[0].from_socket,
+            )[8, 8, :3]
+        value = socket.default_value
+        return (float(value),) if isinstance(value, (int, float)) else tuple(value[:3])
+
+    from adm_blender.blender import material_anim
+    system_mat.adm.animation_id = "preview_playback"
+    configure_family_preview("adm.family.transmission", {"transmission": 0.0})
+    transmission_target = {
+        "kind": "materialSystemParameter",
+        "materialId": "preview_playback",
+        "scope": "family",
+        "familyId": "adm.family.transmission",
+        "familyVersion": "1.0.0",
+        "parameterId": "transmission",
+    }
+    animated_entry, _ = material_anim.ensure_material_system_animation_value(
+        system_mat, transmission_target)
+    animated_path = (
+        f'adm.material_system_animation_values["{animated_entry.name}"].value_f'
+    )
+    from bpy_extras import anim_utils
+    animation = bpy.data.actions.new("MaterialSystemPreviewPlayback")
+    animation_slot = animation.slots.new(id_type="MATERIAL", name=system_mat.name)
+    channelbag = anim_utils.action_ensure_channelbag_for_slot(animation, animation_slot)
+    curve = channelbag.fcurves.new(data_path=animated_path, index=0)
+    curve.keyframe_points.add(2)
+    curve.keyframe_points.foreach_set("co", (1.0, 0.25, 25.0, 0.75))
+    for point in curve.keyframe_points:
+        point.interpolation = "LINEAR"
+    curve.update()
+    animation_data = system_mat.animation_data_create()
+    animation_data.action = animation
+    animation_data.action_slot = animation_slot
+    scene.frame_set(1)
+    bpy.context.view_layer.update()
+    playback_start_value = animated_entry.value_f
+    animated_bsdf = preview_bsdf(system_mat, M)
+    animated_start = baked_bsdf_input(animated_bsdf, "Transmission Weight")
+    scene.frame_set(25)
+    bpy.context.view_layer.update()
+    playback_end_value = animated_entry.value_f
+    animated_bsdf = preview_bsdf(system_mat, M)
+    animated_end = baked_bsdf_input(animated_bsdf, "Transmission Weight")
+    authored_transmission = json.loads(system_mat[M.MATERIAL_SYSTEM_DATA])[
+        "family"]["parameters"]["transmission"]
+    check(close((playback_start_value, playback_end_value), (0.25, 0.75))
+          and close(animated_start, (0.25,)) and close(animated_end, (0.75,))
+          and authored_transmission == 0.0,
+          "Blender frame playback updates the family render input without mutating authored data "
+          f"({playback_start_value}, {playback_end_value}; {animated_start}, {animated_end}; "
+          f"authored={authored_transmission})")
+    system_mat.animation_data_clear()
+    system_mat.adm.material_system_animation_values.clear()
+
+    def configure_standard_alpha(mode, cutoff=0.5):
+        system_mat.adm.material_system_animation_values.clear()
+        system_mat[M.MATERIAL_SYSTEM_DATA] = json.dumps({
+            "version": "1.0.0",
+            "family": {
+                "id": "adm.family.standard_pbr",
+                "version": "1.0.0",
+                "parameters": {},
+            },
+            "features": [{
+                "id": "adm.feature.alpha_modes",
+                "version": "1.0.0",
+                "instanceId": "alpha",
+                "required": True,
+                "parameters": {"mode": mode, "cutoff": cutoff},
+            }],
+            "vertexBindings": [],
+        })
+        M.refresh_shader_preview(system_mat)
+
+    system_mat[M.MATERIAL_SYSTEM_DATA] = json.dumps({
+        "version": "1.0.0",
+        "family": {
+            "id": "adm.family.standard_pbr",
+            "version": "1.0.0",
+            "parameters": {},
+        },
+        "features": [{
+            "id": "adm.feature.clearcoat",
+            "version": "1.0.0",
+            "instanceId": "coat",
+            "required": True,
+            "parameters": {
+                "factor": 0.7,
+                "roughness": 0.2,
+                "normal_texture": {"index": 0, "texCoord": 1},
+            },
+        }],
+        "vertexBindings": [],
+    })
+    if len(system_plane.data.uv_layers) < 2:
+        system_plane.data.uv_layers.new(name="MaterialSystemUV1")
+    clearcoat_normal = system_mat.adm.material_system_textures.add()
+    clearcoat_normal.parameter_path = "features[0].parameters.normal_texture"
+    clearcoat_normal.image = normal_texture
+    clearcoat_normal.color_space = "LINEAR"
+    clearcoat_normal.tex_coord = 1
+    M.refresh_shader_preview(system_mat)
+    clearcoat_bsdf = preview_bsdf(system_mat, M)
+    coat_normal_socket = (
+        clearcoat_bsdf.inputs.get("Coat Normal") if clearcoat_bsdf is not None else None
+    )
+    coat_normal_linked = coat_normal_socket is not None and coat_normal_socket.is_linked
+    clearcoat_normal_map = (
+        coat_normal_socket.links[0].from_node
+        if coat_normal_linked else None
+    )
+    clearcoat_texture = (
+        clearcoat_normal_map.inputs["Color"].links[0].from_node
+        if clearcoat_normal_map is not None
+        and clearcoat_normal_map.inputs["Color"].is_linked else None
+    )
+    clearcoat_uv = (
+        clearcoat_texture.inputs["Vector"].links[0].from_node
+        if clearcoat_texture is not None
+        and clearcoat_texture.inputs["Vector"].is_linked else None
+    )
+    check(
+        clearcoat_bsdf is not None
+        and close(baked_bsdf_input(clearcoat_bsdf, "Coat Weight"), (0.7,))
+        and close(baked_bsdf_input(clearcoat_bsdf, "Coat Roughness"), (0.2,))
+        and coat_normal_linked
+        and clearcoat_normal_map is not None
+        and clearcoat_normal_map.bl_idname == "ShaderNodeNormalMap"
+        and clearcoat_texture is not None
+        and clearcoat_texture.image == normal_texture
+        and normal_texture.colorspace_settings.is_data
+        and clearcoat_uv is not None
+        and clearcoat_uv.bl_idname == "ShaderNodeUVMap"
+        and clearcoat_uv.uv_map == system_plane.data.uv_layers[1].name
+        and "feature preview is incomplete" not in
+        system_mat.get("_adm_material_system_preview_diagnostic", ""),
+        "Standard PBR clearcoat maps weight, roughness, and linear UV1 normal texture",
+    )
+
+    clearcoat_payload = json.loads(system_mat[M.MATERIAL_SYSTEM_DATA])
+    clearcoat_payload["features"][0]["parameters"]["factor"] = 0.0
+    system_mat[M.MATERIAL_SYSTEM_DATA] = json.dumps(clearcoat_payload)
+    coat_target = {
+        "kind": "materialSystemParameter",
+        "materialId": "preview_playback",
+        "scope": "feature",
+        "familyId": "adm.family.standard_pbr",
+        "familyVersion": "1.0.0",
+        "featureId": "adm.feature.clearcoat",
+        "featureVersion": "1.0.0",
+        "instanceId": "coat",
+        "parameterId": "factor",
+    }
+    coat_entry, _ = material_anim.ensure_material_system_animation_value(
+        system_mat, coat_target)
+    coat_path = (
+        f'adm.material_system_animation_values["{coat_entry.name}"].value_f'
+    )
+    coat_animation = bpy.data.actions.new("ClearcoatFeaturePreviewPlayback")
+    coat_slot = coat_animation.slots.new(id_type="MATERIAL", name=system_mat.name)
+    coat_channelbag = anim_utils.action_ensure_channelbag_for_slot(
+        coat_animation, coat_slot)
+    coat_curve = coat_channelbag.fcurves.new(data_path=coat_path, index=0)
+    coat_curve.keyframe_points.add(2)
+    coat_curve.keyframe_points.foreach_set("co", (1.0, 0.0, 25.0, 1.0))
+    for point in coat_curve.keyframe_points:
+        point.interpolation = "LINEAR"
+    coat_curve.update()
+    coat_animation_data = system_mat.animation_data_create()
+    coat_animation_data.action = coat_animation
+    coat_animation_data.action_slot = coat_slot
+    scene.frame_set(1)
+    bpy.context.view_layer.update()
+    coat_start = baked_bsdf_input(preview_bsdf(system_mat, M), "Coat Weight")
+    scene.frame_set(25)
+    bpy.context.view_layer.update()
+    coat_end = baked_bsdf_input(preview_bsdf(system_mat, M), "Coat Weight")
+    authored_coat_factor = json.loads(system_mat[M.MATERIAL_SYSTEM_DATA])[
+        "features"][0]["parameters"]["factor"]
+    check(
+        close(coat_start, (0.0,))
+        and close(coat_end, (1.0,))
+        and authored_coat_factor == 0.0,
+        "Blender frame playback activates clearcoat without mutating its authored factor "
+        f"({coat_start}, {coat_end}; authored={authored_coat_factor})",
+    )
+    system_mat.animation_data_clear()
+    system_mat.adm.material_system_animation_values.clear()
+
+    system_mat[M.MATERIAL_SYSTEM_DATA] = json.dumps({
+        "version": "1.0.0",
+        "family": {
+            "id": "adm.family.standard_pbr",
+            "version": "1.0.0",
+            "parameters": {},
+        },
+        "features": [{
+            "id": "adm.feature.emission",
+            "version": "1.0.0",
+            "instanceId": "glow",
+            "required": True,
+            "parameters": {
+                "factor": [0.5, 0.25, 0.75],
+                "texture": {"index": 0, "texCoord": 1},
+            },
+        }],
+        "vertexBindings": [],
+    })
+    feature_emission_texture = image(
+        "material_system_feature_emission_texture",
+        lambda x, y: (0.5, 0.5, 0.5, 1.0), non_color=False)
+    feature_emission_texture.colorspace_settings.name = "sRGB"
+    emission_texture_record = system_mat.adm.material_system_textures.add()
+    emission_texture_record.parameter_path = "features[0].parameters.texture"
+    emission_texture_record.image = feature_emission_texture
+    emission_texture_record.color_space = "SRGB"
+    emission_texture_record.tex_coord = 1
+    M.refresh_shader_preview(system_mat)
+    emission_bsdf = preview_bsdf(system_mat, M)
+    emission_color = baked_bsdf_input(emission_bsdf, "Emission Color")
+    emission_strength = baked_bsdf_input(emission_bsdf, "Emission Strength")
+    check(
+        close(emission_color, (0.10702057, 0.05351029, 0.16053086))
+        and close(emission_strength, (1.0,))
+        and feature_emission_texture.colorspace_settings.name == "sRGB"
+        and "feature preview is incomplete" not in
+        system_mat.get("_adm_material_system_preview_diagnostic", ""),
+        "Standard PBR emission samples an sRGB texture and applies its linear factor "
+        f"({emission_color}; strength={emission_strength}; "
+        f"diagnostic={system_mat.get('_adm_material_system_preview_diagnostic', '')})",
+    )
+
+    emission_payload = json.loads(system_mat[M.MATERIAL_SYSTEM_DATA])
+    emission_payload["features"][0]["parameters"]["factor"] = [0.0, 0.0, 0.0]
+    system_mat[M.MATERIAL_SYSTEM_DATA] = json.dumps(emission_payload)
+    M.refresh_shader_preview(system_mat)
+    emission_target = {
+        "kind": "materialSystemParameter",
+        "materialId": "preview_playback",
+        "scope": "feature",
+        "familyId": "adm.family.standard_pbr",
+        "familyVersion": "1.0.0",
+        "featureId": "adm.feature.emission",
+        "featureVersion": "1.0.0",
+        "instanceId": "glow",
+        "parameterId": "factor",
+    }
+    animated_emission, _ = material_anim.ensure_material_system_animation_value(
+        system_mat, emission_target)
+    emission_path = (
+        f'adm.material_system_animation_values["{animated_emission.name}"].value_vec'
+    )
+    emission_animation = bpy.data.actions.new("MaterialSystemEmissionPlayback")
+    emission_slot = emission_animation.slots.new(id_type="MATERIAL", name=system_mat.name)
+    emission_bag = anim_utils.action_ensure_channelbag_for_slot(
+        emission_animation, emission_slot)
+    emission_curve = emission_bag.fcurves.new(data_path=emission_path, index=1)
+    emission_curve.keyframe_points.add(2)
+    emission_curve.keyframe_points.foreach_set("co", (1.0, 0.0, 25.0, 1.0))
+    for point in emission_curve.keyframe_points:
+        point.interpolation = "LINEAR"
+    emission_curve.update()
+    emission_animation_data = system_mat.animation_data_create()
+    emission_animation_data.action = emission_animation
+    emission_animation_data.action_slot = emission_slot
+    scene.frame_set(1)
+    bpy.context.view_layer.update()
+    animated_emission_start = baked_bsdf_input(
+        preview_bsdf(system_mat, M), "Emission Color")
+    scene.frame_set(25)
+    bpy.context.view_layer.update()
+    animated_emission_end = baked_bsdf_input(
+        preview_bsdf(system_mat, M), "Emission Color")
+    authored_emission_factor = json.loads(system_mat[M.MATERIAL_SYSTEM_DATA])[
+        "features"][0]["parameters"]["factor"]
+    check(
+        close(animated_emission_start, (0.0, 0.0, 0.0))
+        and close(animated_emission_end, (0.0, 0.21404114, 0.0))
+        and authored_emission_factor == [0.0, 0.0, 0.0],
+        "Blender frame playback animates emission color without changing its authored factor "
+        f"({animated_emission_start}, {animated_emission_end}; "
+        f"authored={authored_emission_factor})",
+    )
+    system_mat.animation_data_clear()
+    system_mat.adm.material_system_animation_values.clear()
+    scene.frame_set(1)
+    bpy.context.view_layer.update()
+
+    emission_texture_record.image = None
+    M.refresh_shader_preview(system_mat)
+    check(
+        "emission texture is unavailable" in
+        system_mat.get("_adm_material_system_preview_diagnostic", ""),
+        "Standard PBR emission reports an unavailable referenced texture",
+    )
+
+    system_mat[M.MATERIAL_SYSTEM_DATA] = json.dumps({
+        "version": "1.0.0",
+        "family": {
+            "id": "adm.family.standard_pbr",
+            "version": "1.0.0",
+            "parameters": {},
+        },
+        "features": [{
+            "id": "adm.feature.sheen",
+            "version": "1.0.0",
+            "instanceId": "cloth_sheen",
+            "required": True,
+            "parameters": {
+                "strength": 0.65,
+                "tint": [0.8, 0.3, 0.15],
+            },
+        }],
+        "vertexBindings": [],
+    })
+    M.refresh_shader_preview(system_mat)
+    sheen_bsdf = preview_bsdf(system_mat, M)
+    sheen_weight = baked_bsdf_input(sheen_bsdf, "Sheen Weight")
+    sheen_tint = baked_bsdf_input(sheen_bsdf, "Sheen Tint")
+    check(
+        close(sheen_weight, (0.65,))
+        and close(sheen_tint, (0.8, 0.3, 0.15))
+        and "feature preview is incomplete" not in
+        system_mat.get("_adm_material_system_preview_diagnostic", ""),
+        "Standard PBR sheen maps strength and linear tint to Principled inputs "
+        f"({sheen_weight}, {sheen_tint})",
+    )
+    standard_fallback = M.principled_of(system_mat)
+    standard_fallback.inputs["Base Color"].default_value = (0.0, 0.0, 0.0, 1.0)
+    standard_fallback.inputs["Roughness"].default_value = 1.0
+    standard_fallback.inputs["Specular IOR Level"].default_value = 0.0
+    sheen_payload = json.loads(system_mat[M.MATERIAL_SYSTEM_DATA])
+    sheen_payload["features"][0]["parameters"]["strength"] = 0.0
+    system_mat[M.MATERIAL_SYSTEM_DATA] = json.dumps(sheen_payload)
+    M.refresh_shader_preview(system_mat)
+    no_sheen_pixel = render_lit_pixel(system_mat)
+    sheen_payload["features"][0]["parameters"]["strength"] = 0.65
+    system_mat[M.MATERIAL_SYSTEM_DATA] = json.dumps(sheen_payload)
+    M.refresh_shader_preview(system_mat)
+    sheen_pixel = render_lit_pixel(system_mat)
+    check(
+        float(sheen_pixel[0]) > float(no_sheen_pixel[0]) + 0.01
+        and float(sheen_pixel[0]) > float(sheen_pixel[1]),
+        "Standard PBR sheen changes a lit Cycles grazing-angle pixel with its linear tint "
+        f"({no_sheen_pixel}, {sheen_pixel})",
+    )
+    clearcoat_payload = {
+        "version": "1.0.0",
+        "family": {
+            "id": "adm.family.standard_pbr",
+            "version": "1.0.0",
+            "parameters": {},
+        },
+        "features": [{
+            "id": "adm.feature.clearcoat",
+            "version": "1.0.0",
+            "instanceId": "clearcoat",
+            "required": True,
+            "parameters": {"factor": 0.0, "roughness": 0.1},
+        }],
+        "vertexBindings": [],
+    }
+    standard_fallback.inputs["Base Color"].default_value = (0.0, 0.0, 0.0, 1.0)
+    clearcoat_payload["features"][0]["parameters"]["factor"] = 0.0
+    system_mat[M.MATERIAL_SYSTEM_DATA] = json.dumps(clearcoat_payload)
+    M.refresh_shader_preview(system_mat)
+    no_clearcoat_pixel = render_lit_pixel(system_mat, x=16)
+    clearcoat_payload["features"][0]["parameters"]["factor"] = 0.65
+    system_mat[M.MATERIAL_SYSTEM_DATA] = json.dumps(clearcoat_payload)
+    M.refresh_shader_preview(system_mat)
+    clearcoat_pixel = render_lit_pixel(system_mat, x=16)
+    check(
+        float(clearcoat_pixel[0]) > float(no_clearcoat_pixel[0]) + 0.01,
+        "Standard PBR clearcoat changes a lit Cycles highlight pixel "
+        f"({no_clearcoat_pixel}, {clearcoat_pixel})",
+    )
+
+    for mode, fallback_alpha, expected_alpha in (
+        ("OPAQUE", 0.3, (1.0,)),
+        ("MASK", 0.5, (1.0,)),
+        ("MASK", 0.49, (0.0,)),
+        ("BLEND", 0.35, (0.35,)),
+    ):
+        standard_fallback.inputs["Alpha"].default_value = fallback_alpha
+        configure_standard_alpha(mode)
+        standard_bsdf = preview_bsdf(system_mat, M)
+        check(standard_bsdf is not None, f"Standard PBR {mode}: preview builds")
+        if standard_bsdf is not None:
+            alpha_value = baked_bsdf_input(standard_bsdf, "Alpha")
+            check(
+                alpha_value is not None and close(alpha_value, expected_alpha),
+                f"Standard PBR {mode}: alpha evaluates to {alpha_value} "
+                f"for input {fallback_alpha}",
+            )
+        expected_render_method = "BLENDED" if mode == "BLEND" else "DITHERED"
+        check(
+            system_mat.surface_render_method == expected_render_method,
+            f"Standard PBR {mode}: selects {expected_render_method} preview",
+        )
+
+    family_cases = (
+        (
+            "adm.family.transmission",
+            {"surface_tint": [0.2, 0.4, 0.6], "transmission": 0.7, "ior": 1.33},
+            (("Base Color", (0.2, 0.4, 0.6)), ("Transmission Weight", (0.7,)),
+             ("IOR", (1.33,))),
+        ),
+        (
+            "adm.family.organic",
+            {"subsurface_color": [0.3, 0.5, 0.7], "scattering_strength": 0.6,
+             "thickness_scale_m": 0.08},
+            (("Base Color", (0.3, 0.5, 0.7)), ("Subsurface Weight", (0.6,)),
+             ("Subsurface Scale", (0.08,))),
+        ),
+        (
+            "adm.family.fiber",
+            {"fiber_tint": [0.7, 0.3, 0.2], "fiber_roughness": 0.65,
+             "anisotropy_strength": 0.8},
+            (("Base Color", (0.7, 0.3, 0.2)), ("Roughness", (0.65,)),
+             ("Anisotropic", (0.8,))),
+        ),
+        (
+            "adm.family.water",
+            {"water_tint": [0.1, 0.35, 0.6], "surface_roughness": 0.3},
+            (("Base Color", (0.1, 0.35, 0.6)), ("Roughness", (0.3,)),
+             ("Transmission Weight", (1.0,))),
+        ),
+    )
+    for family_id, overrides, inputs in family_cases:
+        configure_family_preview(family_id, {})
+        default_bsdf = preview_bsdf(system_mat, M)
+        default_inputs = {
+            input_name: baked_bsdf_input(default_bsdf, input_name)
+            for input_name, _expected in inputs
+        }
+        configure_family_preview(family_id, overrides)
+        family_bsdf = preview_bsdf(system_mat, M)
+        check(family_bsdf is not None, f"{family_id}: builds a Principled preview")
+        if family_bsdf is not None:
+            for input_name, expected in inputs:
+                sampled = baked_bsdf_input(family_bsdf, input_name)
+                check(
+                    sampled is not None and close(sampled, expected),
+                    f"{family_id}: Cycles socket bake or graph input maps "
+                    f"{input_name} to {sampled}",
+                )
+                if not (family_id == "adm.family.water"
+                        and input_name == "Transmission Weight"):
+                    check(
+                        sampled is not None and
+                        not close(sampled, default_inputs[input_name]),
+                        f"{family_id}: changing the family parameters changes "
+                        f"{input_name} from {default_inputs[input_name]} to {sampled}",
+                    )
+        check(
+            "approximated" in system_mat.get(
+                "_adm_material_system_preview_diagnostic", ""
+            ).lower(),
+            f"{family_id}: preview approximation is diagnosed",
+        )
+
+    fallback_bsdf = M.principled_of(system_mat)
+    fallback_bsdf.inputs["Base Color"].default_value = (0.2, 0.3, 0.4, 1.0)
+    configure_family_preview(
+        "adm.family.interactive_surface",
+        {"enabled": True, "shading_mode": "UNLIT", "brightness": 2.0,
+         "emission_strength": 1.5},
+    )
+    interactive_output = next(
+        node for node in system_mat.node_tree.nodes
+        if node.type == "OUTPUT_MATERIAL" and node.is_active_output
+    )
+    interactive_shader = interactive_output.inputs["Surface"].links[0].from_node
+    check(
+        interactive_shader.type == "EMISSION",
+        "Interactive Surface UNLIT mode builds a direct emission preview",
+    )
+    if interactive_shader.type == "EMISSION":
+        emitted_color = bake_socket(
+            system_plane, system_mat,
+            interactive_shader.inputs["Color"].links[0].from_socket,
+        )[8, 8, :3]
+        emitted_strength = interactive_shader.inputs["Strength"].default_value
+        check(
+            close(emitted_color, (0.2, 0.3, 0.4)) and
+            close((emitted_strength,), (3.0,)),
+            "Interactive Surface: Cycles socket bakes preserve static color and "
+            f"brightness-scaled emission ({emitted_color}, {emitted_strength})",
+        )
+        configure_family_preview(
+            "adm.family.interactive_surface",
+            {"enabled": True, "shading_mode": "UNLIT", "brightness": 0.5,
+             "emission_strength": 1.5},
+        )
+        changed_output = next(
+            node for node in system_mat.node_tree.nodes
+            if node.type == "OUTPUT_MATERIAL" and node.is_active_output
+        )
+        changed_emission = changed_output.inputs["Surface"].links[0].from_node
+        changed_strength = changed_emission.inputs["Strength"].default_value
+        check(
+            close((changed_strength,), (0.75,)),
+            "Interactive Surface: changing brightness changes emitted intensity "
+            f"({changed_strength})",
+        )
+    check(
+        "runtime display content is unavailable" in system_mat.get(
+            "_adm_material_system_preview_diagnostic", ""
+        ),
+        "Interactive Surface: unavailable runtime content is diagnosed",
+    )
+
+    configure_system_layers((
+        (1.0, 0.0, 0.0, 1.0),
+        (0.0, 1.0, 0.0, 1.0),
+        (0.0, 0.0, 1.0, 1.0),
+        (1.0, 1.0, 0.0, 1.0),
+    ))
+    set_color1(system_plane, (0.1, 0.2, 0.3, 0.4))
+    M.refresh_shader_preview(system_mat)
+    system_bsdf = preview_bsdf(system_mat, M)
+    four_layer = bake_socket(
+        system_plane, system_mat,
+        system_bsdf.inputs["Base Color"].links[0].from_socket,
+    )[8, 8, :3]
+    check(close(four_layer, (0.5, 0.6, 0.3)),
+          f"ADM material system: four-layer preview normalizes all weights ({four_layer})")
+    check(
+        "_adm_material_system_preview_diagnostic" in system_mat,
+        "ADM material system: unsupported runtime resources are reported",
+    )
+    bpy.data.objects.remove(system_plane, do_unlink=True)
+    bpy.data.materials.remove(system_mat)
 
     # Texture edits must affect the active preview, not just the portable fallback.
     mat = bpy.data.materials.new("texture_refresh")

@@ -1,0 +1,469 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+
+import { sampleTrackValue } from '../animationSampling';
+import {
+  AdmBinBuilder,
+  decodeAccessorFlat,
+  parseAdmContainerBytes,
+  writeAdmContainerBytes,
+} from '../container';
+import { validateMaterialSystemPayload } from '../materialSystem';
+import {
+  applyMaterialSystemAnimationOverrides,
+  decodeMaterialSystemAnimationValue,
+  MaterialSystemAnimationTarget,
+} from '../materialSystemAnimation';
+import { createAdmMaterialShaderUniforms, updateAdmMaterialShaderUniforms } from '../viewportShader';
+import type { AdmMaterial, AdmMaterialSystemExt, AdmModelDocument } from '../types';
+
+interface TestPayload {
+  version: string;
+  family: {
+    id: string;
+    version: string;
+    parameters: Record<string, unknown>;
+    layers?: Array<{
+      id: string;
+      parameters: Record<string, unknown>;
+      physicalSurfaceId?: string;
+    }> | null;
+  };
+  features: Array<{
+    id: string;
+    version: string;
+    instanceId: string;
+    required: boolean;
+    parameters?: Record<string, unknown> | null;
+  }>;
+  vertexBindings: Array<Record<string, string>>;
+}
+
+const options = {
+  textureCount: 1,
+  physicalMaterialIds: new Set(['stone']),
+};
+
+function payload(): TestPayload {
+  return {
+    version: '1.0.0',
+    family: {
+      id: 'adm.family.standard_pbr',
+      version: '1.0.0',
+      parameters: {},
+    },
+    features: [],
+    vertexBindings: [],
+  };
+}
+
+describe('ADM material-system validation', () => {
+  it('accepts a registry-backed payload and detects when it requires the extension', () => {
+    const valid = validateMaterialSystemPayload(payload(), 'material', options);
+    assert.deepEqual(valid.issues, []);
+    assert.equal(valid.requiresExtension, false);
+
+    const requiredFeature = payload();
+    requiredFeature.features.push({
+      id: 'adm.feature.detail_maps',
+      version: '1.0.0',
+      instanceId: 'detail',
+      required: true,
+    });
+    const required = validateMaterialSystemPayload(requiredFeature, 'material', options);
+    assert.deepEqual(required.issues, []);
+    assert.equal(required.requiresExtension, true);
+  });
+
+  it('rejects unknown identities and texture references outside the document', () => {
+    const unknown = payload();
+    unknown.family.id = 'adm.family.missing';
+    assert.ok(validateMaterialSystemPayload(unknown, 'material', options).issues
+      .some((issue) => issue.code === 'MATERIAL_SYSTEM_FAMILY'));
+
+    const unknownParameter = payload();
+    unknownParameter.family.parameters.unknown_parameter = 1;
+    assert.ok(validateMaterialSystemPayload(unknownParameter, 'material', options).issues
+      .some((issue) => issue.code === 'MATERIAL_SYSTEM_PARAMETER'));
+
+    const textured = payload();
+    textured.features.push({
+      id: 'adm.feature.detail_maps',
+      version: '1.0.0',
+      instanceId: 'detail',
+      required: false,
+      parameters: { albedo_texture: { index: 1 } },
+    });
+    assert.ok(validateMaterialSystemPayload(textured, 'material', options).issues
+      .some((issue) => issue.code === 'MATERIAL_SYSTEM_TEXTURE_REFERENCE'));
+
+    const invalidCoordinate = payload();
+    invalidCoordinate.features.push({
+      id: 'adm.feature.detail_maps',
+      version: '1.0.0',
+      instanceId: 'detail',
+      required: false,
+      parameters: { albedo_texture: { index: 0, texCoord: null } },
+    });
+    assert.ok(validateMaterialSystemPayload(invalidCoordinate, 'material', options).issues
+      .some((issue) => issue.code === 'MATERIAL_SYSTEM_PARAMETER'));
+
+    const higherUvSet = payload();
+    higherUvSet.features.push({
+      id: 'adm.feature.detail_maps',
+      version: '1.0.0',
+      instanceId: 'detail',
+      required: false,
+      parameters: { albedo_texture: { index: 0, texCoord: 7 } },
+    });
+    const uvResult = validateMaterialSystemPayload(higherUvSet, 'material', options);
+    assert.deepEqual(uvResult.issues, []);
+    assert.deepEqual(uvResult.textureCoordinates, [7]);
+  });
+
+  it('rejects duplicate vertex channels and unresolved physical-material IDs', () => {
+    const bound = payload();
+    bound.family.id = 'adm.family.layered_surface';
+    bound.family.layers = [
+      { id: 'soil', parameters: {}, physicalSurfaceId: 'missing' },
+      { id: 'stone_layer', parameters: {} },
+    ];
+    bound.features.push({
+      id: 'adm.feature.vertex_masks',
+      version: '1.0.0',
+      instanceId: 'weights',
+      required: true,
+      parameters: { weight_mode: 'VERTEX_ONLY' },
+    });
+    bound.vertexBindings = [
+      { attribute: 'COLOR_1', channel: 'R', semantic: 'LAYER_WEIGHT', layerId: 'soil' },
+      { attribute: 'COLOR_1', channel: 'R', semantic: 'LAYER_WEIGHT', layerId: 'stone_layer' },
+    ];
+    const result = validateMaterialSystemPayload(bound, 'material', options);
+    assert.ok(result.issues.some((issue) => issue.code === 'MATERIAL_SYSTEM_BINDING'));
+    assert.ok(result.issues.some((issue) => issue.code === 'MATERIAL_SYSTEM_PHYSICAL_REFERENCE'));
+  });
+
+  it('rejects null values for optional object and array fields', () => {
+    const nullLayers = payload();
+    nullLayers.family.layers = null;
+    assert.ok(validateMaterialSystemPayload(nullLayers, 'material', options).issues
+      .some((issue) => issue.code === 'MATERIAL_SYSTEM_TYPE'));
+
+    const nullParameters = payload();
+    nullParameters.features.push({
+      id: 'adm.feature.detail_maps',
+      version: '1.0.0',
+      instanceId: 'detail',
+      required: false,
+      parameters: null,
+    });
+    assert.ok(validateMaterialSystemPayload(nullParameters, 'material', options).issues
+      .some((issue) => issue.code === 'MATERIAL_SYSTEM_TYPE'));
+  });
+
+  it('caps feature, layer, and vertex-binding collections', () => {
+    const tooManyFeatures = payload();
+    tooManyFeatures.features = Array.from({ length: 65 }, (_, index) => ({
+      id: 'adm.feature.detail_maps',
+      version: '1.0.0',
+      instanceId: `detail_${index}`,
+      required: false,
+    }));
+    assert.ok(validateMaterialSystemPayload(tooManyFeatures, 'material', options).issues
+      .some((issue) => issue.code === 'MATERIAL_SYSTEM_FEATURE_LIMIT'));
+
+    const tooManyLayers = payload();
+    tooManyLayers.family.id = 'adm.family.layered_surface';
+    tooManyLayers.family.layers = Array.from({ length: 9 }, (_, index) => ({
+      id: `layer_${index}`,
+      parameters: {},
+    }));
+    assert.ok(validateMaterialSystemPayload(tooManyLayers, 'material', options).issues
+      .some((issue) => issue.code === 'MATERIAL_SYSTEM_LAYER_LIMIT'));
+
+    const tooManyBindings = payload();
+    tooManyBindings.vertexBindings = Array.from({ length: 9 }, () => ({
+      attribute: 'COLOR_0',
+      channel: 'R',
+      semantic: 'TINT',
+    }));
+    assert.ok(validateMaterialSystemPayload(tooManyBindings, 'material', options).issues
+      .some((issue) => issue.code === 'MATERIAL_SYSTEM_BINDING_LIMIT'));
+  });
+
+  it('resolves stable material-system animation targets and decodes typed values', () => {
+    const materialSystem: AdmMaterialSystemExt = {
+      version: '1.0.0',
+      family: {
+        id: 'adm.family.layered_surface',
+        version: '1.0.0',
+        parameters: {},
+        layers: [
+          {
+            id: 'stone',
+            parameters: { roughness_factor: 0.8 },
+            physicalSurfaceId: 'stone',
+          },
+          { id: 'soil', parameters: { roughness_factor: 0.6 } },
+        ],
+      },
+      features: [{
+        id: 'adm.feature.uv_transform',
+        version: '1.0.0',
+        instanceId: 'uv-main',
+        required: false,
+        parameters: {},
+      }],
+      vertexBindings: [],
+    };
+    const layerTarget: MaterialSystemAnimationTarget = {
+      kind: 'materialSystemParameter',
+      materialId: 'body',
+      scope: 'layer',
+      familyId: 'adm.family.layered_surface',
+      familyVersion: '1.0.0',
+      layerId: 'stone',
+      parameterId: 'roughness_factor',
+    };
+    const enumTarget: MaterialSystemAnimationTarget = {
+      kind: 'materialSystemParameter',
+      materialId: 'body',
+      scope: 'family',
+      familyId: 'adm.family.layered_surface',
+      familyVersion: '1.0.0',
+      parameterId: 'mode',
+    };
+    const featureTarget: MaterialSystemAnimationTarget = {
+      kind: 'materialSystemParameter',
+      materialId: 'body',
+      scope: 'feature',
+      familyId: 'adm.family.layered_surface',
+      familyVersion: '1.0.0',
+      featureId: 'adm.feature.uv_transform',
+      featureVersion: '1.0.0',
+      instanceId: 'uv-main',
+      parameterId: 'rotation_radians',
+    };
+    const transmissionMaterial: AdmMaterialSystemExt = {
+      ...materialSystem,
+      family: {
+        id: 'adm.family.transmission',
+        version: '1.0.0',
+        parameters: {},
+      },
+    };
+    const familyEnumTarget = {
+      ...enumTarget,
+      familyId: 'adm.family.transmission',
+    };
+
+    assert.equal(
+      decodeMaterialSystemAnimationValue(materialSystem, layerTarget, [0.25], 'LINEAR'),
+      0.25
+    );
+    assert.equal(
+      decodeMaterialSystemAnimationValue(transmissionMaterial, familyEnumTarget, [1], 'STEP'),
+      'SOLID'
+    );
+    assert.throws(
+      () => decodeMaterialSystemAnimationValue(transmissionMaterial, familyEnumTarget, [0.5], 'STEP'),
+      /invalid value index/
+    );
+    assert.throws(
+      () => decodeMaterialSystemAnimationValue(transmissionMaterial, familyEnumTarget, [1], 'LINEAR'),
+      /requires STEP interpolation/
+    );
+    assert.equal(
+      decodeMaterialSystemAnimationValue(materialSystem, featureTarget, [1.25], 'LINEAR'),
+      1.25
+    );
+    const defaultedLayerPayload: AdmMaterialSystemExt = {
+      ...materialSystem,
+      family: {
+        ...materialSystem.family,
+        layers: materialSystem.family.layers?.map((layer) =>
+          layer.id === 'soil' ? { ...layer, parameters: {} } : layer
+        ),
+      },
+    };
+    assert.equal(
+      decodeMaterialSystemAnimationValue(
+        defaultedLayerPayload,
+        { ...layerTarget, layerId: 'soil' },
+        [0.35],
+        'LINEAR'
+      ),
+      0.35
+    );
+    assert.throws(
+      () => decodeMaterialSystemAnimationValue(materialSystem, {
+        ...featureTarget,
+        featureVersion: '2.0.0',
+      }, [1.25], 'LINEAR'),
+      /identity or version does not match registry/
+    );
+
+    const overlay = applyMaterialSystemAnimationOverrides(materialSystem, [
+      { target: layerTarget, value: 0.25 },
+    ]);
+    assert.equal(overlay?.family.layers?.[0].parameters.roughness_factor, 0.25);
+    assert.equal(overlay?.family.layers?.[0].physicalSurfaceId, 'stone');
+    assert.equal(materialSystem.family.layers?.[0].parameters.roughness_factor, 0.8);
+    assert.equal(overlay?.family.layers?.[1].parameters.roughness_factor, 0.6);
+
+    const uniforms = createAdmMaterialShaderUniforms();
+    const material: AdmMaterial = {
+      shader: { id: 'adm.pbr.metallic_roughness', version: '1.0.0' },
+      extensions: {
+        ADM_material_system_v1: { ...materialSystem, features: [] },
+      },
+    };
+    const doc: AdmModelDocument = {
+      asset: {},
+      scene: 0,
+      scenes: [],
+      nodes: [],
+      meshes: [],
+      bufferViews: [],
+      accessors: [],
+      textures: [],
+      samplers: [],
+    };
+    updateAdmMaterialShaderUniforms({
+      uniforms,
+      doc,
+      admMat: material,
+      decodedImages: [],
+      getParam: (_name, fallback) => fallback,
+      showTextures: true,
+      forceShaderFallback: false,
+      vertexPreviewMode: 'OFF',
+      evalTime: 0,
+      hasVertexControlMesh: false,
+      tintMode: 'MULTIPLY',
+      tintOffset: 0,
+      normalMultiplier: 1,
+      reflectionMultiplier: 1,
+      wetnessOffset: 0,
+      materialSystemAnimationOverrides: [{ target: layerTarget, value: 0.25 }],
+    });
+    assert.equal(uniforms.uLayerRoughness.value.x, 0.25);
+  });
+
+  it('plays a stable-address parameter from a loaded ADM_ANIM clip into the shader', () => {
+    const builder = new AdmBinBuilder();
+    const timeView = builder.addFloat32View([0, 1], 1, 'ANIM');
+    const valueView = builder.addFloat32View([0.8, 0.2], 1, 'ANIM');
+    const doc = {
+      asset: { version: '1.0' },
+      library: {
+        id: 'material-system-animation-test',
+        targetProfile: 'generic.v1',
+        binding: 'EXACT',
+      },
+      clips: [{
+        id: 'roughness-fade',
+        duration: 1,
+        loop: 'ONCE',
+        rootMotion: 'IN_PLACE',
+        samplers: [{ input: 0, output: 1, interpolation: 'LINEAR' }],
+        channels: [{
+          sampler: 0,
+          path: 'value',
+          target: {
+            kind: 'materialSystemParameter',
+            materialId: 'body',
+            scope: 'layer',
+            familyId: 'adm.family.layered_surface',
+            familyVersion: '1.0.0',
+            layerId: 'stone',
+            parameterId: 'roughness_factor',
+          },
+        }],
+      }],
+      bufferViews: builder.bufferViews,
+      accessors: [
+        { bufferView: timeView, componentType: 'F32', type: 'SCALAR', count: 2 },
+        { bufferView: valueView, componentType: 'F32', type: 'SCALAR', count: 2 },
+      ],
+    };
+    const parsed = parseAdmContainerBytes(
+      writeAdmContainerBytes('AMA0', doc, builder.buildChunks()),
+      'material-system-animation.adm_anim'
+    );
+    assert.equal(parsed.kind, 'adm_anim');
+    assert.ok(parsed.doc);
+
+    const clip = parsed.doc.clips[0];
+    const channel = clip.channels[0];
+    const sampler = clip.samplers[channel.sampler];
+    const times = decodeAccessorFlat(parsed.doc, parsed.chunks, sampler.input);
+    const values = decodeAccessorFlat(parsed.doc, parsed.chunks, sampler.output);
+    assert.ok(times);
+    assert.ok(values);
+    const sampled = sampleTrackValue(
+      times.array,
+      values.array,
+      values.itemSize,
+      sampler.interpolation,
+      0.5
+    );
+    const materialSystem: AdmMaterialSystemExt = {
+      version: '1.0.0',
+      family: {
+        id: 'adm.family.layered_surface',
+        version: '1.0.0',
+        parameters: {},
+        layers: [{ id: 'stone', parameters: { roughness_factor: 0.8 }, physicalSurfaceId: 'stone' }],
+      },
+      features: [],
+      vertexBindings: [],
+    };
+    const target = channel.target as MaterialSystemAnimationTarget;
+    const value = decodeMaterialSystemAnimationValue(
+      materialSystem,
+      target,
+      sampled,
+      sampler.interpolation
+    );
+    assert.ok(Math.abs(Number(value) - 0.5) < 1e-6);
+
+    const uniforms = createAdmMaterialShaderUniforms();
+    const material: AdmMaterial = {
+      shader: { id: 'adm.pbr.metallic_roughness', version: '1.0.0' },
+      extensions: { ADM_material_system_v1: materialSystem },
+    };
+    const docModel: AdmModelDocument = {
+      asset: {},
+      scene: 0,
+      scenes: [],
+      nodes: [],
+      meshes: [],
+      bufferViews: [],
+      accessors: [],
+      textures: [],
+      samplers: [],
+    };
+    updateAdmMaterialShaderUniforms({
+      uniforms,
+      doc: docModel,
+      admMat: material,
+      decodedImages: [],
+      getParam: (_name, fallback) => fallback,
+      showTextures: true,
+      forceShaderFallback: false,
+      vertexPreviewMode: 'OFF',
+      evalTime: 0.5,
+      hasVertexControlMesh: false,
+      tintMode: 'MULTIPLY',
+      tintOffset: 0,
+      normalMultiplier: 1,
+      reflectionMultiplier: 1,
+      wetnessOffset: 0,
+      materialSystemAnimationOverrides: [{ target, value }],
+    });
+    assert.ok(Math.abs(uniforms.uLayerRoughness.value.x - 0.5) < 1e-6);
+    assert.equal(materialSystem.family.layers?.[0].parameters.roughness_factor, 0.8);
+  });
+});

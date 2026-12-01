@@ -76,6 +76,7 @@ import {
   VRM1_REQUIRED_ROLES,
   parseAndValidateAdm,
 } from '../validator';
+import { sampleTrackValue } from '../animationSampling';
 import {
   LoadedAdmWorld,
   assembleAdmWorldContainer,
@@ -98,6 +99,20 @@ import {
 } from '../arenaCollision';
 
 describe('ADM 1.0 Normative Humanoid Generator & Skinning Test Suite (§2, §10, §11)', () => {
+  it('preserves STEP and quaternion interpolation in the shared animation sampler', () => {
+    assert.deepEqual(sampleTrackValue([0, 1], [0.2, 0.8], 1, 'STEP', 0.5), [0.2]);
+    const midpoint = sampleTrackValue(
+      [0, 1],
+      [0, 0, 0, 1, 0, 0, 1, 0],
+      4,
+      'LINEAR',
+      0.5,
+      true
+    );
+    assert.ok(Math.abs(midpoint[2] - Math.SQRT1_2) < 1e-6);
+    assert.ok(Math.abs(midpoint[3] - Math.SQRT1_2) < 1e-6);
+  });
+
   it('rejects non-normative fields that Blender cannot import', () => {
     const generated = generateHumanoidAdm({ mode: 'skinned', includeLods: true, includeSocketsAndHitboxes: true });
     const parsed = parseAndValidateAdm(generated.admBytes, 'source.adm');
@@ -1331,6 +1346,52 @@ describe('ADM 1.0 Normative Humanoid Generator & Skinning Test Suite (§2, §10,
   it('16. validates 48 official shader profiles (layered height & POM), material_math reference evaluators, ADM_material_height_v1, KTX2/DDS v2 formats (R8/R16/BC4/BC5/BC7), and awt_terrain_height_pom.adm', () => {
     // A. Official shader registry count (48 profiles) & layered height capabilities
     assert.equal(OFFICIAL_SHADER_REGISTRY.length, 48);
+    type RegistryParameter = {
+      name: string;
+      type: string;
+      default: unknown;
+      minimum?: number | number[];
+      maximum?: number | number[];
+      animatable?: boolean;
+      values?: string[];
+      description?: string;
+    };
+    const sourceRegistry = JSON.parse(fs.readFileSync(
+      path.resolve(process.cwd(), '../adm-standard/shaders/registry.json'),
+      'utf-8'
+    )) as {
+      shaders: Array<{
+        id: string;
+        version: string;
+        contract: string;
+        parameters: RegistryParameter[];
+      }>;
+    };
+    const profilesByKey = new Map(
+      OFFICIAL_SHADER_REGISTRY.map((profile) => [`${profile.id}@${profile.version}`, profile])
+    );
+    assert.deepEqual(
+      [...profilesByKey.keys()].sort(),
+      sourceRegistry.shaders.map((profile) => `${profile.id}@${profile.version}`).sort(),
+      'Studio profile/version IDs must match the generated registry'
+    );
+    const semanticParameters = (parameters: object[]) =>
+      parameters.map((parameter) => Object.fromEntries(
+        Object.entries(parameter)
+          .filter(([field]) => field !== 'description')
+          .sort(([left], [right]) => left.localeCompare(right))
+      ));
+    for (const profile of sourceRegistry.shaders) {
+      const key = `${profile.id}@${profile.version}`;
+      const mirror = profilesByKey.get(key);
+      assert.ok(mirror, `Missing Studio profile ${key}`);
+      assert.equal(mirror.contract, profile.contract, `Studio contract differs for ${key}`);
+      assert.deepEqual(
+        semanticParameters(mirror.parameters),
+        semanticParameters(profile.parameters),
+        `Studio parameter schema differs from generated registry for ${key}`
+      );
+    }
     for (const [key, expectedLayerCount] of [
       ['adm.terrain.four_layer@1.1.0', 4],
       ['adm.terrain.four_layer@2.1.0', 4],

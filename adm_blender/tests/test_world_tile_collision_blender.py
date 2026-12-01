@@ -1,15 +1,18 @@
-"""Verify World Tile collision meshes and physical face IDs through Blender save/reload."""
+"""Verify rendered visual changes and World Tile collision IDs through Blender save/reload."""
 
 import os
 import sys
 import tempfile
 import traceback
 
+import numpy as np
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, REPO)
 
 import bpy  # noqa: E402
+from mathutils import Vector  # noqa: E402
 
 import adm_blender  # noqa: E402
 
@@ -20,6 +23,100 @@ def check(condition, message):
     print(("  ok   " if condition else "  FAIL ") + message, flush=True)
     if not condition:
         FAILS.append(message)
+
+
+def check_rendered_material_independence(scene, visual, collider, ids, tmp):
+    original_materials = list(visual.data.materials)
+    original_indices = [polygon.material_index for polygon in visual.data.polygons]
+    original_camera = scene.camera
+    original_engine = scene.render.engine
+    original_size = (scene.render.resolution_x, scene.render.resolution_y,
+                     scene.render.resolution_percentage)
+    original_filepath = scene.render.filepath
+    original_transform = scene.view_settings.view_transform
+    original_cycles = (scene.cycles.samples, scene.cycles.device)
+    original_hide = {obj: obj.hide_render for obj in scene.objects}
+    original_ids = list(ids)
+    created = []
+    camera_data = bpy.data.cameras.new("physical_independence_camera")
+    camera = bpy.data.objects.new("physical_independence_camera", camera_data)
+    scene.collection.objects.link(camera)
+    created.append(camera)
+
+    corners = [visual.matrix_world @ Vector(corner) for corner in visual.bound_box]
+    bounds = [max(point[axis] for point in corners) - min(point[axis] for point in corners)
+              for axis in range(3)]
+    center = [sum(point[axis] for point in corners) / len(corners) for axis in range(3)]
+    view_axis = min(range(3), key=lambda axis: bounds[axis])
+    up_axis = max((axis for axis in range(3) if axis != view_axis),
+                  key=lambda axis: bounds[axis])
+    camera.location = Vector(center)
+    camera.location[view_axis] += max(bounds) * 2.0
+    camera.rotation_euler = (Vector(center) - camera.location).to_track_quat(
+        "-Z", ("X", "Y", "Z")[up_axis]).to_euler()
+    camera_data.type = "ORTHO"
+    camera_data.ortho_scale = max(bounds) * 1.2
+    scene.camera = camera
+    scene.render.engine = "CYCLES"
+    scene.cycles.samples = 1
+    scene.cycles.device = "CPU"
+    scene.render.resolution_x = 96
+    scene.render.resolution_y = 96
+    scene.render.resolution_percentage = 100
+    scene.view_settings.view_transform = "Standard"
+    for obj in scene.objects:
+        obj.hide_render = obj is not visual and obj is not camera
+
+    frames = []
+    try:
+        visual.data.materials.clear()
+        for polygon in visual.data.polygons:
+            polygon.material_index = 0
+        material = bpy.data.materials.new("physical_independence_probe")
+        material.use_nodes = True
+        nodes = material.node_tree.nodes
+        nodes.clear()
+        emission = nodes.new("ShaderNodeEmission")
+        output = nodes.new("ShaderNodeOutputMaterial")
+        material.node_tree.links.new(emission.outputs["Emission"], output.inputs["Surface"])
+        created.append(material)
+        visual.data.materials.append(material)
+
+        for index, color in enumerate(((1.0, 0.0, 0.0, 1.0),
+                                       (0.0, 1.0, 0.0, 1.0))):
+            emission.inputs["Color"].default_value = color
+            scene.render.filepath = os.path.join(tmp, f"physical_independence_{index}.png")
+            bpy.ops.render.render(write_still=True)
+            image = bpy.data.images.load(scene.render.filepath, check_existing=False)
+            frames.append(np.asarray(image.pixels[:], dtype=np.float32).copy())
+            bpy.data.images.remove(image)
+        delta = np.max(np.abs(
+            frames[0].reshape(-1, 4)[:, :3] - frames[1].reshape(-1, 4)[:, :3]))
+        check(delta > 0.1, f"changing the imported visual material changes rendered pixels (max RGB delta {delta:.3f})")
+        after = [item.value.decode("utf-8") if isinstance(item.value, bytes) else item.value
+                 for item in collider.data.attributes["adm_physical_material_id"].data]
+        check(after == original_ids, "rendered visual material changes preserve collision face IDs")
+    finally:
+        visual.data.materials.clear()
+        for material in original_materials:
+            visual.data.materials.append(material)
+        for polygon, material_index in zip(visual.data.polygons, original_indices):
+            polygon.material_index = material_index
+        for obj, hide_render in original_hide.items():
+            obj.hide_render = hide_render
+        scene.camera = original_camera
+        scene.render.engine = original_engine
+        (scene.render.resolution_x, scene.render.resolution_y,
+         scene.render.resolution_percentage) = original_size
+        scene.render.filepath = original_filepath
+        scene.view_settings.view_transform = original_transform
+        scene.cycles.samples, scene.cycles.device = original_cycles
+        for item in created:
+            if item.bl_rna.identifier == "Object":
+                bpy.data.objects.remove(item, do_unlink=True)
+            elif item.bl_rna.identifier == "Material":
+                bpy.data.materials.remove(item)
+        bpy.data.cameras.remove(camera_data)
 
 
 def run(tmp, path):
@@ -55,6 +152,11 @@ def run(tmp, path):
     check(bool(ids) and set(filter(None, ids)) == set(source_ids)
           and any(not ident for ident in ids),
           "assigned and unassigned triangles import into the collision FACE attribute")
+    visual = next((obj for obj in bpy.data.objects
+                   if obj.type == "MESH" and obj is not collider and len(obj.data.polygons)), None)
+    check(visual is not None, "World Tile visual mesh imports separately from its collider")
+    if visual is not None and collider is not None and attr is not None:
+        check_rendered_material_independence(bpy.context.scene, visual, collider, ids, tmp)
 
     blend_path = os.path.join(tmp, "roundtrip.blend")
     bpy.ops.wm.save_as_mainfile(filepath=blend_path)

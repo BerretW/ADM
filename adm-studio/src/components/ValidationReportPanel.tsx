@@ -8,6 +8,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { AdmPresetSample } from '../adm/fixtures';
+import { OFFICIAL_SHADER_REGISTRY } from '../adm/shaders';
 import { AdmAnimDocument, AdmModelDocument, ParsedAdmContainer } from '../adm/types';
 
 interface ValidationReportPanelProps {
@@ -29,6 +30,8 @@ export const ValidationReportPanel: React.FC<ValidationReportPanelProps> = ({
   const modelWarnings = modelContainer.issues.filter((i) => i.severity === 'warning');
   const animErrors = (animContainer?.issues || []).filter((i) => i.severity === 'error');
   const animWarnings = (animContainer?.issues || []).filter((i) => i.severity === 'warning');
+  const shaderProfileCount = OFFICIAL_SHADER_REGISTRY.length;
+  const shaderIdCount = new Set(OFFICIAL_SHADER_REGISTRY.map((profile) => profile.id)).size;
 
   const negativeSamples = samples.filter((s) => s.category === 'negative');
 
@@ -190,10 +193,10 @@ export const ValidationReportPanel: React.FC<ValidationReportPanelProps> = ({
       <div className="space-y-3 pt-2 border-t border-slate-800">
         <div>
           <h3 className="text-xs font-semibold text-white">
-            3. Dotazovací rozhraní podpory shaderů a fallback rozhodnutí (Specifikace §8.1 &amp; Registry 43 profilů v1.1.0)
+            3. Dotazovací rozhraní podpory shaderů a fallback rozhodnutí (Specifikace §8.1 &amp; Registr {shaderProfileCount} profilů)
           </h3>
           <p className="text-xs text-slate-400 mt-0.5">
-            Podporováno je všech <span className="text-sky-300 font-semibold">43 oficiálních shader profilů (v1.0.0, v2.0.0 a v2.1.0)</span> z <code className="font-mono text-sky-300">adm-standard/shaders/registry.json</code> (včetně <code className="font-mono text-sky-300">adm.pbr.metallic_roughness@2.1.0</code>, <code className="font-mono text-sky-300">adm.pbr.layered</code>, <code className="font-mono text-sky-300">adm.surface.interactive</code> a povrchových, přírodních, stavebních, zvířecích i automobilových profilů).
+            Registr obsahuje všech <span className="text-sky-300 font-semibold">{shaderProfileCount} verzovaných shader profilů</span> napříč {shaderIdCount} identifikátory z <code className="font-mono text-sky-300">adm-standard/shaders/registry.json</code> (včetně <code className="font-mono text-sky-300">adm.pbr.metallic_roughness@2.1.0</code>, vrstevnatých profilů a interaktivního povrchu).
           </p>
         </div>
 
@@ -268,7 +271,7 @@ export const ValidationReportPanel: React.FC<ValidationReportPanelProps> = ({
             Kanonické humanoidní sockety <code className="font-mono text-emerald-300">ADM_humanoid_sockets_v1@1.0.0</code> ověřují předka v hierarchii <code className="font-mono text-slate-200">humanoid.vrm1</code> (<code className="font-mono text-slate-200">HUMANOID_SOCKET_PARENT</code>) a plnou model-space matici v T-póze (<code className="font-mono text-slate-200">HUMANOID_SOCKET_FRAME</code>: jednotkové měřítko, +X vpravo, +Y nahoru, -Z vpřed).
           </li>
           <li>
-            Registr 43 oficiálních shaderů (<code className="font-mono text-sky-300">adm-standard/shaders/registry.json</code> v1.1.0 včetně <code className="font-mono text-slate-200">adm.pbr.metallic_roughness@2.1.0</code>) a GPU kontejnery <code className="font-mono text-slate-200">ADM-TEX-KTX2-1</code> / <code className="font-mono text-slate-200">ADM-TEX-DDS-1</code>.
+            Registr {shaderProfileCount} verzovaných shader profilů napříč {shaderIdCount} identifikátory (<code className="font-mono text-sky-300">adm-standard/shaders/registry.json</code>, včetně <code className="font-mono text-slate-200">adm.pbr.metallic_roughness@2.1.0</code>) a GPU kontejnery <code className="font-mono text-slate-200">ADM-TEX-KTX2-1</code> / <code className="font-mono text-slate-200">ADM-TEX-DDS-1</code>.
           </li>
           <li>
             Statistika aktuálního souboru: {modelErrors.length + animErrors.length} chyb ·{' '}

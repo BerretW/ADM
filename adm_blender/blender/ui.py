@@ -1317,6 +1317,54 @@ def _draw_shader_params(layout, p, params):
         draw_names(vb, val)
 
 
+def draw_material_system_animation(layout, mat):
+    from .materials import MATERIAL_SYSTEM_DATA
+
+    if MATERIAL_SYSTEM_DATA not in mat:
+        return
+    header, body = layout.panel("adm_material_system_animation", default_closed=True)
+    header.label(text="Material-System Animation", icon="ANIM")
+    if body is None:
+        return
+    body.label(text="These values drive the preview; key them to export animation.")
+    if not mat.adm.animation_id.strip():
+        body.label(text="Set an Animation ID before creating stable parameter targets", icon="ERROR")
+        body.operator("adm.material_auto_animation_id", icon="FILE_REFRESH")
+        return
+    from . import material_anim
+    try:
+        targets = material_anim.material_system_animation_targets(mat)
+        for target, definition, _authored in targets:
+            entry, definition = material_anim.ensure_material_system_animation_value(mat, target)
+            scope = target["scope"]
+            if scope == "family":
+                owner = "family"
+            elif scope == "layer":
+                owner = "layer:" + target["layerId"]
+            else:
+                owner = "feature:" + target["instanceId"]
+            row = body.row(align=True)
+            row.label(text=f"{owner} · {target['parameterId']}")
+            kind = definition["type"]
+            if kind == "F32":
+                row.prop(entry, "value_f", text="")
+            elif kind in ("VEC2", "VEC3", "VEC4"):
+                for index in range(K.SHADER_NUMERIC_DIMS[kind]):
+                    row.prop(entry, "value_vec", index=index, text="" if index else "")
+            elif kind == "BOOL":
+                row.prop(entry, "value_bool", text="")
+            elif kind == "ENUM":
+                row.prop(entry, "value_enum", text="")
+            key = row.operator("adm.material_key_system_param", text="", icon="KEYFRAME")
+            key.target_json = json.dumps(target, sort_keys=True, separators=(",", ":"))
+        if not targets:
+            body.label(text="No registry-declared animatable parameters for this material.")
+    except (TypeError, ValueError, KeyError, json.JSONDecodeError) as exc:
+        warning = body.row()
+        warning.alert = True
+        warning.label(text=f"Material-system controls unavailable: {exc}", icon="ERROR")
+
+
 def draw_material(lay, context, mat):
     from .materials import scene_shader_registry
     p = mat.adm
@@ -1769,6 +1817,7 @@ def draw_material(lay, context, mat):
             and obj.active_material == mat:
         draw_vertex_colors(controls, context, show_palette_picker=False)
 
+    draw_material_system_animation(lay, mat)
     draw_texture_slots(lay, context, mat)
 
     clip = _active_clip(context)

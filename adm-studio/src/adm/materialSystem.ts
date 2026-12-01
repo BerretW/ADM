@@ -1,0 +1,441 @@
+import { MATERIAL_REGISTRY } from './materialRegistry.generated';
+import type { ValidationIssue } from './types';
+
+type JsonObject = Record<string, unknown>;
+
+interface RegistryParameter {
+  id: string;
+  type: string;
+  default: unknown;
+  values?: readonly unknown[];
+  pattern?: string;
+  minimum?: unknown;
+  maximum?: unknown;
+}
+
+interface RegistryFamily {
+  id: string;
+  version: string;
+  parameters: readonly RegistryParameter[];
+  layerParameters?: readonly RegistryParameter[];
+  layerCounts: { supported: readonly number[] } | null;
+  fallback?: { mode: string; reportCode: string };
+}
+
+interface RegistryModule {
+  id: string;
+  version: string;
+  compatibleFamilies: readonly string[];
+  requires: readonly string[];
+  conflicts: readonly string[];
+  parameters: readonly RegistryParameter[];
+}
+
+const families: readonly RegistryFamily[] = MATERIAL_REGISTRY.families;
+const modules: readonly RegistryModule[] = MATERIAL_REGISTRY.modules;
+const idPatterns = {
+  family: /^adm\.family\.[a-z][a-z0-9_]*$/,
+  module: /^adm\.feature\.[a-z][a-z0-9_]*$/,
+  version: /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.-]+)?$/,
+  stable: /^[a-z][a-z0-9_-]{0,63}$/,
+};
+
+function isObject(value: unknown): value is JsonObject {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function report(
+  issues: ValidationIssue[],
+  code: string,
+  path: string,
+  message: string,
+): void {
+  issues.push({ severity: 'error', code, path, message });
+}
+
+function validateObject(
+  value: unknown,
+  path: string,
+  required: readonly string[],
+  optional: readonly string[],
+  issues: ValidationIssue[],
+): value is JsonObject {
+  if (!isObject(value)) {
+    report(issues, 'MATERIAL_SYSTEM_TYPE', path, 'must be an object');
+    return false;
+  }
+  for (const key of required) {
+    if (!(key in value)) {
+      report(issues, 'MATERIAL_SYSTEM_FIELD', path, `missing required field: ${key}`);
+    }
+  }
+  for (const key in value) {
+    if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
+    if (!required.includes(key) && !optional.includes(key)) {
+      report(issues, 'MATERIAL_SYSTEM_FIELD', `${path}.${key}`, 'unknown field');
+      return false;
+    }
+  }
+  return true;
+}
+
+function components(value: unknown): number[] | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) return [value];
+  if (
+    Array.isArray(value)
+    && value.every((component) => typeof component === 'number' && Number.isFinite(component))
+  ) {
+    return value;
+  }
+  return undefined;
+}
+
+function validateParameterValue(
+  parameter: RegistryParameter,
+  value: unknown,
+  path: string,
+  textureCount: number,
+  issues: ValidationIssue[],
+  textureCoordinates: Set<number>,
+): void {
+  const kind = parameter.type;
+  let valid = false;
+  if (kind === 'F32') {
+    valid = typeof value === 'number' && Number.isFinite(value);
+  } else if (kind === 'U32') {
+    valid = typeof value === 'number'
+      && Number.isInteger(value)
+      && value >= 0
+      && value <= 0xffffffff;
+  } else if (kind === 'BOOL') {
+    valid = typeof value === 'boolean';
+  } else if (kind === 'ENUM') {
+    valid = typeof value === 'string' && parameter.values?.includes(value) === true;
+  } else if (kind === 'STRING') {
+    valid = typeof value === 'string'
+      && (parameter.pattern === undefined
+        || new RegExp(`^(?:${parameter.pattern})$`).test(value));
+  } else if (kind === 'TEXTURE') {
+    if (value === null) {
+      valid = true;
+    } else if (isObject(value)) {
+      const index = value.index;
+      const texCoord = 'texCoord' in value ? value.texCoord : 0;
+      let allowedFields = true;
+      for (const key in value) {
+        if (
+          Object.prototype.hasOwnProperty.call(value, key)
+          && key !== 'index'
+          && key !== 'texCoord'
+        ) {
+          allowedFields = false;
+          break;
+        }
+      }
+      valid = allowedFields
+        && typeof index === 'number'
+        && Number.isInteger(index)
+        && index >= 0
+        && typeof texCoord === 'number'
+        && Number.isInteger(texCoord)
+        && texCoord >= 0
+        && texCoord <= 7;
+      if (valid && typeof index === 'number' && typeof texCoord === 'number') {
+        if (index >= textureCount) {
+          report(
+            issues,
+            'MATERIAL_SYSTEM_TEXTURE_REFERENCE',
+            `${path}.index`,
+            'texture index is outside the material texture array',
+          );
+        }
+        textureCoordinates.add(texCoord);
+      }
+    }
+  } else {
+    const dimensions: Record<string, number> = { VEC2: 2, VEC3: 3, VEC4: 4 };
+    const dimension = dimensions[kind];
+    valid = Array.isArray(value)
+      && value.length === dimension
+      && value.every((component) => typeof component === 'number' && Number.isFinite(component));
+  }
+  if (!valid) {
+    report(issues, 'MATERIAL_SYSTEM_PARAMETER', path, `value does not match type ${kind}`);
+    return;
+  }
+
+  const values = components(value);
+  if (!values) return;
+  const minimum = components(parameter.minimum);
+  const maximum = components(parameter.maximum);
+  if (
+    (minimum && minimum.length !== values.length)
+    || (maximum && maximum.length !== values.length)
+    || (minimum && maximum && minimum.length !== maximum.length)
+  ) {
+    report(issues, 'MATERIAL_SYSTEM_REGISTRY', path, 'parameter range dimensionality is invalid');
+    return;
+  }
+  if (
+    (minimum && maximum && minimum.some((lower, i) => lower > maximum[i]))
+    || (minimum && values.some((value, i) => value < minimum[i]))
+    || (maximum && values.some((value, i) => value > maximum[i]))
+  ) {
+    report(issues, 'MATERIAL_SYSTEM_PARAMETER', path, 'value is outside the registered range');
+  }
+}
+
+function validateParameters(
+  definitions: readonly RegistryParameter[],
+  values: unknown,
+  path: string,
+  textureCount: number,
+  issues: ValidationIssue[],
+  textureCoordinates: Set<number>,
+): void {
+  if (!isObject(values)) {
+    report(issues, 'MATERIAL_SYSTEM_TYPE', path, 'parameters must be an object');
+    return;
+  }
+  const byId = new Map(definitions.map((parameter) => [parameter.id, parameter]));
+  let entries = 0;
+  for (const id in values) {
+    if (!Object.prototype.hasOwnProperty.call(values, id)) continue;
+    if (++entries > definitions.length + 1) {
+      report(issues, 'MATERIAL_SYSTEM_PARAMETER_LIMIT', path, 'parameter count exceeds the registry definition');
+      return;
+    }
+    const value = values[id];
+    const parameter = byId.get(id);
+    if (!parameter) {
+      report(issues, 'MATERIAL_SYSTEM_PARAMETER', `${path}.${id}`, 'unknown parameter');
+      continue;
+    }
+    validateParameterValue(parameter, value, `${path}.${id}`, textureCount, issues, textureCoordinates);
+  }
+}
+
+export interface MaterialSystemValidationOptions {
+  textureCount: number;
+  physicalMaterialIds: ReadonlySet<string>;
+}
+
+export interface MaterialSystemValidationResult {
+  issues: ValidationIssue[];
+  textureCoordinates: number[];
+  requiresExtension: boolean;
+}
+
+export function validateMaterialSystemPayload(
+  payload: unknown,
+  path: string,
+  options: MaterialSystemValidationOptions,
+): MaterialSystemValidationResult {
+  const issues: ValidationIssue[] = [];
+  const textureCoordinates = new Set<number>();
+  const baseResult = (): MaterialSystemValidationResult => ({
+    issues,
+    textureCoordinates: [...textureCoordinates],
+    requiresExtension: false,
+  });
+  if (!validateObject(payload, path, ['version', 'family', 'features', 'vertexBindings'], [], issues)) {
+    return baseResult();
+  }
+  if (payload.version !== '1.0.0') {
+    report(issues, 'MATERIAL_SYSTEM_VERSION', `${path}.version`, 'unsupported payload version');
+  }
+  if (!validateObject(payload.family, `${path}.family`, ['id', 'version', 'parameters'], ['layers'], issues)) {
+    return baseResult();
+  }
+  const familyData = payload.family;
+  if (typeof familyData.id !== 'string' || !idPatterns.family.test(familyData.id)) {
+    report(issues, 'MATERIAL_SYSTEM_TYPE', `${path}.family.id`, 'invalid family ID');
+  }
+  if (typeof familyData.version !== 'string' || !idPatterns.version.test(familyData.version)) {
+    report(issues, 'MATERIAL_SYSTEM_TYPE', `${path}.family.version`, 'invalid family version');
+  }
+  const family = families.find(
+    (item) => item.id === familyData.id && item.version === familyData.version,
+  );
+  if (!family) {
+    report(issues, 'MATERIAL_SYSTEM_FAMILY', `${path}.family`, 'unsupported family identity or version');
+    return baseResult();
+  }
+  validateParameters(
+    family.parameters,
+    familyData.parameters,
+    `${path}.family.parameters`,
+    options.textureCount,
+    issues,
+    textureCoordinates,
+  );
+
+  const layers = familyData.layers === undefined ? [] : familyData.layers;
+  const layerIds = new Set<string>();
+  if (!Array.isArray(layers)) {
+    report(issues, 'MATERIAL_SYSTEM_TYPE', `${path}.family.layers`, 'must be an array');
+  } else {
+    if (family.layerCounts === null && layers.length > 0) {
+      report(issues, 'MATERIAL_SYSTEM_LAYER_COUNT', `${path}.family.layers`, 'family does not support layers');
+    } else if (family.layerCounts && !family.layerCounts.supported.includes(layers.length)) {
+      report(issues, 'MATERIAL_SYSTEM_LAYER_COUNT', `${path}.family.layers`, 'unsupported or unproven layer count');
+    }
+    if (layers.length > 8) {
+      report(issues, 'MATERIAL_SYSTEM_LAYER_LIMIT', `${path}.family.layers`, 'layer count exceeds 8');
+    }
+    layers.slice(0, 8).forEach((layer, index) => {
+      const layerPath = `${path}.family.layers[${index}]`;
+      if (!validateObject(layer, layerPath, ['id', 'parameters'], ['physicalSurfaceId'], issues)) return;
+      if (typeof layer.id !== 'string' || !idPatterns.stable.test(layer.id)) {
+        report(issues, 'MATERIAL_SYSTEM_TYPE', `${layerPath}.id`, 'invalid layer ID');
+      } else if (layerIds.has(layer.id)) {
+        report(issues, 'MATERIAL_SYSTEM_LAYER_ID', `${layerPath}.id`, 'duplicate layer ID');
+      } else {
+        layerIds.add(layer.id);
+      }
+      if (layer.physicalSurfaceId !== undefined && (
+        typeof layer.physicalSurfaceId !== 'string'
+        || !options.physicalMaterialIds.has(layer.physicalSurfaceId)
+      )) {
+        report(
+          issues,
+          'MATERIAL_SYSTEM_PHYSICAL_REFERENCE',
+          `${layerPath}.physicalSurfaceId`,
+          'physical material ID does not exist',
+        );
+      }
+      validateParameters(
+        family.layerParameters ?? [],
+        layer.parameters,
+        `${layerPath}.parameters`,
+        options.textureCount,
+        issues,
+        textureCoordinates,
+      );
+    });
+  }
+
+  const featureData = Array.isArray(payload.features) ? payload.features : [];
+  if (!Array.isArray(payload.features)) {
+    report(issues, 'MATERIAL_SYSTEM_TYPE', `${path}.features`, 'must be an array');
+  }
+  if (featureData.length > 64) {
+    report(issues, 'MATERIAL_SYSTEM_FEATURE_LIMIT', `${path}.features`, 'feature count exceeds 64');
+  }
+  const features = new Map<string, { required: boolean; module: RegistryModule }>();
+  const modulesPresent = new Set<string>();
+  featureData.slice(0, 64).forEach((feature, index) => {
+    const featurePath = `${path}.features[${index}]`;
+    if (!validateObject(feature, featurePath, ['id', 'version', 'instanceId', 'required'], ['parameters'], issues)) {
+      return;
+    }
+    if (typeof feature.id !== 'string' || !idPatterns.module.test(feature.id)) {
+      report(issues, 'MATERIAL_SYSTEM_TYPE', `${featurePath}.id`, 'invalid feature ID');
+    }
+    if (typeof feature.version !== 'string' || !idPatterns.version.test(feature.version)) {
+      report(issues, 'MATERIAL_SYSTEM_TYPE', `${featurePath}.version`, 'invalid feature version');
+    }
+    if (typeof feature.instanceId !== 'string' || !idPatterns.stable.test(feature.instanceId)) {
+      report(issues, 'MATERIAL_SYSTEM_TYPE', `${featurePath}.instanceId`, 'invalid instance ID');
+    } else if (features.has(feature.instanceId)) {
+      report(issues, 'MATERIAL_SYSTEM_FEATURE_ID', `${featurePath}.instanceId`, 'duplicate instance ID');
+    }
+    if (typeof feature.required !== 'boolean') {
+      report(issues, 'MATERIAL_SYSTEM_TYPE', `${featurePath}.required`, 'must be a boolean');
+    }
+    const module = modules.find((item) => item.id === feature.id && item.version === feature.version);
+    if (!module) {
+      report(issues, 'MATERIAL_SYSTEM_FEATURE', featurePath, 'unsupported feature identity or version');
+      return;
+    }
+    if (!module.compatibleFamilies.includes(family.id)) {
+      report(issues, 'MATERIAL_SYSTEM_COMPATIBILITY', featurePath, 'feature is incompatible with family');
+    }
+    validateParameters(
+      module.parameters,
+      feature.parameters === undefined ? {} : feature.parameters,
+      `${featurePath}.parameters`,
+      options.textureCount,
+      issues,
+      textureCoordinates,
+    );
+    if (typeof feature.instanceId === 'string') {
+      features.set(feature.instanceId, { required: feature.required === true, module });
+    }
+    modulesPresent.add(module.id);
+  });
+  for (const { required, module } of features.values()) {
+    if (required && module.requires.some((id) => !modulesPresent.has(id))) {
+      report(issues, 'MATERIAL_SYSTEM_DEPENDENCY', `${path}.features`, 'required feature dependency is missing');
+    }
+    if (module.conflicts.some((id) => modulesPresent.has(id))) {
+      report(issues, 'MATERIAL_SYSTEM_CONFLICT', `${path}.features`, 'conflicting features are present together');
+    }
+  }
+
+  const allBindings = Array.isArray(payload.vertexBindings) ? payload.vertexBindings : [];
+  if (!Array.isArray(payload.vertexBindings)) {
+    report(issues, 'MATERIAL_SYSTEM_TYPE', `${path}.vertexBindings`, 'must be an array');
+  }
+  if (allBindings.length > 8) {
+    report(issues, 'MATERIAL_SYSTEM_BINDING_LIMIT', `${path}.vertexBindings`, 'binding count exceeds 8');
+  }
+  const bindings = allBindings.slice(0, 8);
+  const occupied = new Set<string>();
+  bindings.forEach((binding, index) => {
+    const bindingPath = `${path}.vertexBindings[${index}]`;
+    if (!validateObject(binding, bindingPath, ['attribute', 'channel', 'semantic'], [
+      'layerId', 'featureInstanceId', 'parameterId',
+    ], issues)) return;
+    if (!['COLOR_0', 'COLOR_1'].includes(String(binding.attribute))) {
+      report(issues, 'MATERIAL_SYSTEM_BINDING', `${bindingPath}.attribute`, 'must be COLOR_0 or COLOR_1');
+    }
+    if (!['R', 'G', 'B', 'A'].includes(String(binding.channel))) {
+      report(issues, 'MATERIAL_SYSTEM_BINDING', `${bindingPath}.channel`, 'must be R, G, B, or A');
+    }
+    const semantics = ['LAYER_WEIGHT', 'TINT', 'NORMAL_STRENGTH', 'CLEARCOAT', 'EMISSION', 'WETNESS', 'EFFECT_MASK'];
+    if (typeof binding.semantic !== 'string' || !semantics.includes(binding.semantic)) {
+      report(issues, 'MATERIAL_SYSTEM_BINDING', `${bindingPath}.semantic`, 'unsupported binding semantic');
+      return;
+    }
+    const channel = `${String(binding.attribute)}:${String(binding.channel)}`;
+    if (occupied.has(channel)) {
+      report(issues, 'MATERIAL_SYSTEM_BINDING', bindingPath, 'duplicate vertex attribute/channel binding');
+    }
+    occupied.add(channel);
+    if (binding.semantic === 'LAYER_WEIGHT') {
+      if (typeof binding.layerId !== 'string' || !layerIds.has(binding.layerId)) {
+        report(issues, 'MATERIAL_SYSTEM_BINDING_REFERENCE', `${bindingPath}.layerId`, 'binding targets a missing layer');
+      }
+      if (binding.featureInstanceId !== undefined || binding.parameterId !== undefined) {
+        report(issues, 'MATERIAL_SYSTEM_BINDING', bindingPath, 'layer-weight binding has invalid target fields');
+      }
+      if (!modulesPresent.has('adm.feature.vertex_masks')) {
+        report(issues, 'MATERIAL_SYSTEM_BINDING_REFERENCE', bindingPath, 'layer-weight binding requires vertex_masks');
+      }
+    } else if (binding.semantic === 'EFFECT_MASK') {
+      const target = typeof binding.featureInstanceId === 'string'
+        ? features.get(binding.featureInstanceId)
+        : undefined;
+      const parameterExists = target?.module.parameters.some((parameter) => parameter.id === binding.parameterId);
+      if (!target || !parameterExists || binding.layerId !== undefined) {
+        report(issues, 'MATERIAL_SYSTEM_BINDING_REFERENCE', bindingPath, 'effect-mask binding target is invalid');
+      }
+    } else if (
+      binding.layerId !== undefined
+      || binding.featureInstanceId !== undefined
+      || binding.parameterId !== undefined
+    ) {
+      report(issues, 'MATERIAL_SYSTEM_BINDING', bindingPath, 'binding semantic does not accept target fields');
+    }
+  });
+
+  const fallbackMode = family.fallback?.mode;
+  const requiresExtension = !['CORE_PBR', 'NEUTRAL'].includes(fallbackMode ?? '')
+    || [...features.values()].some((feature) => feature.required);
+  return {
+    issues,
+    textureCoordinates: [...textureCoordinates],
+    requiresExtension,
+  };
+}

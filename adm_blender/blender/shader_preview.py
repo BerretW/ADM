@@ -17,9 +17,13 @@ import json
 import bpy
 
 from ..core import constants as K
+from ..core.material_system import (
+    MaterialSystemError, resolve_features, resolve_material_payload,
+)
 from .materials import (
     MATERIAL_CONTROL_MAP_DATA, MATERIAL_CONTROL_MAP_SAMPLER, MATERIAL_MACRO_COLOR_SAMPLER,
-    MATERIAL_MACRO_NORMAL_SAMPLER, PREVIEW_PREFIX, UV_NAMES, _from, material_output,
+    MATERIAL_MACRO_NORMAL_SAMPLER, PREVIEW_PREFIX, UV_NAMES, _from,
+    apply_alpha_mode_to_material, material_output, MATERIAL_SYSTEM_DATA,
     normal_map_node, principled_of, slot_texture_node,
 )
 
@@ -226,7 +230,9 @@ class _Graph:
                             slot.material == self.mat for slot in candidate.material_slots)), None)
         if obj is not None and len(obj.data.uv_layers) > tex_coord:
             return obj.data.uv_layers[tex_coord].name
-        return UV_NAMES[tex_coord]
+        if tex_coord < len(UV_NAMES):
+            return UV_NAMES[tex_coord]
+        return f"UVMap_{tex_coord}"
 
     def scale_uv(self, factor_socket):
         self.uv_xform = lambda uv: self.vmath("MULTIPLY", uv, factor_socket)
@@ -1891,6 +1897,770 @@ def apply_displacement(mat, out):
     if mat is None or mat.node_tree is None or out is None or not displacement_preview_active(mat):
         return None
     return _wire_displacement(_Graph(mat), out)
+
+
+def _material_system_report(mat, messages):
+    key = "_adm_material_system_preview_diagnostic"
+    if messages:
+        mat[key] = "; ".join(messages)
+    elif key in mat:
+        del mat[key]
+
+
+def _layered_material_system_preview(g, payload, resolution):
+    layers = payload["family"].get("layers", [])
+    if not layers:
+        _material_system_report(g.mat, ["Layered Surface has no active layers"])
+        return None
+
+    messages = []
+    texture_records = {
+        item.parameter_path: item for item in g.mat.adm.material_system_textures
+    }
+    texture_cache = {}
+
+    def material_texture(path):
+        if path in texture_cache:
+            return texture_cache[path]
+        record = texture_records.get(path)
+        if record is None:
+            messages.append("texture mapping is missing: " + path)
+            texture_cache[path] = None
+            return None
+        if record.image is None:
+            messages.append("texture image is unavailable: " + path)
+            texture_cache[path] = None
+            return None
+        try:
+            sampler = json.loads(record.sampler_json) if record.sampler_json else {}
+        except (TypeError, ValueError):
+            messages.append("invalid texture sampler: " + path)
+            sampler = {}
+        if not isinstance(sampler, dict):
+            messages.append("invalid texture sampler: " + path)
+            sampler = {}
+        if sampler.get("minFilter", "LINEAR") != sampler.get("magFilter", "LINEAR"):
+            messages.append("min/mag filters use one Blender interpolation mode: " + path)
+        if sampler.get("wrapS", "REPEAT") != sampler.get("wrapT", "REPEAT"):
+            messages.append("texture uses one wrap mode for both axes: " + path)
+        if sampler.get("extensions"):
+            messages.append("sampler extensions are not previewed: " + path)
+        texture = g.new("ShaderNodeTexImage", "Material System " + path)
+        texture.image = record.image
+        texture.interpolation = (
+            "Closest" if sampler.get("magFilter") == "NEAREST" else "Linear"
+        )
+        texture.extension = {
+            "CLAMP_TO_EDGE": "EXTEND",
+            "MIRRORED_REPEAT": "MIRROR",
+        }.get(sampler.get("wrapS", "REPEAT"), "REPEAT")
+        g.link(g.uv(record.tex_coord), texture.inputs["Vector"])
+        texture_cache[path] = texture
+        return texture
+
+    def layer_texture(index, parameter_id):
+        path = "family.layers[%d].parameters.%s" % (index, parameter_id)
+        return material_texture(path)
+
+    def multiply_color(factor, texture):
+        separate = g.new("ShaderNodeSeparateColor", "Layer Texture RGB")
+        g.link(texture.outputs["Color"], separate.inputs[0])
+        combined = g.new("ShaderNodeCombineColor", "Layer Texture Factor", mode="RGB")
+        for component, channel in enumerate(("Red", "Green", "Blue")):
+            g.link(
+                g.math("MULTIPLY", factor[component], separate.outputs[channel]),
+                combined.inputs[channel],
+            )
+        return combined.outputs["Color"]
+
+    def multiply_scalar(factor, texture, label):
+        separate = g.new("ShaderNodeSeparateColor", label + " Channel")
+        g.link(texture.outputs["Color"], separate.inputs[0])
+        return g.math("MULTIPLY", factor, separate.outputs["Red"])
+
+    supported_layer_features = [
+        feature for feature in resolution["features"]
+        if feature["id"] == "adm.feature.vertex_masks"
+    ]
+    feature_fallbacks = [
+        item["featureId"] + " (" + item["reason"] + ")"
+        for item in resolution["fallbacks"]
+    ]
+    if feature_fallbacks:
+        messages.append("optional features omitted: " + ", ".join(feature_fallbacks))
+    if resolution["resourceFallbacks"]:
+        messages.append("runtime resource fallbacks applied")
+
+    bindings = payload["vertexBindings"]
+    layer_weights = {}
+    for binding in bindings:
+        if binding["semantic"] != "LAYER_WEIGHT":
+            messages.append("unsupported vertex semantic omitted: " + binding["semantic"])
+            continue
+        layer_id = binding["layerId"]
+        if layer_id in layer_weights:
+            _material_system_report(g.mat, ["layer has multiple vertex weight bindings"])
+            return None
+        layer_weights[layer_id] = (
+            binding["attribute"], {"R": 0, "G": 1, "B": 2, "A": 3}[binding["channel"]]
+        )
+
+    weight_feature = supported_layer_features[0] if supported_layer_features else None
+    if len(supported_layer_features) > 1:
+        messages.append("only the first vertex_masks instance is previewed")
+
+    vertex_values = {}
+    for attribute, _channel in layer_weights.values():
+        if attribute not in vertex_values:
+            vertex_values[attribute] = _vertex_color(g, attribute)
+    raw_weights = []
+    for layer in layers:
+        source = layer_weights.get(layer["id"])
+        raw_weights.append(
+            vertex_values[source[0]][source[1]] if source is not None else 0.0
+        )
+    weight_parameters = weight_feature["parameters"] if weight_feature else {}
+    mode = weight_parameters.get("weight_mode", "VERTEX_ONLY")
+    normalization = weight_parameters.get("normalization", "NORMALIZE_SUM")
+    zero_sum_behavior = weight_parameters.get(
+        "zero_sum_behavior", "FIRST_STABLE_LAYER"
+    )
+
+    def normalize_weights(weights):
+        bounded = []
+        for weight in weights:
+            weight = g.math("MAXIMUM", weight, 0.0)
+            if normalization == "CLAMP":
+                weight = g.math("MINIMUM", weight, 1.0)
+            bounded.append(weight)
+        total = bounded[0]
+        for weight in bounded[1:]:
+            total = g.math("ADD", total, weight)
+        empty = g.math("LESS_THAN", total, 1e-8)
+        safe_total = g.math("MAXIMUM", total, 1e-8)
+        non_empty = g.math("SUBTRACT", 1.0, empty)
+        fallback = (
+            g.math("DIVIDE", empty, len(bounded))
+            if zero_sum_behavior == "UNWEIGHTED"
+            else empty
+        )
+        return [
+            g.math(
+                "ADD",
+                g.math("MULTIPLY", g.math("DIVIDE", weight, safe_total), non_empty),
+                fallback if index == 0 or zero_sum_behavior == "UNWEIGHTED" else 0.0,
+            )
+            for index, weight in enumerate(bounded)
+        ]
+
+    normalized_weights = normalize_weights(raw_weights)
+    texture_sample = None
+    texture_ref = weight_parameters.get("weight_texture")
+    if mode != "VERTEX_ONLY":
+        if texture_ref is None:
+            messages.append(
+                "vertex_masks mode %s has no weight_texture; vertex weights are used" % mode
+            )
+        else:
+            feature_index = next(
+                index for index, item in enumerate(payload["features"])
+                if item["instanceId"] == weight_feature["instanceId"]
+            )
+            path = "features[%d].parameters.weight_texture" % feature_index
+            texture_sample = material_texture(path)
+            if texture_sample is not None:
+                separate = g.new("ShaderNodeSeparateColor", "Layer Weight Texture Channels")
+                g.link(texture_sample.outputs["Color"], separate.inputs[0])
+                texture_channels = [
+                    separate.outputs["Red"],
+                    separate.outputs["Green"],
+                    separate.outputs["Blue"],
+                    texture_sample.outputs["Alpha"],
+                ]
+                if mode == "TEXTURE_RGB_IMPLICIT":
+                    implicit = g.math(
+                        "SUBTRACT",
+                        1.0,
+                        g.math(
+                            "ADD",
+                            g.math(
+                                "ADD",
+                                texture_channels[0],
+                                texture_channels[1],
+                            ),
+                            texture_channels[2],
+                        ),
+                    )
+                    texture_channels[3] = g.math("MAXIMUM", implicit, 0.0)
+                normalized_texture = normalize_weights(
+                    texture_channels[:len(layers)]
+                )
+                strength = weight_parameters.get("strength", 1.0)
+                if mode in ("TEXTURE_RGBA", "TEXTURE_RGB_IMPLICIT"):
+                    combined = [
+                        g.math(
+                            "ADD",
+                            g.math("MULTIPLY", base, 1.0 - strength),
+                            g.math("MULTIPLY", control, strength),
+                        )
+                        for base, control in zip(normalized_weights, normalized_texture)
+                    ]
+                elif mode == "VERTEX_MULTIPLY":
+                    multiplied = normalize_weights(
+                        [
+                            g.math("MULTIPLY", base, control)
+                            for base, control in zip(
+                                normalized_weights, normalized_texture
+                            )
+                        ]
+                    )
+                    combined = [
+                        g.math(
+                            "ADD",
+                            g.math("MULTIPLY", base, 1.0 - strength),
+                            g.math("MULTIPLY", product, strength),
+                        )
+                        for base, product in zip(normalized_weights, multiplied)
+                    ]
+                elif mode == "VERTEX_OVERRIDE":
+                    override_mask = weight_parameters.get(
+                        "override_mask", [1.0, 1.0, 1.0, 1.0]
+                    )
+                    combined = [
+                        g.math(
+                            "ADD",
+                            g.math(
+                                "MULTIPLY",
+                                base,
+                                1.0 - strength * override_mask[index],
+                            ),
+                            g.math(
+                                "MULTIPLY",
+                                control,
+                                strength * override_mask[index],
+                            ),
+                        )
+                        for index, (base, control) in enumerate(
+                            zip(normalized_weights, normalized_texture)
+                        )
+                    ]
+                else:
+                    combined = [
+                        g.math(
+                            "MULTIPLY",
+                            base,
+                            g.math(
+                                "ADD",
+                                1.0 - strength,
+                                g.math(
+                                    "MULTIPLY",
+                                    strength * len(layers),
+                                    control,
+                                ),
+                            ),
+                        )
+                        for base, control in zip(
+                            normalized_weights, normalized_texture
+                        )
+                    ]
+                normalized_weights = normalize_weights(combined)
+
+    height_feature = next(
+        (item for item in resolution["features"]
+         if item["id"] == "adm.feature.height_blending"),
+        None,
+    )
+    height_enabled = bool(
+        height_feature and height_feature["parameters"].get("enabled", False)
+    )
+    has_authored_height = any(
+        layer["parameters"].get("height_texture") is not None
+        for layer in layers
+    )
+    height_textures = []
+    height_samples = []
+    for index, layer in enumerate(layers):
+        has_height = layer["parameters"].get("height_texture") is not None
+        texture = (
+            layer_texture(index, "height_texture")
+            if has_height and height_enabled else None
+        )
+        if texture is not None:
+            separate = g.new("ShaderNodeSeparateColor", "Layer Height Channel")
+            g.link(texture.outputs["Color"], separate.inputs[0])
+            height_samples.append(separate.outputs["Red"])
+            height_textures.append(True)
+        else:
+            height_samples.append(0.5)
+            height_textures.append(False)
+    if height_enabled and any(height_textures):
+        parameters = height_feature["parameters"]
+        transition = parameters.get("transition", 0.2)
+        strength = parameters.get("strength", 1.0)
+        active_heights = [
+            g.mix(
+                "FLOAT",
+                -1.0,
+                height,
+                g.math("GREATER_THAN", weight, 0.0),
+            )
+            for weight, height in zip(normalized_weights, height_samples)
+        ]
+        highest = active_heights[0]
+        for height in active_heights[1:]:
+            highest = g.math("MAXIMUM", highest, height)
+        height_weights = []
+        for weight, height in zip(normalized_weights, height_samples):
+            height_delta = g.math(
+                "DIVIDE",
+                g.math("SUBTRACT", height, highest),
+                transition,
+            )
+            height_delta = g.math(
+                "MINIMUM",
+                g.math("MAXIMUM", height_delta, -80.0),
+                0.0,
+            )
+            height_weights.append(
+                g.math("MULTIPLY", weight, g.math("EXPONENT", height_delta))
+            )
+        total_height_weight = height_weights[0]
+        for weight in height_weights[1:]:
+            total_height_weight = g.math("ADD", total_height_weight, weight)
+        height_weights = [
+            g.mix(
+                "FLOAT",
+                base,
+                g.math("DIVIDE", weight, g.math("MAXIMUM", total_height_weight, 1e-8)),
+                strength,
+            )
+            for base, weight in zip(normalized_weights, height_weights)
+        ]
+        normalized_weights = normalize_weights(height_weights)
+    elif has_authored_height and not height_enabled:
+        messages.append(
+            "layer height textures are not used unless height_blending is enabled"
+        )
+    elif height_enabled:
+        messages.append(
+            "height_blending is enabled without available layer height textures; "
+            "normalized vertex weights are used"
+        )
+
+    def weighted_value(property_id, socket_kind, component=None, texture_id=None):
+        values = []
+        for index, layer in enumerate(layers):
+            value = layer["parameters"][property_id]
+            if component is not None:
+                value = value[component]
+            if texture_id is not None and layer["parameters"].get(texture_id) is not None:
+                texture = layer_texture(index, texture_id)
+                if texture is not None:
+                    if socket_kind == "RGBA" and texture_id in (
+                            "base_color_texture", "emissive_texture"):
+                        value = multiply_color(value, texture)
+                    elif (socket_kind == "FLOAT" and property_id == "base_color_factor"
+                          and texture_id == "base_color_texture"):
+                        value = g.math("MULTIPLY", value, texture.outputs["Alpha"])
+                    else:
+                        value = multiply_scalar(value, texture, "Layer " + texture_id)
+            values.append(value)
+        current = values[0]
+        cumulative = normalized_weights[0]
+        for value, weight in zip(values[1:], normalized_weights[1:]):
+            combined = g.math("ADD", cumulative, weight)
+            factor = g.math("DIVIDE", weight, g.math("MAXIMUM", combined, 1e-8))
+            current = g.mix(socket_kind, current, value, factor)
+            cumulative = combined
+        if len(values) == 1:
+            current = g.mix(socket_kind, current, current, 0.0)
+        return current
+
+    bsdf = g.bsdf()
+    normal_sum = None
+    for index, layer in enumerate(layers):
+        normal = g.shading_normal(bsdf)
+        if layer["parameters"].get("normal_texture") is not None:
+            texture = layer_texture(index, "normal_texture")
+            if texture is not None:
+                path = "family.layers[%d].parameters.normal_texture" % index
+                record = texture_records[path]
+                normal_map = g.new(
+                    "ShaderNodeNormalMap",
+                    "Layer %s Normal" % layer["id"],
+                    uv_map=g.uv_map_name(record.tex_coord),
+                )
+                normal_map.inputs["Strength"].default_value = layer["parameters"][
+                    "normal_strength"
+                ]
+                g.link(texture.outputs["Color"], normal_map.inputs["Color"])
+                normal = normal_map.outputs["Normal"]
+        weighted_normal = g.vmath("SCALE", normal)
+        g.link(
+            normalized_weights[index],
+            weighted_normal.node.inputs["Scale"],
+        )
+        normal_sum = (
+            weighted_normal
+            if normal_sum is None
+            else g.vmath("ADD", normal_sum, weighted_normal)
+        )
+    if normal_sum is not None:
+        g.link(g.vmath("NORMALIZE", normal_sum), bsdf.inputs["Normal"])
+
+    base_color = weighted_value(
+        "base_color_factor", "RGBA", texture_id="base_color_texture")
+    layer_ao = []
+    has_layer_ao = False
+    for index, layer in enumerate(layers):
+        if layer["parameters"].get("occlusion_texture") is not None:
+            texture = layer_texture(index, "occlusion_texture")
+        else:
+            texture = None
+        if texture is not None:
+            separate = g.new("ShaderNodeSeparateColor", "Layer Occlusion Channel")
+            g.link(texture.outputs["Color"], separate.inputs[0])
+            ao = separate.outputs["Red"]
+            has_layer_ao = True
+        else:
+            ao = 1.0
+        layer_ao.append(g.math("MULTIPLY", normalized_weights[index], ao))
+    if has_layer_ao:
+        ao_total = layer_ao[0]
+        for layer_value in layer_ao[1:]:
+            ao_total = g.math("ADD", ao_total, layer_value)
+        ao_color = g.combine((ao_total, ao_total, ao_total))
+        base_color = g.vmath("MULTIPLY", base_color, ao_color)
+        messages.append(
+            "layer occlusion is approximated by multiplying base color; "
+            "indirect-only ambient occlusion is unavailable"
+        )
+    g.link(base_color, bsdf.inputs["Base Color"])
+    g.link(weighted_value(
+        "base_color_factor", "FLOAT", 3, "base_color_texture"), bsdf.inputs["Alpha"])
+    g.link(weighted_value(
+        "metallic_factor", "FLOAT", texture_id="metallic_texture"), bsdf.inputs["Metallic"])
+    g.link(weighted_value(
+        "roughness_factor", "FLOAT", texture_id="roughness_texture"), bsdf.inputs["Roughness"])
+    g.link(weighted_value(
+        "emissive_factor", "RGBA", texture_id="emissive_texture"), bsdf.inputs["Emission Color"])
+    g.link(1.0, bsdf.inputs["Emission Strength"])
+    _material_system_report(g.mat, messages)
+    return g.output(bsdf)
+
+
+def _specialized_material_system_preview(g, payload, family_id, resolution):
+    family = payload["family"]
+    parameters = family["parameters"]
+    messages = [
+        item["featureId"] + " (" + item["reason"] + ")"
+        for item in resolution["fallbacks"]
+    ]
+    if messages:
+        messages = ["optional features omitted: " + ", ".join(messages)]
+    if resolution["resourceFallbacks"]:
+        messages.append("runtime resource fallbacks applied")
+
+    bsdf = g.bsdf()
+
+    def set_input(name, value):
+        socket = bsdf.inputs.get(name)
+        if socket is None:
+            messages.append("Principled BSDF input is unavailable: " + name)
+            return
+        for link in list(socket.links):
+            g.nt.links.remove(link)
+        if isinstance(value, (int, float)):
+            value_node = g.new("ShaderNodeValue", "Family " + name)
+            value_node.outputs[0].default_value = float(value)
+            value = value_node.outputs[0]
+        g.link(value, socket)
+
+    if family_id == "adm.family.transmission":
+        set_input("Base Color", parameters["surface_tint"])
+        set_input("IOR", parameters["ior"])
+        set_input("Transmission Weight", parameters["transmission"])
+        messages.append(
+            "Transmission is approximated by Principled surface transmission; "
+            "mode, thickness, and volumetric absorption are not rendered"
+        )
+    elif family_id == "adm.family.organic":
+        set_input("Base Color", parameters["subsurface_color"])
+        set_input("Subsurface Weight", parameters["scattering_strength"])
+        set_input("Subsurface Scale", parameters["thickness_scale_m"])
+        messages.append(
+            "Organic scattering is approximated by Principled subsurface; "
+            "calibrated profile and lighting behavior are not rendered"
+        )
+    elif family_id == "adm.family.fiber":
+        set_input("Base Color", parameters["fiber_tint"])
+        set_input("Roughness", parameters["fiber_roughness"])
+        set_input("Anisotropic", parameters["anisotropy_strength"])
+        messages.append(
+            "Fiber shading is approximated by Principled anisotropy; "
+            "directional fiber lobes are not rendered"
+        )
+    elif family_id == "adm.family.water":
+        set_input("Base Color", parameters["water_tint"])
+        set_input("Roughness", parameters["surface_roughness"])
+        set_input("Transmission Weight", 1.0)
+        messages.append(
+            "Water is approximated by Principled transmission; depth absorption, "
+            "waves, foam, and flow are not rendered"
+        )
+    elif family_id == "adm.family.interactive_surface":
+        if parameters["enabled"] and parameters["shading_mode"] == "UNLIT":
+            base_color = bsdf.inputs["Base Color"]
+            color = (
+                base_color.links[0].from_socket
+                if base_color.is_linked else base_color.default_value
+            )
+            emission = g.new("ShaderNodeEmission", "Interactive Surface")
+            g.link(color, emission.inputs["Color"])
+            g.link(
+                parameters["brightness"] * parameters["emission_strength"],
+                emission.inputs["Strength"],
+            )
+            out = g.new("ShaderNodeOutputMaterial", "Interactive Surface Output")
+            g.link(emission.outputs["Emission"], out.inputs["Surface"])
+            out.is_active_output = True
+            messages.append(
+                "Interactive Surface uses the static PBR color; runtime display content "
+                "is unavailable"
+            )
+            _material_system_report(g.mat, messages)
+            return out
+        messages.append(
+            "Interactive Surface uses the static PBR fallback; runtime display content "
+            "is unavailable"
+        )
+    _material_system_report(g.mat, messages)
+    return g.output(bsdf)
+
+
+def _material_system_feature_texture(g, payload, feature, parameter_id, messages, label):
+    texture_ref = feature["parameters"].get(parameter_id)
+    if texture_ref is None:
+        return None
+
+    feature_index = next(
+        (
+            index for index, item in enumerate(payload["features"])
+            if item["instanceId"] == feature["instanceId"]
+        ),
+        None,
+    )
+    path = (
+        "features[%d].parameters.%s" % (feature_index, parameter_id)
+        if feature_index is not None else None
+    )
+    record = next(
+        (
+            item for item in g.mat.adm.material_system_textures
+            if item.parameter_path == path
+        ),
+        None,
+    )
+    if record is None or record.image is None:
+        messages.append(label + " texture is unavailable")
+        return None
+
+    try:
+        sampler = json.loads(record.sampler_json) if record.sampler_json else {}
+    except (TypeError, ValueError):
+        sampler = {}
+        messages.append("invalid " + label + " texture sampler")
+    if not isinstance(sampler, dict):
+        sampler = {}
+        messages.append("invalid " + label + " texture sampler")
+    if sampler.get("minFilter", "LINEAR") != sampler.get("magFilter", "LINEAR"):
+        messages.append(label + " texture uses one Blender interpolation mode")
+    if sampler.get("wrapS", "REPEAT") != sampler.get("wrapT", "REPEAT"):
+        messages.append(label + " texture uses one wrap mode for both axes")
+    if sampler.get("extensions"):
+        messages.append(label + " sampler extensions are not previewed")
+
+    texture = g.new("ShaderNodeTexImage", "Material System " + label.title())
+    texture.image = record.image
+    texture.interpolation = (
+        "Closest" if sampler.get("magFilter") == "NEAREST" else "Linear"
+    )
+    texture.extension = {
+        "CLAMP_TO_EDGE": "EXTEND",
+        "MIRRORED_REPEAT": "MIRROR",
+    }.get(sampler.get("wrapS", "REPEAT"), "REPEAT")
+    g.link(g.uv(record.tex_coord), texture.inputs["Vector"])
+    return texture
+
+
+def _standard_material_system_preview(g, payload, resolution):
+    messages = []
+    features = resolution["features"]
+    alpha_feature = next(
+        (item for item in features if item["id"] == "adm.feature.alpha_modes"),
+        None,
+    )
+    emission_feature = next(
+        (item for item in features if item["id"] == "adm.feature.emission"),
+        None,
+    )
+    sheen_feature = next(
+        (item for item in features if item["id"] == "adm.feature.sheen"),
+        None,
+    )
+    clearcoat_feature = next(
+        (item for item in features if item["id"] == "adm.feature.clearcoat"),
+        None,
+    )
+    unsupported_features = [
+        item["id"] for item in features
+        if item["id"] not in {
+            "adm.feature.alpha_modes",
+            "adm.feature.clearcoat",
+            "adm.feature.emission",
+            "adm.feature.sheen",
+        }
+    ]
+    unsupported_fallbacks = [
+        item["featureId"] for item in resolution["fallbacks"]
+    ]
+    if unsupported_features:
+        messages.append(
+            "Standard PBR feature preview is incomplete: "
+            + ", ".join(unsupported_features)
+        )
+    if unsupported_fallbacks:
+        messages.append("optional features omitted: " + ", ".join(unsupported_fallbacks))
+    if resolution["resourceFallbacks"]:
+        messages.append("runtime resource fallbacks applied")
+
+    bsdf = g.bsdf()
+    if clearcoat_feature is not None:
+        parameters = clearcoat_feature["parameters"]
+        coat_weight = bsdf.inputs.get("Coat Weight")
+        coat_roughness = bsdf.inputs.get("Coat Roughness")
+        if coat_weight is None or coat_roughness is None:
+            messages.append("Principled BSDF clearcoat inputs are unavailable")
+        else:
+            g.link(parameters["factor"], coat_weight)
+            g.link(parameters["roughness"], coat_roughness)
+
+            normal_texture = _material_system_feature_texture(
+                g, payload, clearcoat_feature, "normal_texture", messages,
+                "clearcoat normal",
+            )
+            coat_normal = bsdf.inputs.get("Coat Normal")
+            if normal_texture is not None and coat_normal is None:
+                messages.append("Principled BSDF clearcoat normal input is unavailable")
+            elif normal_texture is not None:
+                normal = g.new("ShaderNodeNormalMap", "Material System Clearcoat Normal")
+                g.link(normal_texture.outputs["Color"], normal.inputs["Color"])
+                g.link(normal.outputs["Normal"], coat_normal)
+
+    if sheen_feature is not None:
+        parameters = sheen_feature["parameters"]
+        sheen_weight = bsdf.inputs.get("Sheen Weight")
+        sheen_tint = bsdf.inputs.get("Sheen Tint")
+        if sheen_weight is None or sheen_tint is None:
+            messages.append("Principled BSDF sheen inputs are unavailable")
+        else:
+            for socket in (sheen_weight, sheen_tint):
+                for link in list(socket.links):
+                    g.nt.links.remove(link)
+            g.link(parameters["strength"], sheen_weight)
+            g.link(parameters["tint"], sheen_tint)
+
+    if emission_feature is not None:
+        parameters = emission_feature["parameters"]
+        emission_color = bsdf.inputs.get("Emission Color")
+        emission_strength = bsdf.inputs.get("Emission Strength")
+        if emission_color is None or emission_strength is None:
+            messages.append("Principled BSDF emission inputs are unavailable")
+        else:
+            texture = _material_system_feature_texture(
+                g, payload, emission_feature, "texture", messages,
+                "emission",
+            )
+            color = parameters["factor"]
+            if texture is not None:
+                color = g.vmath("MULTIPLY", color, texture.outputs["Color"])
+            for socket in (emission_color, emission_strength):
+                for link in list(socket.links):
+                    g.nt.links.remove(link)
+            g.link(color, emission_color)
+            g.link(1.0, emission_strength)
+
+    if alpha_feature is not None:
+        parameters = alpha_feature["parameters"]
+        mode = parameters["mode"]
+        apply_alpha_mode_to_material(g.mat, mode)
+        if mode == "OPAQUE":
+            for link in list(bsdf.inputs["Alpha"].links):
+                g.nt.links.remove(link)
+            g.link(1.0, bsdf.inputs["Alpha"])
+        elif mode == "MASK":
+            alpha = _from(bsdf.inputs["Alpha"])
+            if alpha is None:
+                alpha = bsdf.inputs["Alpha"].default_value
+            above_cutoff = g.math("GREATER_THAN", alpha, parameters["cutoff"])
+            # Preserve the inclusive cutoff when the node graph rounds socket values.
+            at_cutoff = g.math("COMPARE", alpha, parameters["cutoff"], 1e-6)
+            g.link(
+                g.math("MAXIMUM", above_cutoff, at_cutoff),
+                bsdf.inputs["Alpha"],
+            )
+    _material_system_report(g.mat, messages)
+    return g.output(bsdf)
+
+
+def build_material_system_preview(mat):
+    """Build supported ADM_material_system_v1 previews and report omitted effects."""
+    try:
+        raw = json.loads(mat[MATERIAL_SYSTEM_DATA])
+        from .material_anim import material_system_animation_payload
+        payload = material_system_animation_payload(mat, raw)
+        supported_modules = {"adm.feature.vertex_masks": "1.0.0"}
+        if payload["family"]["id"] == "adm.family.layered_surface":
+            supported_modules["adm.feature.height_blending"] = "1.0.0"
+        if payload["family"]["id"] == "adm.family.standard_pbr":
+            supported_modules["adm.feature.alpha_modes"] = "1.0.0"
+            supported_modules["adm.feature.clearcoat"] = "1.0.0"
+            supported_modules["adm.feature.emission"] = "1.0.0"
+            supported_modules["adm.feature.sheen"] = "1.0.0"
+        resolution = resolve_features(payload, supported_modules)
+    except (KeyError, TypeError, ValueError, MaterialSystemError) as exc:
+        _material_system_report(mat, ["invalid material-system preview data: " + str(exc)])
+        return None
+
+    family = next(
+        item for item in K.MATERIAL_REGISTRY["families"]
+        if item["id"] == payload["family"]["id"]
+    )
+    if family["id"] == "adm.family.standard_pbr":
+        if payload["vertexBindings"]:
+            _material_system_report(
+                mat, ["Standard PBR vertex-binding preview is not implemented"]
+            )
+            return None
+        return _standard_material_system_preview(_Graph(mat), payload, resolution)
+    if family["id"] in {
+        "adm.family.transmission",
+        "adm.family.organic",
+        "adm.family.fiber",
+        "adm.family.water",
+        "adm.family.interactive_surface",
+    }:
+        return _specialized_material_system_preview(
+            _Graph(mat), payload, family["id"], resolution
+        )
+    if family["id"] != "adm.family.layered_surface":
+        _material_system_report(
+            mat, ["family preview is not implemented for " + family["id"]]
+        )
+        return None
+    return _layered_material_system_preview(
+        _Graph(mat), payload, resolution
+    )
 
 
 def build(mat):

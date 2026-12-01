@@ -55,6 +55,7 @@ import {
   ShaderSupportStatus,
   ValidationIssue,
 } from './types';
+import { validateMaterialSystemPayload } from './materialSystem';
 
 export const LAYERS_EXT = 'ADM_material_layers_v1';
 export const VERTEX_CONTROL_EXT = 'ADM_vertex_control_v1';
@@ -76,6 +77,7 @@ export const ANIMATION_TIMING_VERSION = '1.1.0';
 export const MATERIAL_HEIGHT_EXT = 'ADM_material_height_v1';
 export const MATERIAL_HEIGHT_VERSION = '1.0.0';
 export const MATERIAL_HEIGHT_CAPABILITY = 'ADM-MATERIAL-HEIGHT-1';
+export const MATERIAL_SYSTEM_EXT = 'ADM_material_system_v1';
 export const TERRAIN_SURFACE_EXT = 'ADM_terrain_surface_v1';
 export const TERRAIN_SURFACE_VERSION = '1.0.0';
 export const TERRAIN_SURFACE_CAPABILITY = 'ADM-TERRAIN-SURFACE-1';
@@ -122,6 +124,7 @@ export const SUPPORTED_EXTENSIONS = [
   JOINT_DISPLAY_EXT,
   ANIMATION_TIMING_EXT,
   MATERIAL_HEIGHT_EXT,
+  MATERIAL_SYSTEM_EXT,
   TERRAIN_SURFACE_EXT,
   TERRAIN_CONTROL_MAP_EXT,
   TERRAIN_MACRO_COLOR_EXT,
@@ -138,6 +141,11 @@ export const SUPPORTED_EXTENSIONS = [
   MATERIAL_DISTANCE_LOD_EXT,
   TEXTURE_ROLE_FALLBACK_EXT,
 ] as const;
+
+const STUDIO_PROFILE_PREVIEW_GAPS: Record<string, readonly string[]> = {
+  FUR: ['fiber area-light/IBL response'],
+  FABRIC: ['fiber area-light/IBL response'],
+};
 
 export const HUMANOID_SOCKET_TEMPLATES: readonly {
   name: string;
@@ -953,6 +961,14 @@ export function parseAndValidateAdm(
 
     const animIds = new Set<string>();
     const ntex = Array.isArray(modelDoc.textures) ? modelDoc.textures.length : 0;
+    const physicalMaterials: Array<{ id?: unknown }> = Array.isArray(modelDoc.physicalMaterials)
+      ? modelDoc.physicalMaterials
+      : [];
+    const materialSystemPhysicalMaterialIds = new Set(
+      physicalMaterials
+        .map((item) => item.id)
+        .filter((id): id is string => typeof id === 'string'),
+    );
 
     if (Array.isArray(modelDoc.materials)) {
       modelDoc.materials.forEach((mat, idx) => {
@@ -1293,6 +1309,15 @@ export function parseAndValidateAdm(
           const isV2 =
             shaderVersion === '2.0.0' || shaderVersion === '2.1.0' || shaderVersion === '2.2.0';
           const isLayeredHeight = isLayeredHeightShaderProfile(shaderId, shaderVersion);
+          const previewGaps = STUDIO_PROFILE_PREVIEW_GAPS[officialProfile.kind];
+          if (previewGaps) {
+            issues.push({
+              severity: 'warning',
+              code: 'SHADER_PREVIEW_INCOMPLETE',
+              path: `materials[${idx}].shader`,
+              message: `ADM Studio does not render ${key} profile effects: ${previewGaps.join(', ')}. These effects use the core PBR fallback.`,
+            });
+          }
           shaderReports.push({
             materialIndex: idx,
             materialName: matName,
@@ -1303,7 +1328,9 @@ export function parseAndValidateAdm(
             officialKind: officialProfile.kind,
             capability: officialProfile.capability,
             approximatePreview: officialProfile.approximatePreview,
-            reason: isLayeredHeight
+            reason: previewGaps
+              ? `Oficiální profil (${officialProfile.kind}) — neimplementované efekty ${previewGaps.join(', ')} používají přenosný PBR fallback.`
+              : isLayeredHeight
               ? `Oficiální vícevrstvý výškový profil v${shaderVersion} s Height Blendingem, AO a Parallax/POM (${officialProfile.kind}, capability ${officialProfile.capability}, kontrakt ${officialProfile.contract}).`
               : shaderVersion === '2.1.0'
                 ? `Oficiální profil v2.1.0 s detekcí hran (konvexní + normal mapa) a engine-řízenou špínou v rámci COLOR_1 masek povolení (${officialProfile.kind}, kontrakt ${officialProfile.contract}).`
@@ -2093,6 +2120,29 @@ export function parseAndValidateAdm(
               message: `Rozšíření '${extKey}' použité na materiálu musí být deklarováno v extensionsUsed.`,
             });
           }
+        }
+      }
+
+      const materialSystem = mat.extensions?.[MATERIAL_SYSTEM_EXT];
+      if (materialSystem !== undefined) {
+        const materialSystemPath = `materials[${mIdx}].extensions.${MATERIAL_SYSTEM_EXT}`;
+        const result = validateMaterialSystemPayload(materialSystem, materialSystemPath, {
+          textureCount: ntex,
+          physicalMaterialIds: materialSystemPhysicalMaterialIds,
+        });
+        issues.push(...result.issues);
+        for (const texCoord of result.textureCoordinates) {
+          const requiredUvs = materialRequiredUvs.get(mIdx) ?? new Set<number>();
+          requiredUvs.add(texCoord);
+          materialRequiredUvs.set(mIdx, requiredUvs);
+        }
+        if (result.requiresExtension && !extensionsRequired.includes(MATERIAL_SYSTEM_EXT)) {
+          issues.push({
+            severity: 'error',
+            code: 'MATERIAL_SYSTEM_EXTENSION_REQUIRED',
+            path: 'extensionsRequired',
+            message: `'${MATERIAL_SYSTEM_EXT}' must be listed in extensionsRequired for this material.`,
+          });
         }
       }
 

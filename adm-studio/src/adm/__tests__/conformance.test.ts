@@ -8,6 +8,8 @@ import * as THREE from 'three';
 import {
   CODEC_ZSTD,
   LIMIT_CHUNK,
+  LIMIT_MANIFEST,
+  align16,
   bytesToHex,
   hasZstdSupport,
   parseAdmContainerBytes,
@@ -20,6 +22,7 @@ import {
   MATERIAL_DISPLACEMENT_EXT,
   MATERIAL_DISTANCE_LOD_EXT,
   MATERIAL_HEIGHT_EXT,
+  MATERIAL_SYSTEM_EXT,
   PARALLAX_SELF_SHADOW_EXT,
   SUPPORTED_EXTENSIONS,
   TERRAIN_ANTI_TILING_EXT,
@@ -335,6 +338,56 @@ function minimalTrianglePayload(): Uint8Array {
 }
 
 describe('ADM 1.0 Independent Conformance Suite (adm-studio)', () => {
+  it('rejects manifests beyond the parse limit before decoding them', () => {
+    assert.equal(align16(0x80000001), 0x80000010);
+    const bytes = new Uint8Array(64);
+    bytes.set(new TextEncoder().encode('ADM0'));
+    new DataView(bytes.buffer).setUint32(32, LIMIT_MANIFEST + 1, true);
+    const parsed = parseAdmContainerBytes(bytes, 'oversized_manifest.adm');
+    assert.equal(parsed.doc, null);
+    assert.equal(parsed.manifestRawText, '');
+    assert.ok(parsed.issues.some((issue) => (
+      issue.code === 'ADM_ERR_BOUNDS' && issue.path === 'header.manifestLength'
+    )));
+
+    const rawJson = parseAdmContainerBytes(
+      new Uint8Array(LIMIT_MANIFEST + 1),
+      'oversized_manifest.json',
+    );
+    assert.equal(rawJson.doc, null);
+    assert.ok(rawJson.issues.some((issue) => issue.code === 'ADM_ERR_BOUNDS'));
+    assert.throws(
+      () => writeAdmContainerBytes('ADM0', { padding: 'x'.repeat(LIMIT_MANIFEST) }, []),
+      /ADM_ERR_BOUNDS/,
+    );
+  });
+
+  it('validates material-system extensions in parsed ADM documents', () => {
+    const doc = minimalValidModelDoc({
+      extensionsUsed: [MATERIAL_SYSTEM_EXT],
+      materials: [{
+        name: 'Mat',
+        extensions: {
+          [MATERIAL_SYSTEM_EXT]: {
+            version: '1.0.0',
+            family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+            features: [{
+              id: 'adm.feature.detail_maps',
+              version: '1.0.0',
+              instanceId: 'detail',
+              required: true,
+            }],
+            vertexBindings: [],
+          },
+        },
+      }],
+    });
+    const result = parseAndValidateAdm(writeAdmContainerBytes('ADM0', doc, [
+      { chunkId: 1, chunkType: 'GEOM', payload: minimalTrianglePayload(), required: true },
+    ]), 'material-system.adm');
+    assert.ok(result.issues.some((issue) => issue.code === 'MATERIAL_SYSTEM_EXTENSION_REQUIRED'));
+  });
+
   it('reports atlas sampling limitations for textured layered materials only', () => {
     const doc: AdmModelDocument = {
       asset: {}, scene: 0, scenes: [], nodes: [], meshes: [], bufferViews: [], accessors: [],
@@ -409,6 +462,7 @@ describe('ADM 1.0 Independent Conformance Suite (adm-studio)', () => {
 
   it('identifies unsupported preview effects without rejecting advisory distance LOD', () => {
     const unsupported = [
+      MATERIAL_SYSTEM_EXT,
       MATERIAL_DISPLACEMENT_EXT,
       MATERIAL_HEIGHT_EXT,
       PARALLAX_SELF_SHADOW_EXT,
@@ -433,9 +487,42 @@ describe('ADM 1.0 Independent Conformance Suite (adm-studio)', () => {
     assert.deepEqual(previewExtensionStatus(
       [MATERIAL_HEIGHT_EXT], [MATERIAL_HEIGHT_EXT, TERRAIN_MACRO_COLOR_EXT, TERRAIN_SURFACE_EXT]),
     { required: [MATERIAL_HEIGHT_EXT], optional: [TERRAIN_MACRO_COLOR_EXT] });
+    assert.deepEqual(
+      previewExtensionStatus([MATERIAL_SYSTEM_EXT], [MATERIAL_SYSTEM_EXT]),
+      { required: [MATERIAL_SYSTEM_EXT], optional: [] },
+    );
     assert.deepEqual(previewExtensionStatus(undefined, [MATERIAL_HEIGHT_EXT]),
       { required: [], optional: [MATERIAL_HEIGHT_EXT] });
     assert.equal(previewExtensionStatus(undefined, [null]), null);
+  });
+
+  it('reports only profile effects that the Studio viewport does not render', () => {
+    const cases = [
+      ['adm.surface.glass', false, []],
+      ['adm.nature.water', false, []],
+      ['adm.animal.fur', true, ['fiber area-light/IBL response']],
+      ['adm.surface.fabric', true, ['fiber area-light/IBL response']],
+    ] as const;
+
+    for (const [shaderId, shouldWarn, expectedGaps] of cases) {
+      const doc = minimalValidModelDoc({
+        materials: [{
+          name: 'Profile material',
+          shader: { id: shaderId, version: '1.0.0' },
+          shaderParameters: {},
+        }],
+      });
+      const parsed = parseAndValidateAdm(
+        writeAdmContainerBytes('ADM0', doc, [
+          { chunkId: 1, chunkType: 'GEOM', payload: minimalTrianglePayload(), required: true },
+        ]),
+        `${shaderId}.adm`
+      );
+      const warning = parsed.issues.find((issue) => issue.code === 'SHADER_PREVIEW_INCOMPLETE');
+        assert.equal(Boolean(warning), shouldWarn, `${shaderId} preview warning`);
+        for (const effect of expectedGaps) assert.ok(warning?.message.includes(effect));
+      assert.ok(parsed.shaderReports[0].reason.includes('PBR fallback'));
+    }
   });
 
   it('uses the specified Macro Color defaults while preserving explicit settings', () => {

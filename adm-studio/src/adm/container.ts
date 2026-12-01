@@ -22,6 +22,7 @@ export const VERSION_MAJOR = 1;
 export const VERSION_MINOR = 0;
 export const HEADER_SIZE = 64;
 export const ENTRY_SIZE = 80;
+export const LIMIT_MANIFEST = 16 * 1024 * 1024;
 export const LIMIT_CHUNK = 256 * 1024 * 1024;
 export const CODEC_RAW = 0;
 export const CODEC_ZSTD = 1;
@@ -271,7 +272,7 @@ export const TYPE_COUNTS: Record<AdmAccessorType, number> = {
 };
 
 export function align16(value: number): number {
-  return (value + 15) & ~15;
+  return Math.ceil(value / 16) * 16;
 }
 
 /**
@@ -520,6 +521,15 @@ export function parseAdmContainerBytes(bytes: Uint8Array, fileName: string): {
 
   // Fallback for raw JSON manifest uploads
   if (fileName.endsWith('.json') || (bytes.length > 0 && bytes[0] === 0x7b)) {
+    if (bytes.length > LIMIT_MANIFEST) {
+      issues.push({
+        severity: 'error',
+        code: 'ADM_ERR_BOUNDS',
+        path: 'manifest',
+        message: `JSON manifest exceeds the ${LIMIT_MANIFEST}-byte limit.`,
+      });
+      return { kind: 'unknown', header: null, manifestRawText: '', doc: null, chunks: [], issues };
+    }
     try {
       const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
       const doc = JSON.parse(text);
@@ -598,6 +608,37 @@ export function parseAdmContainerBytes(bytes: Uint8Array, fileName: string): {
       path: 'header.magic',
       message: `Nepodporovaný magic identifikátor "${magic}" (očekáváno "ADM0" nebo "AMA0").`,
     });
+  }
+
+  if (
+    ![
+      fileSize,
+      manifestOffset,
+      manifestLength,
+      directoryOffset,
+      reserved,
+      manifestOffset + manifestLength,
+      align16(manifestOffset + manifestLength),
+      directoryOffset + chunkCount * ENTRY_SIZE,
+      align16(directoryOffset + chunkCount * ENTRY_SIZE),
+    ].every(Number.isSafeInteger)
+  ) {
+    issues.push({
+      severity: 'error',
+      code: 'ADM_ERR_BOUNDS',
+      path: 'header',
+      message: 'Container offsets and lengths must be safe integers.',
+    });
+    return { kind, header, manifestRawText: '', doc: null, chunks, issues };
+  }
+  if (manifestLength > LIMIT_MANIFEST) {
+    issues.push({
+      severity: 'error',
+      code: 'ADM_ERR_BOUNDS',
+      path: 'header.manifestLength',
+      message: `Manifest length exceeds the ${LIMIT_MANIFEST}-byte limit.`,
+    });
+    return { kind, header, manifestRawText: '', doc: null, chunks, issues };
   }
 
   if (versionMajor !== VERSION_MAJOR || versionMinor !== VERSION_MINOR) {
@@ -933,6 +974,9 @@ export function writeAdmContainerBytes(
 ): Uint8Array {
   const jsonText = JSON.stringify(doc);
   const jsonBytes = new TextEncoder().encode(jsonText);
+  if (jsonBytes.length > LIMIT_MANIFEST) {
+    throw new Error(`ADM_ERR_BOUNDS: manifest exceeds the ${LIMIT_MANIFEST}-byte limit.`);
+  }
   const sorted = [...chunksInput].sort((a, b) => a.chunkId - b.chunkId);
   const defaultCodec: 0 | 1 = options?.compress ? CODEC_ZSTD : (options?.codec ?? CODEC_RAW);
 
