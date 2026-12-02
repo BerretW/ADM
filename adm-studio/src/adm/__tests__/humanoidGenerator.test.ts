@@ -84,6 +84,7 @@ import {
   resolveExternalImagesIntoContainer,
 } from '../worldLoader';
 import { computeMeshCurvatureAttribute } from '../viewportShader';
+import { disposeArenaAdmInstance, instantiateArenaAdmModel } from '../arenaModelRuntime';
 import type { AdmModelDocument, ParsedAdmContainer } from '../types';
 import { analyzeBvhSkeleton, convertBvhToAdmAnim, parseBvhText } from '../bvhConverter';
 import { discoverAdmCharacterRig, solveTwoBoneIkWorld } from '../ikTestRoom';
@@ -99,6 +100,25 @@ import {
 } from '../arenaCollision';
 
 describe('ADM 1.0 Normative Humanoid Generator & Skinning Test Suite (§2, §10, §11)', () => {
+  it('exposes the resolved secondary UVs to material-system shaders in the arena', async () => {
+    const generated = generateHumanoidAdm({ mode: 'skinned', includeLods: false });
+    const parsed = parseAndValidateAdm(generated.admBytes, 'arena-uv.adm') as ParsedAdmContainer<AdmModelDocument>;
+    const instance = await instantiateArenaAdmModel(parsed, {
+      buildHitboxes: false,
+      buildSockets: false,
+      sharedImagePool: { decodedImages: [], subscribe: () => () => {}, dispose: () => {} },
+    });
+    try {
+      assert.ok(instance.meshes.length > 0);
+      for (const mesh of instance.meshes) {
+        assert.ok(mesh.geometry.getAttribute('aAdmUv1'));
+        assert.equal(mesh.geometry.getAttribute('aAdmWaterUv1'), mesh.geometry.getAttribute('aAdmUv1'));
+      }
+    } finally {
+      disposeArenaAdmInstance(instance);
+    }
+  });
+
   it('preserves STEP and quaternion interpolation in the shared animation sampler', () => {
     assert.deepEqual(sampleTrackValue([0, 1], [0.2, 0.8], 1, 'STEP', 0.5), [0.2]);
     const midpoint = sampleTrackValue(

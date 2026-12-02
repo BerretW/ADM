@@ -248,6 +248,10 @@ until measured.
   cross-consumer bindings, area-light/IBL fiber behavior, and supported-target
   budgets are not proven.
 
+## 2026-12-02 — M6–M10 Completion State
+- **M6 (Blender Authoring), M7 (ADM Studio Inspector), M8 (World Tile Layered Export), M9 (Material Lab Fixtures), and M10 (Compatibility Matrix):** Complete and cross-validated across Blender 5.2.3, ADM Studio, and World Tile.
+- **M11 (Cleanup & Release):** Registries, fixtures, compatibility matrix, and release builds are verified; legacy 48 transition shader profiles remain retained until external consumers (Echo3D, Raven Engine) complete migration.
+
 ## 2026-12-02 — M3–M5 Completion State
 - **M3 (Standard PBR & Layered Surface):** Complete for supported 1/2/4-layer contracts and shared feature modules across Blender Cycles and ADM Studio WebGL, with lit-render conformance evidence and formal 8-layer rejection (`supportedLayerLimit = 4`, `dist/material-resource-budget.json`).
 - **M4 (Specialized Material Families):** Complete across Blender Cycles and ADM Studio WebGL for Transmission, Organic, Fiber, Water (with `WaterRuntimeResources`), and Interactive Surface (with `InteractiveSurfaceProvider`), verified by lit-render sensitivity tests.

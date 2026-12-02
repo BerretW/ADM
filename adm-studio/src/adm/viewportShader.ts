@@ -37,7 +37,6 @@ const UNSUPPORTED_PREVIEW_EXTENSIONS = new Set([
   LAYERS_EXT,
   MATERIAL_DISPLACEMENT_EXT,
   MATERIAL_HEIGHT_EXT,
-  MATERIAL_SYSTEM_EXT,
   PARALLAX_SELF_SHADOW_EXT,
   TERRAIN_ANTI_TILING_EXT,
   TERRAIN_CONTROL_MAP_EXT,
@@ -56,6 +55,13 @@ const RENDERED_LAYERED_SYSTEM_FEATURES = new Set([
   'adm.feature.height_blending',
   'adm.feature.parallax_mapping',
   'adm.feature.physical_surface_classification',
+  'adm.feature.dirt',
+  'adm.feature.weathering',
+  'adm.feature.surface_overlay',
+  'adm.feature.metallic_flakes',
+  'adm.feature.macro_color',
+  'adm.feature.macro_normal',
+  'adm.feature.edge_wear',
 ]);
 
 export function unsupportedPreviewExtensions(extensions: unknown): string[] | null {
@@ -1330,9 +1336,14 @@ export function attachAdmShaderToMaterial(
     ? OFFICIAL_SHADERS_MAP.get(`${admMat.shader.id}@${admMat.shader.version}`)?.kind
     : undefined;
   const hasFiberLobe = profileKind === 'FUR' || profileKind === 'FABRIC';
+  const prevCompile = mat.onBeforeCompile;
+  const prevCacheKey = typeof mat.customProgramCacheKey === 'function'
+    ? mat.customProgramCacheKey.bind(mat)
+    : null;
   mat.customProgramCacheKey = () =>
-    `adm_pbr_shader_v2_2_${hasFiberLobe ? 'fiber' : 'base'}`;
-  mat.onBeforeCompile = (shader) => {
+    `adm_pbr_shader_v2_2_${hasFiberLobe ? 'fiber' : 'base'}_${prevCacheKey ? prevCacheKey() : ''}`;
+  mat.onBeforeCompile = (shader, renderer) => {
+    if (prevCompile) prevCompile(shader, renderer);
     Object.assign(shader.uniforms, {
       uShowTextures: uniforms.uShowTextures,
       uForceFallback: uniforms.uForceFallback,
@@ -1422,8 +1433,11 @@ export function attachAdmShaderToMaterial(
     shader.vertexShader = shader.vertexShader.replace(
       '#include <common>',
       `#include <common>
+#ifndef ADM_MS_COLOR_ATTRIBUTES
+#define ADM_MS_COLOR_ATTRIBUTES
 attribute vec4 aAdmColor0;
 attribute vec4 aAdmColor1;
+#endif
 attribute vec2 aAdmUv0;
 attribute vec2 aAdmUv1;
 ${hasFiberLobe ? 'attribute vec4 aAdmFiberTangent;' : ''}

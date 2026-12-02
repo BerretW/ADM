@@ -2060,6 +2060,32 @@ class ExportTest(unittest.TestCase):
             self.assertEqual(mask & ~sets[index], 0)
         self.assertEqual(color1(weights[3:4], [4, 5]).tolist(), [[87, 168, 0, 0]])
 
+    def test_material_system_layered_export_validates_and_preserves_colliders(self):
+        from dataclasses import replace
+
+        baseline_dir = os.path.join(self.tmp.name, "ms_baseline")
+        ms_dir = os.path.join(self.tmp.name, "ms_enabled")
+        base_settings = replace(self.settings, out_dir=baseline_dir, export_material_system=False)
+        ms_settings = replace(self.settings, out_dir=ms_dir, export_material_system=True)
+        export_tiles(self.manifest, self.material, base_settings, "all")
+        export_tiles(self.manifest, self.material, ms_settings, "all")
+
+        tile_name = self.manifest["tiles"][0]["id"] + ".adm"
+        base_doc, _ = _read_adm(os.path.join(baseline_dir, tile_name))
+        ms_doc, _ = _read_adm(os.path.join(ms_dir, tile_name))
+        self.assertIn("ADM_material_system_v1", ms_doc["extensionsUsed"])
+        self.assertNotIn("ADM_material_system_v1", ms_doc["extensionsRequired"])
+        for mat in ms_doc["materials"]:
+            ext = mat["extensions"]["ADM_material_system_v1"]
+            self.assertEqual(ext["family"]["id"], "adm.family.layered_surface")
+            self.assertIn(len(ext["family"]["layers"]), (1, 2, 4))
+            self.assertEqual(len(ext["vertexBindings"]), len(ext["family"]["layers"]))
+        self.assertEqual(base_doc.get("colliders"), ms_doc.get("colliders"))
+        self.assertEqual(
+            base_doc.get("extensions", {}).get("ADM_physical_surfaces_v1"),
+            ms_doc.get("extensions", {}).get("ADM_physical_surfaces_v1"),
+        )
+
     def test_approximate_palette_reduction_keeps_shared_vertex_weights_consistent(self):
         weights = np.array([[51, 51, 51, 51, 51], [51, 51, 51, 51, 51],
                             [255, 0, 0, 0, 0], [0, 60, 60, 60, 75]], dtype=np.uint8)

@@ -74,6 +74,7 @@ class ExportSettings:
     convert_gpu_sources: bool = False
     control_map_resolution: int = 0  # 0 = disabled
     chunk_codec: str = "RAW"
+    export_material_system: bool = False
 
     def key(self) -> dict:
         """Settings that change the written files."""
@@ -82,7 +83,8 @@ class ExportSettings:
                 "palette_conflict_policy": self.palette_conflict_policy,
                 "convert_gpu_sources": self.convert_gpu_sources,
                 "control_map_resolution": self.control_map_resolution,
-                "chunk_codec": self.chunk_codec}
+                "chunk_codec": self.chunk_codec,
+                "export_material_system": self.export_material_system}
 
     def validate_values(self) -> None:
         if not self.out_dir:
@@ -2217,6 +2219,83 @@ def build_tile_document(manifest: dict, tile: dict, material: TerrainMaterial, s
             exported_material["normalTexture"] = {"index": pbr_normal_index(base)}
         if base.emission:
             exported_material["emissiveTexture"] = {"index": texture_index(base, "emission")}
+        if settings.export_material_system:
+            padded_chosen = list(chosen)
+            padded_slots = list(slots)
+            while len(padded_chosen) not in (1, 2, 4):
+                padded_chosen.append(padded_chosen[-1])
+                padded_slots.append(padded_slots[-1])
+            ms_layers = []
+            ms_bindings = []
+            channels = ("R", "G", "B", "A")
+            for slot_idx, surf in enumerate(padded_chosen):
+                layer_id = f"layer_{slot_idx}"
+                uv_s = float(uv_all[padded_slots[slot_idx]])
+                lp = {
+                    "base_color_factor": [srgb_to_linear(c) for c in surf.color] + [1.0],
+                    "metallic_factor": float(surf.metallic),
+                    "roughness_factor": float(surf.roughness),
+                    "emissive_factor": [1.0, 1.0, 1.0] if surf.emission else [0.0, 0.0, 0.0],
+                    "normal_strength": float(getattr(surf, "normal_strength", 1.0)),
+                    "uv_scale": [uv_s, uv_s],
+                }
+                if surf.albedo:
+                    lp["base_color_texture"] = {"index": texture_index(surf, "albedo")}
+                if surf.normal:
+                    lp["normal_texture"] = {"index": texture_index(surf, "normal")}
+                if surf.roughness_map.path:
+                    lp["roughness_texture"] = {"index": texture_index(surf, "roughness")}
+                if surf.metallic_map.path:
+                    lp["metallic_texture"] = {"index": texture_index(surf, "metallic")}
+                if surf.emission:
+                    lp["emissive_texture"] = {"index": texture_index(surf, "emission")}
+                if getattr(surf, "ao_map", None) and surf.ao_map.path:
+                    lp["occlusion_texture"] = {"index": texture_index(surf, "ao")}
+                if getattr(surf, "height_map", None) and surf.height_map.path:
+                    lp["height_texture"] = {"index": texture_index(surf, "height")}
+                ms_layers.append({"id": layer_id, "parameters": lp})
+                ms_bindings.append({
+                    "attribute": "COLOR_1",
+                    "channel": channels[slot_idx],
+                    "semantic": "LAYER_WEIGHT",
+                    "layerId": layer_id,
+                })
+            ms_features = [{
+                "id": "adm.feature.vertex_masks",
+                "version": "1.0.0",
+                "instanceId": "terrain_weights",
+                "required": False,
+                "parameters": {
+                    "weight_mode": "VERTEX_ONLY",
+                    "strength": 1.0,
+                    "override_mask": [1.0, 1.0, 1.0, 1.0],
+                    "normalization": "NORMALIZE_SUM",
+                    "zero_sum_behavior": "FIRST_STABLE_LAYER",
+                },
+            }]
+            if needs_material_height:
+                ms_features.append({
+                    "id": "adm.feature.height_blending",
+                    "version": "1.0.0",
+                    "instanceId": "terrain_height",
+                    "required": False,
+                    "parameters": {
+                        "enabled": bool(material.height_blend_enabled),
+                        "transition": float(max(0.001, min(1.0, material.height_blend_transition))),
+                        "strength": float(max(0.0, min(1.0, material.height_blend_strength))),
+                    },
+                })
+            exported_material["extensions"][constants.MATERIAL_SYSTEM_EXT] = {
+                "version": "1.0.0",
+                "family": {
+                    "id": "adm.family.layered_surface",
+                    "version": "1.0.0",
+                    "parameters": {},
+                    "layers": ms_layers,
+                },
+                "features": ms_features,
+                "vertexBindings": ms_bindings,
+            }
         materials.append(exported_material)
 
     meshes = []
@@ -2395,6 +2474,8 @@ def build_tile_document(manifest: dict, tile: dict, material: TerrainMaterial, s
             required_extensions.append(constants.MATERIAL_DISPLACEMENT_EXT)
     if distance_lod_enabled and materials:
         extensions.append(constants.MATERIAL_DISTANCE_LOD_EXT)
+    if settings.export_material_system and materials:
+        extensions.append(constants.MATERIAL_SYSTEM_EXT)
     if physical_material_records:
         extensions.append(constants.PHYSICAL_SURFACES_EXT)
         required_extensions.append(constants.PHYSICAL_SURFACES_EXT)

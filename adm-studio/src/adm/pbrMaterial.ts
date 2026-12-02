@@ -20,8 +20,10 @@ export interface AdmPbrTextureMaps {
   detailNormalMap?: THREE.Texture | null;
   detailRoughnessMap?: THREE.Texture | null;
   macroColorMap?: THREE.Texture | null;
+  macroNormalMap?: THREE.Texture | null;
   dirtMaskMap?: THREE.Texture | null;
   weatheringMaskMap?: THREE.Texture | null;
+  edgeWearMaskMap?: THREE.Texture | null;
   overlayColorMap?: THREE.Texture | null;
   overlayMaskMap?: THREE.Texture | null;
   thicknessMap?: THREE.Texture | null;
@@ -36,7 +38,9 @@ export interface WaterRuntimeResources {
   sceneDepthTexture?: THREE.Texture | null;
   reflectionTexture?: THREE.Texture | null;
   refractionTexture?: THREE.Texture | null;
-  /** Deterministic fallback water depth in meters when sceneDepthTexture is unavailable. */
+  viewportSize?: THREE.Vector2;
+  camera?: THREE.PerspectiveCamera | THREE.OrthographicCamera;
+  /** Optional constant water depth in meters for a caller-provided approximation. */
   depthMeters?: number;
 }
 
@@ -150,18 +154,43 @@ interface AdmMaterialSystemShaderUniforms {
   uAdmThicknessMap: { value: THREE.Texture | null };
   uAdmFiberParams: { value: THREE.Vector4 }; // x=anisotropy, y=rotationRad, z=roughness, w=hasDirMap
   uAdmFiberTint: { value: THREE.Color };
+  uAdmFlakeParams: { value: THREE.Vector4 }; // frequency, intensity, seed low/high
   uAdmWaterTime: { value: number };
   uAdmWaterWaveParams: { value: THREE.Vector4 }; // x=smallScale, y=largeScale, z=speedX, w=speedY
   uAdmWaterFlowParams: { value: THREE.Vector4 }; // x=dirX, y=dirY, z=flowSpeed, w=displacementM
   uAdmWaterDepthParams: { value: THREE.Vector4 }; // x=clarityM, y=depthMeters, z=foamStrength, w=shorelineWidthM
   uAdmWaterTint: { value: THREE.Color };
   uAdmWaterAbsorption: { value: THREE.Color };
+  uAdmWaterNormalMap: { value: THREE.Texture | null };
+  uAdmWaterFlowMap: { value: THREE.Texture | null };
+  uAdmWaterTextureParams: { value: THREE.Vector4 }; // normal enabled/UV set, flow enabled/UV set
+  uAdmWaterWavesEnabled: { value: number };
   uAdmWaterFoamMask: { value: THREE.Texture | null };
   uAdmWaterHasFoamMask: { value: number };
-  uAdmWaterHasSceneDepth: { value: number };
+  uAdmWaterFoamUvSet: { value: number };
+  uAdmWaterHasDepthValue: { value: number };
+  uAdmWaterSceneDepth: { value: THREE.Texture | null };
+  uAdmWaterSceneColor: { value: THREE.Texture | null };
+  uAdmWaterSceneParams: { value: THREE.Vector4 }; // viewport width/height, near, far
+  uAdmWaterSceneFlags: { value: THREE.Vector3 }; // depth, color, perspective
+  uAdmWaterProjection: { value: THREE.Matrix4 };
   uAdmDetailParams: { value: THREE.Vector4 }; // x=scaleX, y=scaleY, z=strength, w=hasAlbedo
   uAdmDetailAlbedoMap: { value: THREE.Texture | null };
+  uAdmMacroColorMap: { value: THREE.Texture | null };
+  uAdmMacroColorParams: { value: THREE.Vector4 }; // enabled, UV set, world projection, influence
+  uAdmMacroColorBlend: { value: number };
+  uAdmMacroNormalMap: { value: THREE.Texture | null };
+  uAdmMacroNormalParams: { value: THREE.Vector4 }; // UV set, world projection, strength, BC5
   uAdmDirtParams: { value: THREE.Vector4 }; // x=strength, y=hasMask, z=weatherStrength, w=overlayOpacity
+  uAdmDirtMask: { value: THREE.Texture | null };
+  uAdmWeatherMask: { value: THREE.Texture | null };
+  uAdmEdgeWearMask: { value: THREE.Texture | null };
+  uAdmEdgeWearParams: { value: THREE.Vector4 }; // strength, mask enabled, UV set, vertex binding
+  uAdmSurfaceMaskParams: { value: THREE.Vector4 }; // dirt enabled/UV set, weather enabled/UV set
+  uAdmOverlayColor: { value: THREE.Texture | null };
+  uAdmOverlayMask: { value: THREE.Texture | null };
+  uAdmOverlayParams: { value: THREE.Vector4 }; // opacity, color enabled, color UV, mask enabled
+  uAdmOverlayMaskUv: { value: number };
   uAdmDirtTint: { value: THREE.Color };
   uAdmWeatherTint: { value: THREE.Color };
   uAdmVertexBindingFlags: { value: THREE.Vector4 }; // x=tintSrc, y=wetnessSrc, z=clearcoatSrc, w=emissionSrc (-1=none, 0..3=COLOR_0.RGBA, 4..7=COLOR_1.RGBA)
@@ -176,18 +205,43 @@ function createDefaultSystemUniforms(): AdmMaterialSystemShaderUniforms {
     uAdmThicknessMap: { value: null },
     uAdmFiberParams: { value: new THREE.Vector4(0, 0, 0.4, 0) },
     uAdmFiberTint: { value: new THREE.Color(1, 1, 1) },
+    uAdmFlakeParams: { value: new THREE.Vector4(128, 0, 0, 0) },
     uAdmWaterTime: { value: 0 },
     uAdmWaterWaveParams: { value: new THREE.Vector4(1.0, 0.1, 0.01, 0.02) },
     uAdmWaterFlowParams: { value: new THREE.Vector4(1.0, 0.0, 0.0, 0.0) },
     uAdmWaterDepthParams: { value: new THREE.Vector4(5.0, 1.5, 0.0, 0.0) },
     uAdmWaterTint: { value: new THREE.Color(0.08, 0.28, 0.36) },
     uAdmWaterAbsorption: { value: new THREE.Color(0.02, 0.12, 0.24) },
+    uAdmWaterNormalMap: { value: null },
+    uAdmWaterFlowMap: { value: null },
+    uAdmWaterTextureParams: { value: new THREE.Vector4(0, 0, 0, 0) },
+    uAdmWaterWavesEnabled: { value: 0 },
     uAdmWaterFoamMask: { value: null },
     uAdmWaterHasFoamMask: { value: 0 },
-    uAdmWaterHasSceneDepth: { value: 0 },
+    uAdmWaterFoamUvSet: { value: 0 },
+    uAdmWaterHasDepthValue: { value: 0 },
+    uAdmWaterSceneDepth: { value: null },
+    uAdmWaterSceneColor: { value: null },
+    uAdmWaterSceneParams: { value: new THREE.Vector4(1, 1, 0.1, 1000) },
+    uAdmWaterSceneFlags: { value: new THREE.Vector3(0, 0, 1) },
+    uAdmWaterProjection: { value: new THREE.Matrix4() },
     uAdmDetailParams: { value: new THREE.Vector4(4.0, 4.0, 0.0, 0.0) },
     uAdmDetailAlbedoMap: { value: null },
+    uAdmMacroColorMap: { value: null },
+    uAdmMacroColorParams: { value: new THREE.Vector4(0, 0, 0, 0) },
+    uAdmMacroColorBlend: { value: 0 },
+    uAdmMacroNormalMap: { value: null },
+    uAdmMacroNormalParams: { value: new THREE.Vector4(0, 0, 0, 0) },
     uAdmDirtParams: { value: new THREE.Vector4(0, 0, 0, 0) },
+    uAdmDirtMask: { value: null },
+    uAdmWeatherMask: { value: null },
+    uAdmEdgeWearMask: { value: null },
+    uAdmEdgeWearParams: { value: new THREE.Vector4(0, 0, 0, -1) },
+    uAdmSurfaceMaskParams: { value: new THREE.Vector4(0, 0, 0, 0) },
+    uAdmOverlayColor: { value: null },
+    uAdmOverlayMask: { value: null },
+    uAdmOverlayParams: { value: new THREE.Vector4(0, 0, 0, 0) },
+    uAdmOverlayMaskUv: { value: 0 },
     uAdmDirtTint: { value: new THREE.Color(0.18, 0.14, 0.1) },
     uAdmWeatherTint: { value: new THREE.Color(0.5, 0.5, 0.5) },
     uAdmVertexBindingFlags: { value: new THREE.Vector4(-1, -1, -1, -1) },
@@ -197,11 +251,24 @@ function createDefaultSystemUniforms(): AdmMaterialSystemShaderUniforms {
 function attachMaterialSystemShaderHook(
   material: THREE.MeshStandardMaterial,
   uniforms: AdmMaterialSystemShaderUniforms,
-  cacheTag: string
+  cacheTag: string,
+  maps: AdmPbrTextureMaps
 ): void {
   material.userData.admMaterialSystemUniforms = uniforms;
   const previousCompile = material.onBeforeCompile;
-  material.customProgramCacheKey = () => `adm_ms_${cacheTag}`;
+  const samplerFeatures = [
+    ['THICKNESS', maps.thicknessMap], ['WATER_NORMAL', maps.waterNormalMap],
+    ['WATER_FLOW', maps.waterFlowMap], ['WATER_FOAM', maps.waterFoamMaskMap],
+    ['DETAIL', maps.detailAlbedoMap], ['MACRO_COLOR', maps.macroColorMap],
+    ['MACRO_NORMAL', maps.macroNormalMap],
+    ['DIRT', maps.dirtMaskMap],
+    ['WEATHER', maps.weatheringMaskMap], ['EDGE_WEAR', maps.edgeWearMaskMap],
+    ['OVERLAY_COLOR', maps.overlayColorMap],
+    ['OVERLAY_MASK', maps.overlayMaskMap],
+  ].filter(([, texture]) => texture).map(([name]) => name);
+  if (cacheTag.startsWith('adm.family.water_')) samplerFeatures.push('WATER_SCENE');
+  const samplerDefines = samplerFeatures.map((name) => `#define ADM_MS_${name}`).join('\n');
+  material.customProgramCacheKey = () => `adm_ms_${cacheTag}_${samplerFeatures.join('_')}`;
   material.onBeforeCompile = (shader, renderer) => {
     if (previousCompile) previousCompile(shader, renderer);
     Object.assign(shader.uniforms, uniforms);
@@ -215,39 +282,46 @@ function attachMaterialSystemShaderHook(
         uniform vec4 uAdmWaterWaveParams;
         uniform vec4 uAdmWaterFlowParams;
         varying vec2 vAdmMsUv;
+        varying vec2 vAdmWaterUv1;
         varying vec3 vAdmMsWorldPos;
         varying vec4 vAdmMsColor0;
         varying vec4 vAdmMsColor1;
-        #ifdef USE_COLOR_ALPHA
-          // color attribute already declared
+        #ifndef ADM_MS_COLOR_ATTRIBUTES
+        #define ADM_MS_COLOR_ATTRIBUTES
+        attribute vec4 aAdmColor0;
+        attribute vec4 aAdmColor1;
         #endif
-        attribute vec4 color_1;`
+        attribute vec2 aAdmWaterUv1;`
       )
       .replace(
         '#include <begin_vertex>',
         `#include <begin_vertex>
         vAdmMsUv = uv;
-        #if defined(USE_COLOR_ALPHA)
-          vAdmMsColor0 = color;
-        #elif defined(USE_COLOR)
-          vAdmMsColor0 = vec4(color, 1.0);
-        #else
-          vAdmMsColor0 = vec4(0.0);
-        #endif
-        vAdmMsColor1 = color_1;
+        vAdmWaterUv1 = aAdmWaterUv1;
+        vAdmMsColor0 = aAdmColor0;
+        vAdmMsColor1 = aAdmColor1;
         if (uAdmFamilyKind == 4 && uAdmWaterFlowParams.w > 0.0) {
-          float disp = min(uAdmWaterFlowParams.w, 2.0);
-          float wPhase = position.x * uAdmWaterWaveParams.y * 6.28318 + position.z * uAdmWaterWaveParams.y * 6.28318
+          float disp = uAdmWaterFlowParams.w;
+          float wPhase = (uv.x + uv.y) * uAdmWaterWaveParams.y * 6.28318
             + uAdmWaterTime * (uAdmWaterWaveParams.z + uAdmWaterFlowParams.z) * 4.0;
-          transformed.y += sin(wPhase) * disp;
-        }
-        vAdmMsWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;`
+          transformed += normalize(objectNormal) * (sin(wPhase) * disp);
+        }`
+      )
+      .replace(
+        '#include <worldpos_vertex>',
+        `#include <worldpos_vertex>
+        vec4 admMsWorldPosition = vec4(transformed, 1.0);
+        #ifdef USE_INSTANCING
+          admMsWorldPosition = instanceMatrix * admMsWorldPosition;
+        #endif
+        vAdmMsWorldPos = (modelMatrix * admMsWorldPosition).xyz;`
       );
 
     shader.fragmentShader = shader.fragmentShader
       .replace(
         '#include <common>',
         `#include <common>
+        ${samplerDefines}
         uniform int uAdmFamilyKind;
         uniform vec4 uAdmOrganicParams;
         uniform vec3 uAdmOrganicColor;
@@ -255,22 +329,48 @@ function attachMaterialSystemShaderHook(
         uniform sampler2D uAdmThicknessMap;
         uniform vec4 uAdmFiberParams;
         uniform vec3 uAdmFiberTint;
+        uniform vec4 uAdmFlakeParams;
         uniform float uAdmWaterTime;
         uniform vec4 uAdmWaterWaveParams;
         uniform vec4 uAdmWaterFlowParams;
         uniform vec4 uAdmWaterDepthParams;
         uniform vec3 uAdmWaterTint;
         uniform vec3 uAdmWaterAbsorption;
+        uniform sampler2D uAdmWaterNormalMap;
+        uniform sampler2D uAdmWaterFlowMap;
+        uniform vec4 uAdmWaterTextureParams;
+        uniform float uAdmWaterWavesEnabled;
         uniform sampler2D uAdmWaterFoamMask;
         uniform float uAdmWaterHasFoamMask;
-        uniform float uAdmWaterHasSceneDepth;
+        uniform float uAdmWaterFoamUvSet;
+        uniform float uAdmWaterHasDepthValue;
+        uniform sampler2D uAdmWaterSceneDepth;
+        uniform sampler2D uAdmWaterSceneColor;
+        uniform vec4 uAdmWaterSceneParams;
+        uniform vec3 uAdmWaterSceneFlags;
+        uniform mat4 uAdmWaterProjection;
         uniform vec4 uAdmDetailParams;
         uniform sampler2D uAdmDetailAlbedoMap;
+        uniform sampler2D uAdmMacroColorMap;
+        uniform vec4 uAdmMacroColorParams;
+        uniform float uAdmMacroColorBlend;
+        uniform sampler2D uAdmMacroNormalMap;
+        uniform vec4 uAdmMacroNormalParams;
         uniform vec4 uAdmDirtParams;
+        uniform sampler2D uAdmDirtMask;
+        uniform sampler2D uAdmWeatherMask;
+        uniform sampler2D uAdmEdgeWearMask;
+        uniform vec4 uAdmEdgeWearParams;
+        uniform vec4 uAdmSurfaceMaskParams;
+        uniform sampler2D uAdmOverlayColor;
+        uniform sampler2D uAdmOverlayMask;
+        uniform vec4 uAdmOverlayParams;
+        uniform float uAdmOverlayMaskUv;
         uniform vec3 uAdmDirtTint;
         uniform vec3 uAdmWeatherTint;
         uniform vec4 uAdmVertexBindingFlags;
         varying vec2 vAdmMsUv;
+        varying vec2 vAdmWaterUv1;
         varying vec3 vAdmMsWorldPos;
         varying vec4 vAdmMsColor0;
         varying vec4 vAdmMsColor1;
@@ -303,16 +403,12 @@ function attachMaterialSystemShaderHook(
       .replace(
         '#include <color_fragment>',
         `#include <color_fragment>
+        #ifdef ADM_MS_DETAIL
         if (uAdmDetailParams.w > 0.5 && uAdmDetailParams.z > 0.0) {
           vec3 detCol = texture2D(uAdmDetailAlbedoMap, vAdmMsUv * uAdmDetailParams.xy).rgb;
           diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * detCol, clamp(uAdmDetailParams.z, 0.0, 1.0));
         }
-        if (uAdmDirtParams.x > 0.0) {
-          diffuseColor.rgb = mix(diffuseColor.rgb, uAdmDirtTint, clamp(uAdmDirtParams.x, 0.0, 1.0));
-        }
-        if (uAdmDirtParams.z > 0.0) {
-          diffuseColor.rgb = mix(diffuseColor.rgb, uAdmWeatherTint, clamp(uAdmDirtParams.z, 0.0, 1.0));
-        }
+        #endif
         float admTintBind = admMsSampleBinding(uAdmVertexBindingFlags.x);
         if (admTintBind >= 0.0) {
           diffuseColor.rgb *= clamp(admTintBind, 0.0, 1.0);
@@ -326,9 +422,6 @@ function attachMaterialSystemShaderHook(
       .replace(
         '#include <roughnessmap_fragment>',
         `#include <roughnessmap_fragment>
-        if (uAdmDirtParams.x > 0.0) {
-          roughnessFactor = mix(roughnessFactor, 0.92, clamp(uAdmDirtParams.x, 0.0, 1.0));
-        }
         float admWetRoughBind = admMsSampleBinding(uAdmVertexBindingFlags.y);
         if (admWetRoughBind >= 0.0) {
           float wetR = clamp(admWetRoughBind, 0.0, 1.0);
@@ -338,17 +431,163 @@ function attachMaterialSystemShaderHook(
       .replace(
         '#include <normal_fragment_maps>',
         `#include <normal_fragment_maps>
-        if (uAdmFamilyKind == 4) {
-          vec2 flowOff = uAdmWaterFlowParams.xy * (uAdmWaterFlowParams.z * uAdmWaterTime);
-          vec2 wUvSmall = vAdmMsUv * max(uAdmWaterWaveParams.x, 0.01) * 4.0 + uAdmWaterWaveParams.zw * uAdmWaterTime + flowOff;
-          vec2 wUvLarge = vAdmMsUv * max(uAdmWaterWaveParams.y, 0.001) * 4.0 - vec2(uAdmWaterWaveParams.w, -uAdmWaterWaveParams.z) * 0.5 * uAdmWaterTime + flowOff * 0.5;
+        if (uAdmFamilyKind == 4 && uAdmWaterWavesEnabled > 0.5) {
+          vec2 flowUv = uAdmWaterTextureParams.w > 0.5 ? vAdmWaterUv1 : vAdmMsUv;
+          vec2 flowDir = uAdmWaterFlowParams.xy;
+          #ifdef ADM_MS_WATER_FLOW
+          if (uAdmWaterTextureParams.z > 0.5) flowDir = texture2D(uAdmWaterFlowMap, flowUv).rg * 2.0 - 1.0;
+          #endif
+          vec2 flowOff = flowDir * (uAdmWaterFlowParams.z * uAdmWaterTime);
+          vec2 waveUv = uAdmWaterTextureParams.y > 0.5 ? vAdmWaterUv1 : vAdmMsUv;
+          vec2 wUvSmall = waveUv * max(uAdmWaterWaveParams.x, 0.001) + uAdmWaterWaveParams.zw * uAdmWaterTime + flowOff;
+          vec2 wUvLarge = waveUv * max(uAdmWaterWaveParams.y, 0.001) - vec2(uAdmWaterWaveParams.w, -uAdmWaterWaveParams.z) * 0.5 * uAdmWaterTime + flowOff * 0.5;
           float eps = 0.05;
           float h0 = admWaterWaveNoise(wUvSmall) * 0.4 + admWaterWaveNoise(wUvLarge) * 0.6;
           float hx = admWaterWaveNoise(wUvSmall + vec2(eps, 0.0)) * 0.4 + admWaterWaveNoise(wUvLarge + vec2(eps, 0.0)) * 0.6;
           float hy = admWaterWaveNoise(wUvSmall + vec2(0.0, eps)) * 0.4 + admWaterWaveNoise(wUvLarge + vec2(0.0, eps)) * 0.6;
-          vec3 wavePerturb = vec3((h0 - hx) * 1.4, (h0 - hy) * 1.4, 0.0);
-          normal = normalize(normal + wavePerturb);
+          vec3 waveNormal = normalize(vec3((h0 - hx) * (0.5 / eps), (h0 - hy) * (0.5 / eps), 1.0));
+          #ifdef ADM_MS_WATER_NORMAL
+          if (uAdmWaterTextureParams.x > 0.5) {
+            vec3 waveSample = texture2D(uAdmWaterNormalMap, wUvSmall).xyz * 2.0 - 1.0
+              + texture2D(uAdmWaterNormalMap, wUvLarge).xyz * 2.0 - 1.0;
+            waveNormal = dot(waveSample, waveSample) > 1e-12
+              ? normalize(waveSample) : vec3(0.0, 0.0, 1.0);
+          }
+          #endif
+          vec3 dp1 = dFdx(-vViewPosition);
+          vec3 dp2 = dFdy(-vViewPosition);
+          vec2 duv1 = dFdx(waveUv);
+          vec2 duv2 = dFdy(waveUv);
+          vec3 tangent = dp1 * duv2.y - dp2 * duv1.y;
+          vec3 bitangent = -dp1 * duv2.x + dp2 * duv1.x;
+          float frameScale = max(dot(tangent, tangent), dot(bitangent, bitangent));
+          if (frameScale > 1e-12) {
+            float invScale = inversesqrt(frameScale);
+            normal = normalize(mat3(tangent * invScale, bitangent * invScale, normal) * waveNormal);
+          }
         }`
+      )
+      .replace(
+        '#include <lights_physical_fragment>',
+        `#include <lights_physical_fragment>
+        #ifdef ADM_MS_MACRO_NORMAL
+        if (uAdmMacroNormalParams.z > 0.0) {
+          vec2 macroNormalUv = uAdmMacroNormalParams.y > 0.5
+            ? vAdmMsWorldPos.xz
+            : (uAdmMacroNormalParams.x > 0.5 ? vAdmWaterUv1 : vAdmMsUv);
+          vec3 sampleNormal = texture2D(uAdmMacroNormalMap, macroNormalUv).xyz * 2.0 - 1.0;
+          if (uAdmMacroNormalParams.w > 0.5) {
+            sampleNormal.z = sqrt(max(0.0, 1.0 - dot(sampleNormal.xy, sampleNormal.xy)));
+          }
+          sampleNormal.xy *= uAdmMacroNormalParams.z;
+          sampleNormal = dot(sampleNormal, sampleNormal) > 1e-12
+            ? normalize(sampleNormal) : vec3(0.0, 0.0, 1.0);
+          vec3 dp1 = dFdx(-vViewPosition);
+          vec3 dp2 = dFdy(-vViewPosition);
+          vec2 duv1 = dFdx(macroNormalUv);
+          vec2 duv2 = dFdy(macroNormalUv);
+          vec3 geomNormal = normalize(nonPerturbedNormal);
+          float determinant = duv1.x * duv2.y - duv1.y * duv2.x;
+          float uvSign = determinant < 0.0 ? -1.0 : 1.0;
+          vec3 tangent = (dp1 * duv2.y - dp2 * duv1.y) * uvSign;
+          vec3 bitangent = (-dp1 * duv2.x + dp2 * duv1.x) * uvSign;
+          tangent -= geomNormal * dot(geomNormal, tangent);
+          if (abs(determinant) > 1e-12 && dot(tangent, tangent) > 1e-12 && dot(bitangent, bitangent) > 1e-12) {
+            tangent = normalize(tangent);
+            vec3 binormal = normalize(cross(geomNormal, tangent));
+            binormal *= dot(binormal, bitangent) < 0.0 ? -1.0 : 1.0;
+            vec3 baseNormal = normalize(vec3(dot(normal, tangent), dot(normal, binormal), dot(normal, geomNormal)));
+            vec3 rnmT = baseNormal + vec3(0.0, 0.0, 1.0);
+            vec3 rnmU = sampleNormal * vec3(-1.0, -1.0, 1.0);
+            vec3 combined = rnmT * dot(rnmT, rnmU) - rnmU * rnmT.z;
+            if (dot(combined, combined) > 1e-12) {
+              normal = normalize(mat3(tangent, binormal, geomNormal) * combined);
+            }
+          }
+        }
+        #endif
+        #ifdef ADM_MS_MACRO_COLOR
+        if (uAdmMacroColorParams.x > 0.5) {
+          vec2 macroUv = uAdmMacroColorParams.z > 0.5
+            ? vAdmMsWorldPos.xz
+            : (uAdmMacroColorParams.y > 0.5 ? vAdmWaterUv1 : vAdmMsUv);
+          vec3 macroColor = texture2D(uAdmMacroColorMap, macroUv).rgb;
+          vec3 macroResult = uAdmMacroColorBlend > 0.5
+            ? macroColor : diffuseColor.rgb * macroColor;
+          diffuseColor.rgb = mix(diffuseColor.rgb, macroResult, uAdmMacroColorParams.w);
+        }
+        #endif
+        vec2 admDirtUv = uAdmSurfaceMaskParams.y > 0.5 ? vAdmWaterUv1 : vAdmMsUv;
+        vec2 admWeatherUv = uAdmSurfaceMaskParams.w > 0.5 ? vAdmWaterUv1 : vAdmMsUv;
+        float admDirtMask = 1.0;
+        float admWeatherMask = 1.0;
+        #ifdef ADM_MS_DIRT
+        if (uAdmSurfaceMaskParams.x > 0.5) admDirtMask = texture2D(uAdmDirtMask, admDirtUv).r;
+        #endif
+        #ifdef ADM_MS_WEATHER
+        if (uAdmSurfaceMaskParams.z > 0.5) admWeatherMask = texture2D(uAdmWeatherMask, admWeatherUv).r;
+        #endif
+        float admDirt = clamp(uAdmDirtParams.x * admDirtMask, 0.0, 1.0);
+        float admWeather = clamp(uAdmDirtParams.z * admWeatherMask, 0.0, 1.0);
+        #ifdef ADM_MS_OVERLAY_COLOR
+        if (uAdmOverlayParams.y > 0.5) {
+          vec2 overlayUv = uAdmOverlayParams.z > 0.5 ? vAdmWaterUv1 : vAdmMsUv;
+          vec2 overlayMaskUv = uAdmOverlayMaskUv > 0.5 ? vAdmWaterUv1 : vAdmMsUv;
+          vec4 overlayColor = texture2D(uAdmOverlayColor, overlayUv);
+          float overlayMask = 1.0;
+          #ifdef ADM_MS_OVERLAY_MASK
+          if (uAdmOverlayParams.w > 0.5) overlayMask = texture2D(uAdmOverlayMask, overlayMaskUv).r;
+          #endif
+          diffuseColor.rgb = mix(diffuseColor.rgb, overlayColor.rgb,
+            clamp(uAdmOverlayParams.x * overlayMask * overlayColor.a, 0.0, 1.0));
+        }
+        #endif
+        diffuseColor.rgb = mix(diffuseColor.rgb, uAdmDirtTint, admDirt);
+        diffuseColor.rgb = mix(diffuseColor.rgb, uAdmWeatherTint, admWeather);
+        float admEdgeMask = 0.0;
+        #ifdef ADM_MS_EDGE_WEAR
+        if (uAdmEdgeWearParams.y > 0.5) {
+          vec2 edgeUv = uAdmEdgeWearParams.z > 0.5 ? vAdmWaterUv1 : vAdmMsUv;
+          admEdgeMask = texture2D(uAdmEdgeWearMask, edgeUv).r;
+        }
+        #endif
+        float admEdgeBinding = admMsSampleBinding(uAdmEdgeWearParams.w);
+        if (admEdgeBinding >= 0.0) {
+          admEdgeMask = uAdmEdgeWearParams.y > 0.5 ? admEdgeMask * admEdgeBinding : admEdgeBinding;
+        }
+        float admEdgeWear = clamp(uAdmEdgeWearParams.x * admEdgeMask, 0.0, 1.0);
+        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.82), admEdgeWear);
+        metalnessFactor = mix(metalnessFactor, 0.9, admEdgeWear);
+        material.diffuseColor = diffuseColor.rgb;
+        material.diffuseContribution = diffuseColor.rgb * (1.0 - metalnessFactor);
+        material.metalness = metalnessFactor;
+        material.specularColorBlended = mix(material.specularColor, diffuseColor.rgb, metalnessFactor);
+        material.roughness = mix(material.roughness, 0.92, admDirt);
+        material.roughness = mix(material.roughness, 0.92, admWeather);
+        material.roughness = mix(material.roughness, 0.25, admEdgeWear);`
+      )
+      .replace(
+        '#include <lights_fragment_begin>',
+        `if (uAdmFlakeParams.y > 0.0) {
+          vec2 cell = floor(vAdmMsUv * uAdmFlakeParams.x);
+          vec2 seed = uAdmFlakeParams.zw;
+          float occupancy = fract(sin(dot(cell + seed, vec2(127.1, 311.7))) * 43758.5453);
+          float angle = 6.2831853 * fract(sin(dot(cell + seed, vec2(269.5, 183.3))) * 43758.5453);
+          float amount = uAdmFlakeParams.y * step(0.7, occupancy);
+          vec3 dp1 = dFdx(-vViewPosition);
+          vec3 dp2 = dFdy(-vViewPosition);
+          vec2 duv1 = dFdx(vAdmMsUv);
+          vec2 duv2 = dFdy(vAdmMsUv);
+          vec3 tangent = dp1 * duv2.y - dp2 * duv1.y;
+          vec3 bitangent = -dp1 * duv2.x + dp2 * duv1.x;
+          float frameScale = max(dot(tangent, tangent), dot(bitangent, bitangent));
+          if (frameScale > 1e-12) {
+            float invScale = inversesqrt(frameScale);
+            normal = normalize(normal + (tangent * cos(angle) + bitangent * sin(angle)) * invScale * amount * 0.35);
+            material.roughness = mix(material.roughness, 0.12, amount);
+          }
+        }
+        #include <lights_fragment_begin>`
       )
       .replace(
         '#include <lights_fragment_end>',
@@ -356,7 +595,10 @@ function attachMaterialSystemShaderHook(
         if (uAdmFamilyKind == 2) {
           float scatter = clamp(uAdmOrganicParams.x, 0.0, 1.0);
           float thinT = clamp(uAdmOrganicParams.y, 0.0, 1.0);
-          float thickMask = uAdmOrganicParams.w > 0.5 ? texture2D(uAdmThicknessMap, vAdmMsUv).r : 1.0;
+          float thickMask = 1.0;
+          #ifdef ADM_MS_THICKNESS
+          if (uAdmOrganicParams.w > 0.5) thickMask = texture2D(uAdmThicknessMap, vAdmMsUv).r;
+          #endif
           vec3 viewDir = normalize(vViewPosition);
           vec3 nDir = normalize(normal);
           float wrapFactor = clamp(1.0 - abs(dot(nDir, viewDir)), 0.0, 1.0);
@@ -381,22 +623,73 @@ function attachMaterialSystemShaderHook(
           }
         } else if (uAdmFamilyKind == 4) {
           // Dedicated Water Fresnel, depth-dependent absorption, and shoreline foam
-          vec3 viewDir = normalize(vViewPosition);
+          vec3 viewDir = uAdmWaterSceneFlags.z > 0.5
+            ? normalize(vViewPosition) : vec3(0.0, 0.0, 1.0);
           float ndotv = clamp(abs(dot(normalize(normal), viewDir)), 0.0, 1.0);
           float fresnel = 0.02 + 0.98 * pow(1.0 - ndotv, 5.0);
           float clarity = max(uAdmWaterDepthParams.x, 0.01);
-          float depthM = max(uAdmWaterDepthParams.y, 0.0);
+          float depthM = uAdmWaterHasDepthValue > 0.5 ? max(uAdmWaterDepthParams.y, 0.0) : 0.0;
+          float hasWaterDepth = uAdmWaterHasDepthValue;
+          float sceneDistance = vViewPosition.z;
+          vec2 screenUv = gl_FragCoord.xy / max(uAdmWaterSceneParams.xy, vec2(1.0));
+          #ifdef ADM_MS_WATER_SCENE
+          if (uAdmWaterSceneFlags.x > 0.5) {
+            float sceneDepth = texture2D(uAdmWaterSceneDepth, screenUv).r;
+            if (sceneDepth < 0.999999 && sceneDepth > gl_FragCoord.z) {
+              float nearPlane = uAdmWaterSceneParams.z;
+              float farPlane = uAdmWaterSceneParams.w;
+              sceneDistance = uAdmWaterSceneFlags.z > 0.5
+                ? (nearPlane * farPlane) / (farPlane - sceneDepth * (farPlane - nearPlane))
+                : mix(nearPlane, farPlane, sceneDepth);
+              float rayScale = uAdmWaterSceneFlags.z > 0.5
+                ? length(vViewPosition) / max(vViewPosition.z, 1e-5) : 1.0;
+              depthM = max(sceneDistance - vViewPosition.z, 0.0) * rayScale;
+              hasWaterDepth = 1.0;
+            } else {
+              hasWaterDepth = 0.0;
+              depthM = 0.0;
+            }
+          }
+          #endif
           float absorb = clamp(1.0 - exp(-depthM / clarity), 0.0, 1.0);
           vec3 waterBody = mix(uAdmWaterTint, uAdmWaterAbsorption, absorb);
-          vec3 skyReflect = vec3(0.75, 0.85, 0.95);
-          vec3 waterOut = mix(waterBody, skyReflect, fresnel);
+          vec3 waterOut = waterBody;
+          #ifdef ADM_MS_WATER_SCENE
+          if (hasWaterDepth > 0.5 && uAdmWaterSceneFlags.y > 0.5) {
+            vec2 refractionUv = screenUv;
+            vec3 waterNormal = normalize(normal);
+            if (dot(waterNormal, viewDir) < 0.0) waterNormal = -waterNormal;
+            vec3 refractedRay = refract(-viewDir, waterNormal, 1.0 / 1.333);
+            if (refractedRay.z < -1e-5) {
+              float travel = max(sceneDistance - vViewPosition.z, 0.0) / -refractedRay.z;
+              vec3 refractedPosition = -vViewPosition + refractedRay * travel;
+              vec4 refractedClip = uAdmWaterProjection * vec4(refractedPosition, 1.0);
+              if (refractedClip.w > 1e-5) {
+                vec2 candidate = refractedClip.xy / refractedClip.w * 0.5 + 0.5;
+                if (all(greaterThanEqual(candidate, vec2(0.0))) && all(lessThanEqual(candidate, vec2(1.0)))) {
+                  float candidateDepth = texture2D(uAdmWaterSceneDepth, candidate).r;
+                  if (candidateDepth < 0.999999 && candidateDepth > gl_FragCoord.z) {
+                    refractionUv = candidate;
+                  }
+                }
+              }
+            }
+            vec3 sceneColor = texture2D(uAdmWaterSceneColor, refractionUv).rgb;
+            waterOut = mix(sceneColor, waterOut, absorb);
+          }
+          #endif
           float foamStr = clamp(uAdmWaterDepthParams.z, 0.0, 1.0);
-          float foamMask = uAdmWaterHasFoamMask > 0.5 ? texture2D(uAdmWaterFoamMask, vAdmMsUv).r : 1.0;
+          vec2 foamUv = uAdmWaterFoamUvSet > 0.5 ? vAdmWaterUv1 : vAdmMsUv;
+          float foamMask = hasWaterDepth;
+          #ifdef ADM_MS_WATER_FOAM
+          if (uAdmWaterHasFoamMask > 0.5) foamMask = texture2D(uAdmWaterFoamMask, foamUv).r;
+          #endif
           float shoreWidth = max(uAdmWaterDepthParams.w, 0.0);
-          float shoreFactor = shoreWidth > 0.0 ? clamp(1.0 - depthM / shoreWidth, 0.0, 1.0) : 1.0;
+          float shoreFactor = hasWaterDepth > 0.5 && shoreWidth > 0.0
+            ? clamp(1.0 - depthM / shoreWidth, 0.0, 1.0) : 1.0;
           float foam = clamp(foamStr * foamMask * shoreFactor, 0.0, 1.0);
-          reflectedLight.directDiffuse = mix(reflectedLight.directDiffuse * 0.25 + waterOut * 0.75, vec3(0.95, 0.98, 1.0), foam);
-          reflectedLight.indirectSpecular += skyReflect * fresnel * (1.0 - foam) * 0.35;
+          reflectedLight.directDiffuse = mix(waterOut * (1.0 - fresnel), vec3(0.95, 0.98, 1.0), foam);
+          reflectedLight.indirectDiffuse = vec3(0.0);
         }`
       )
       .replace(
@@ -423,12 +716,27 @@ export function updateAdmWaterRuntimeResources(
   }
   if (typeof resources.depthMeters === 'number' && Number.isFinite(resources.depthMeters)) {
     uniforms.uAdmWaterDepthParams.value.y = Math.max(0, resources.depthMeters);
+    uniforms.uAdmWaterHasDepthValue.value = 1.0;
   }
-  uniforms.uAdmWaterHasSceneDepth.value = resources.sceneDepthTexture ? 1.0 : 0.0;
+  if (resources.viewportSize && resources.camera) {
+    uniforms.uAdmWaterSceneParams.value.set(
+      resources.viewportSize.x, resources.viewportSize.y, resources.camera.near, resources.camera.far
+    );
+    uniforms.uAdmWaterSceneFlags.value.z = 'isPerspectiveCamera' in resources.camera ? 1 : 0;
+    uniforms.uAdmWaterProjection.value.copy(resources.camera.projectionMatrix);
+  }
+  if ('sceneDepthTexture' in resources) {
+    uniforms.uAdmWaterSceneDepth.value = resources.sceneDepthTexture ?? null;
+    uniforms.uAdmWaterSceneFlags.value.x = resources.sceneDepthTexture && resources.viewportSize && resources.camera ? 1 : 0;
+  }
+  if ('refractionTexture' in resources) {
+    uniforms.uAdmWaterSceneColor.value = resources.refractionTexture ?? null;
+    uniforms.uAdmWaterSceneFlags.value.y = resources.refractionTexture && resources.viewportSize && resources.camera ? 1 : 0;
+  }
   material.userData.admWaterRuntimeResourcesAvailable = {
-    sceneDepth: Boolean(resources.sceneDepthTexture),
-    reflection: Boolean(resources.reflectionTexture),
-    refraction: Boolean(resources.refractionTexture),
+    sceneDepth: uniforms.uAdmWaterSceneFlags.value.x > 0,
+    reflection: false,
+    refraction: uniforms.uAdmWaterSceneFlags.value.y > 0,
   };
 }
 
@@ -600,7 +908,9 @@ export function applyAdmPbrMaterialSystemAnimation(
     const wRough = typeof familyParams.surface_roughness === 'number'
       ? THREE.MathUtils.clamp(familyParams.surface_roughness, 0, 1)
       : 0.05;
+    material.color.setRGB(wTint[0], wTint[1], wTint[2]);
     material.roughness = wRough;
+    if (isPhysicalMaterial(material)) material.ior = 1.333;
     if (uniforms) {
       uniforms.uAdmWaterTint.value.setRGB(wTint[0], wTint[1], wTint[2]);
       uniforms.uAdmWaterDepthParams.value.x = wClarity;
@@ -706,7 +1016,7 @@ export function applyAdmPbrMaterialSystemAnimation(
   }
 
   const flakesFeature = features.find((item) => item.id === 'adm.feature.metallic_flakes');
-  if (flakesFeature && isPhysicalMaterial(material)) {
+  if (flakesFeature && uniforms) {
     const intensity = typeof flakesFeature.parameters?.intensity === 'number'
       ? THREE.MathUtils.clamp(flakesFeature.parameters.intensity, 0, 1)
       : 0.25;
@@ -716,14 +1026,7 @@ export function applyAdmPbrMaterialSystemAnimation(
     const seed = typeof flakesFeature.parameters?.seed === 'number'
       ? flakesFeature.parameters.seed >>> 0
       : 0;
-    const deterministicVariation = (
-      ((seed ^ (Math.trunc(scale) * 2654435761)) >>> 0) % 1000
-    ) / 1000 - 0.5;
-    material.metalness = THREE.MathUtils.clamp(
-      material.metalness + deterministicVariation * intensity,
-      0,
-      1
-    );
+    uniforms.uAdmFlakeParams.value.set(scale, intensity, seed & 0xffff, seed >>> 16);
   }
 
   const subsurfaceFeature = features.find((item) =>
@@ -781,6 +1084,12 @@ export function applyAdmPbrMaterialSystemAnimation(
   }
 
   const wavesFeature = features.find((item) => item.id === 'adm.feature.water_waves');
+  if (uniforms && familyId === 'adm.family.water') {
+    uniforms.uAdmWaterWavesEnabled.value = wavesFeature ? 1 : 0;
+    uniforms.uAdmWaterTextureParams.value.x = textureMaps?.waterNormalMap && showTextures ? 1 : 0;
+    uniforms.uAdmWaterTextureParams.value.z = textureMaps?.waterFlowMap && showTextures ? 1 : 0;
+    uniforms.uAdmWaterHasFoamMask.value = textureMaps?.waterFoamMaskMap && showTextures ? 1 : 0;
+  }
   if (wavesFeature) {
     const speed = Array.isArray(wavesFeature.parameters?.speed)
       ? wavesFeature.parameters.speed
@@ -843,6 +1152,7 @@ export function applyAdmPbrMaterialSystemAnimation(
     const dTint = readLinearRgb(dirtFeature.parameters?.tint) ?? [0.18, 0.14, 0.1];
     uniforms.uAdmDirtParams.value.x = dStr;
     uniforms.uAdmDirtTint.value.setRGB(dTint[0], dTint[1], dTint[2]);
+    uniforms.uAdmSurfaceMaskParams.value.x = textureMaps?.dirtMaskMap && showTextures ? 1 : 0;
   }
 
   const weatherFeature = features.find((item) => item.id === 'adm.feature.weathering');
@@ -853,6 +1163,22 @@ export function applyAdmPbrMaterialSystemAnimation(
     const wTint = readLinearRgb(weatherFeature.parameters?.tint) ?? [0.5, 0.5, 0.5];
     uniforms.uAdmDirtParams.value.z = wStr;
     uniforms.uAdmWeatherTint.value.setRGB(wTint[0], wTint[1], wTint[2]);
+    uniforms.uAdmSurfaceMaskParams.value.z = textureMaps?.weatheringMaskMap && showTextures ? 1 : 0;
+  }
+
+  const edgeWearFeature = features.find((item) => item.id === 'adm.feature.edge_wear');
+  if (edgeWearFeature && uniforms) {
+    uniforms.uAdmEdgeWearParams.value.x = typeof edgeWearFeature.parameters?.strength === 'number'
+      ? THREE.MathUtils.clamp(edgeWearFeature.parameters.strength, 0, 1) : 0;
+    uniforms.uAdmEdgeWearParams.value.y = textureMaps?.edgeWearMaskMap && showTextures ? 1 : 0;
+  }
+
+  const overlayFeature = features.find((item) => item.id === 'adm.feature.surface_overlay');
+  if (overlayFeature && uniforms) {
+    uniforms.uAdmOverlayParams.value.x = typeof overlayFeature.parameters?.opacity === 'number'
+      ? THREE.MathUtils.clamp(overlayFeature.parameters.opacity, 0, 1) : 0;
+    uniforms.uAdmOverlayParams.value.y = textureMaps?.overlayColorMap && showTextures ? 1 : 0;
+    uniforms.uAdmOverlayParams.value.w = textureMaps?.overlayMaskMap && showTextures ? 1 : 0;
   }
 
   const detailFeature = features.find((item) => item.id === 'adm.feature.detail_maps');
@@ -868,6 +1194,31 @@ export function applyAdmPbrMaterialSystemAnimation(
       Number(scale[1] ?? 4),
       str,
       textureMaps?.detailAlbedoMap && showTextures ? 1 : 0
+    );
+  }
+
+  const macroColorFeature = features.find((item) => item.id === 'adm.feature.macro_color');
+  if (macroColorFeature && uniforms) {
+    const params = macroColorFeature.parameters;
+    uniforms.uAdmMacroColorParams.value.set(
+      textureMaps?.macroColorMap && showTextures ? 1 : 0,
+      textureMaps?.macroColorMap?.channel ?? 0,
+      params?.projection === 'SHARED_WORLD' ? 1 : 0,
+      typeof params?.influence === 'number' ? THREE.MathUtils.clamp(params.influence, 0, 1) : 0.25
+    );
+    uniforms.uAdmMacroColorBlend.value = params?.blend_mode === 'LERP' ? 1 : 0;
+  }
+
+  const macroNormalFeature = features.find((item) => item.id === 'adm.feature.macro_normal');
+  if (macroNormalFeature && uniforms) {
+    const params = macroNormalFeature.parameters;
+    uniforms.uAdmMacroNormalParams.value.set(
+      textureMaps?.macroNormalMap?.channel ?? 0,
+      params?.projection === 'SHARED_WORLD' ? 1 : 0,
+      textureMaps?.macroNormalMap && showTextures
+        ? (typeof params?.strength === 'number' ? THREE.MathUtils.clamp(params.strength, 0, 4) : 1)
+        : 0,
+      textureMaps?.macroNormalMap?.userData.admIsBc5 === true ? 1 : 0
     );
   }
 
@@ -932,6 +1283,7 @@ export function buildAdmPbrMaterial(
     // ADM and glTF use a top-left UV origin.
     texture.flipY = false;
     texture.colorSpace = colorSpace;
+    texture.userData.admIsBc5 = imgInfo.kind === 'BC5';
     texture.wrapS = wrapToThree(sampler.wrapS);
     texture.wrapT = wrapToThree(sampler.wrapT);
     texture.magFilter = sampler.magFilter === 'NEAREST' ? THREE.NearestFilter : THREE.LinearFilter;
@@ -1051,19 +1403,6 @@ export function buildAdmPbrMaterial(
       : 0.4;
     systemRoughness = anisotropyRoughness;
   }
-  if (flakesFeature) {
-    const intensity = typeof flakesFeature.parameters?.intensity === 'number'
-      ? THREE.MathUtils.clamp(flakesFeature.parameters.intensity, 0, 1)
-      : 0.25;
-    const scale = typeof flakesFeature.parameters?.scale === 'number'
-      ? THREE.MathUtils.clamp(flakesFeature.parameters.scale, 1, 4096)
-      : 128;
-    const seed = typeof flakesFeature.parameters?.seed === 'number'
-      ? flakesFeature.parameters.seed >>> 0
-      : 0;
-    const variation = (((seed ^ (Math.trunc(scale) * 2654435761)) >>> 0) % 1000) / 1000 - 0.5;
-    systemMetalness = THREE.MathUtils.clamp(systemMetalness + variation * intensity, 0, 1);
-  }
   if (depthFeature) {
     const absorption = readLinearRgb(depthFeature.parameters?.absorption_color);
     const clarity = typeof depthFeature.parameters?.clarity_m === 'number'
@@ -1079,8 +1418,12 @@ export function buildAdmPbrMaterial(
   }
 
   const detailFeature = msFeatures.find((f) => f.id === 'adm.feature.detail_maps');
+  const macroColorFeature = msFeatures.find((f) => f.id === 'adm.feature.macro_color');
+  const macroNormalFeature = msFeatures.find((f) => f.id === 'adm.feature.macro_normal');
   const dirtFeature = msFeatures.find((f) => f.id === 'adm.feature.dirt');
   const weatherFeature = msFeatures.find((f) => f.id === 'adm.feature.weathering');
+  const edgeWearFeature = msFeatures.find((f) => f.id === 'adm.feature.edge_wear');
+  const overlayFeature = msFeatures.find((f) => f.id === 'adm.feature.surface_overlay');
   const uvTransformFeature = msFeatures.find((f) => f.id === 'adm.feature.uv_transform');
   const fiberDirFeature = msFeatures.find((f) => f.id === 'adm.feature.fiber_direction');
   const wavesFeature = msFeatures.find((f) => f.id === 'adm.feature.water_waves');
@@ -1093,8 +1436,37 @@ export function buildAdmPbrMaterial(
   const detailNormalMap = isAdmTextureRef(detailFeature?.parameters?.normal_texture)
     ? resolveTextureSlot(detailFeature.parameters.normal_texture, THREE.NoColorSpace)
     : null;
+  const macroColorMap = isAdmTextureRef(macroColorFeature?.parameters?.texture)
+    ? resolveTextureSlot(macroColorFeature.parameters.texture, THREE.SRGBColorSpace)
+    : null;
+  const macroNormalMap = isAdmTextureRef(macroNormalFeature?.parameters?.texture)
+    && (macroNormalFeature.parameters.projection === 'SHARED_WORLD'
+      || (macroNormalFeature.parameters.texture.texCoord ?? 0) <= 1)
+    ? resolveTextureSlot(macroNormalFeature.parameters.texture, THREE.NoColorSpace)
+    : null;
   const thicknessMap = isAdmTextureRef(subsurfaceFeature?.parameters?.thickness_texture)
     ? resolveTextureSlot(subsurfaceFeature.parameters.thickness_texture, THREE.NoColorSpace)
+    : null;
+  const dirtMaskMap = isAdmTextureRef(dirtFeature?.parameters?.mask_texture)
+    ? resolveTextureSlot(dirtFeature.parameters.mask_texture, THREE.NoColorSpace)
+    : null;
+  const weatheringMaskMap = isAdmTextureRef(weatherFeature?.parameters?.mask_texture)
+    ? resolveTextureSlot(weatherFeature.parameters.mask_texture, THREE.NoColorSpace)
+    : null;
+  const edgeWearMaskMap = isAdmTextureRef(edgeWearFeature?.parameters?.mask_texture)
+    ? resolveTextureSlot(edgeWearFeature.parameters.mask_texture, THREE.NoColorSpace)
+    : null;
+  const overlayColorMap = isAdmTextureRef(overlayFeature?.parameters?.color_texture)
+    ? resolveTextureSlot(overlayFeature.parameters.color_texture, THREE.SRGBColorSpace)
+    : null;
+  const overlayMaskMap = isAdmTextureRef(overlayFeature?.parameters?.mask_texture)
+    ? resolveTextureSlot(overlayFeature.parameters.mask_texture, THREE.NoColorSpace)
+    : null;
+  const waterNormalMap = isAdmTextureRef(wavesFeature?.parameters?.normal_texture)
+    ? resolveTextureSlot(wavesFeature.parameters.normal_texture, THREE.NoColorSpace)
+    : null;
+  const waterFlowMap = isAdmTextureRef(flowFeature?.parameters?.flow_texture)
+    ? resolveTextureSlot(flowFeature.parameters.flow_texture, THREE.NoColorSpace)
     : null;
   const waterFoamMaskMap = isAdmTextureRef(foamFeature?.parameters?.mask_texture)
     ? resolveTextureSlot(foamFeature.parameters.mask_texture, THREE.NoColorSpace)
@@ -1131,7 +1503,16 @@ export function buildAdmPbrMaterial(
     emissiveMap,
     detailAlbedoMap,
     detailNormalMap,
+    macroColorMap,
+    macroNormalMap,
     thicknessMap,
+    dirtMaskMap,
+    weatheringMaskMap,
+    edgeWearMaskMap,
+    overlayColorMap,
+    overlayMaskMap,
+    waterNormalMap,
+    waterFlowMap,
     waterFoamMaskMap,
   };
   const materialParameters = {
@@ -1181,9 +1562,14 @@ export function buildAdmPbrMaterial(
     familyId === 'adm.family.organic' ||
     familyId === 'adm.family.fiber' ||
     familyId === 'adm.family.water' ||
+    Boolean(flakesFeature) ||
     Boolean(detailFeature) ||
+    Boolean(macroColorFeature) ||
+    Boolean(macroNormalFeature) ||
     Boolean(dirtFeature) ||
     Boolean(weatherFeature) ||
+    Boolean(edgeWearFeature) ||
+    Boolean(overlayFeature) ||
     hasVertexBindings;
 
   if (needsCustomHook) {
@@ -1201,7 +1587,39 @@ export function buildAdmPbrMaterial(
     uniforms.uAdmOrganicParams.value.w = thicknessMap && showTextures ? 1.0 : 0.0;
     uniforms.uAdmWaterFoamMask.value = waterFoamMaskMap;
     uniforms.uAdmWaterHasFoamMask.value = waterFoamMaskMap && showTextures ? 1.0 : 0.0;
+    uniforms.uAdmWaterFoamUvSet.value = waterFoamMaskMap?.channel ?? 0;
+    uniforms.uAdmWaterNormalMap.value = waterNormalMap;
+    uniforms.uAdmWaterFlowMap.value = waterFlowMap;
+    uniforms.uAdmWaterTextureParams.value.set(
+      waterNormalMap && showTextures ? 1 : 0, waterNormalMap?.channel ?? 0,
+      waterFlowMap && showTextures ? 1 : 0, waterFlowMap?.channel ?? 0
+    );
     uniforms.uAdmDetailAlbedoMap.value = detailAlbedoMap;
+    uniforms.uAdmMacroColorMap.value = macroColorMap;
+    uniforms.uAdmMacroNormalMap.value = macroNormalMap;
+    uniforms.uAdmDirtMask.value = dirtMaskMap;
+    uniforms.uAdmWeatherMask.value = weatheringMaskMap;
+    uniforms.uAdmEdgeWearMask.value = edgeWearMaskMap;
+    uniforms.uAdmEdgeWearParams.value.z = edgeWearMaskMap?.channel ?? 0;
+    const edgeBinding = msExt?.vertexBindings.find((binding) =>
+      binding.semantic === 'EFFECT_MASK' && binding.featureInstanceId === edgeWearFeature?.instanceId
+      && binding.parameterId === 'strength'
+    );
+    if (edgeBinding) {
+      const channel = { R: 0, G: 1, B: 2, A: 3 }[edgeBinding.channel];
+      uniforms.uAdmEdgeWearParams.value.w = (edgeBinding.attribute === 'COLOR_1' ? 4 : 0) + channel;
+    }
+    uniforms.uAdmSurfaceMaskParams.value.set(
+      dirtMaskMap && showTextures ? 1 : 0, dirtMaskMap?.channel ?? 0,
+      weatheringMaskMap && showTextures ? 1 : 0, weatheringMaskMap?.channel ?? 0
+    );
+    uniforms.uAdmOverlayColor.value = overlayColorMap;
+    uniforms.uAdmOverlayMask.value = overlayMaskMap;
+    uniforms.uAdmOverlayParams.value.set(
+      0, overlayColorMap && showTextures ? 1 : 0, overlayColorMap?.channel ?? 0,
+      overlayMaskMap && showTextures ? 1 : 0
+    );
+    uniforms.uAdmOverlayMaskUv.value = overlayMaskMap?.channel ?? 0;
 
     if (hasVertexBindings && msExt?.vertexBindings) {
       const chMap: Record<string, number> = { R: 0, G: 1, B: 2, A: 3 };
@@ -1218,7 +1636,8 @@ export function buildAdmPbrMaterial(
     attachMaterialSystemShaderHook(
       material,
       uniforms,
-      `${familyId ?? 'std'}_${hasVertexBindings ? 'vb' : 'novb'}`
+      `${familyId ?? 'std'}_${hasVertexBindings ? 'vb' : 'novb'}`,
+      textureMaps
     );
   }
 

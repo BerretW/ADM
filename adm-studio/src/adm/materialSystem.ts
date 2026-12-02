@@ -1,5 +1,5 @@
 import { MATERIAL_REGISTRY } from './materialRegistry.generated';
-import type { ValidationIssue } from './types';
+import type { AdmModelDocument, ValidationIssue } from './types';
 
 type JsonObject = Record<string, unknown>;
 
@@ -29,6 +29,7 @@ interface RegistryModule {
   requires: readonly string[];
   conflicts: readonly string[];
   parameters: readonly RegistryParameter[];
+  fallback?: { mode: string; reportCode: string; behavior: string };
 }
 
 const families: readonly RegistryFamily[] = MATERIAL_REGISTRY.families;
@@ -485,7 +486,7 @@ const STUDIO_FAMILY_STATUS: Record<string, { status: MaterialCapabilityStatus; r
   },
   'adm.family.water': {
     status: 'PREVIEW_APPROXIMATION',
-    reason: 'Water renders animated multi-scale wave normals, Fresnel reflection, depth absorption, shoreline foam, flow advection, and bounded displacement; screen-space refraction uses runtime resources when provided.',
+    reason: 'Water samples scene depth and screen-space refracted color when available; reflection, refraction, absorption, and foam remain approximations.',
   },
   'adm.family.interactive_surface': {
     status: 'FULLY_IMPLEMENTED',
@@ -502,8 +503,8 @@ const STUDIO_FEATURE_STATUS: Record<string, MaterialCapabilityStatus> = {
   'adm.feature.fiber_direction': 'FULLY_IMPLEMENTED',
   'adm.feature.detail_maps': 'FULLY_IMPLEMENTED',
   'adm.feature.uv_transform': 'FULLY_IMPLEMENTED',
-  'adm.feature.dirt': 'FULLY_IMPLEMENTED',
-  'adm.feature.weathering': 'FULLY_IMPLEMENTED',
+  'adm.feature.dirt': 'PREVIEW_APPROXIMATION',
+  'adm.feature.weathering': 'PREVIEW_APPROXIMATION',
   'adm.feature.vertex_masks': 'FULLY_IMPLEMENTED',
   'adm.feature.height_blending': 'FULLY_IMPLEMENTED',
   'adm.feature.parallax_mapping': 'FULLY_IMPLEMENTED',
@@ -511,23 +512,71 @@ const STUDIO_FEATURE_STATUS: Record<string, MaterialCapabilityStatus> = {
   'adm.feature.thin_transmission': 'FULLY_IMPLEMENTED',
   'adm.feature.subsurface_scattering': 'PREVIEW_APPROXIMATION',
   'adm.feature.metallic_flakes': 'PREVIEW_APPROXIMATION',
-  'adm.feature.water_waves': 'FULLY_IMPLEMENTED',
-  'adm.feature.water_foam': 'FULLY_IMPLEMENTED',
-  'adm.feature.water_depth_absorption': 'FULLY_IMPLEMENTED',
-  'adm.feature.water_flow': 'FULLY_IMPLEMENTED',
+  'adm.feature.water_waves': 'PREVIEW_APPROXIMATION',
+  'adm.feature.water_foam': 'PREVIEW_APPROXIMATION',
+  'adm.feature.water_depth_absorption': 'PREVIEW_APPROXIMATION',
+  'adm.feature.water_flow': 'PREVIEW_APPROXIMATION',
   'adm.feature.interactive_runtime_surface': 'FULLY_IMPLEMENTED',
   'adm.feature.macro_color': 'PREVIEW_APPROXIMATION',
   'adm.feature.macro_normal': 'PREVIEW_APPROXIMATION',
-  'adm.feature.triplanar_projection': 'PREVIEW_APPROXIMATION',
+  'adm.feature.triplanar_projection': 'REFERENCE_ONLY',
   'adm.feature.anti_tiling': 'REFERENCE_ONLY',
   'adm.feature.stochastic_sampling': 'REFERENCE_ONLY',
   'adm.feature.parallax_self_shadow': 'REFERENCE_ONLY',
-  'adm.feature.material_displacement': 'PREVIEW_APPROXIMATION',
+  'adm.feature.material_displacement': 'REFERENCE_ONLY',
   'adm.feature.material_distance_lod': 'REFERENCE_ONLY',
   'adm.feature.edge_wear': 'PREVIEW_APPROXIMATION',
   'adm.feature.surface_overlay': 'PREVIEW_APPROXIMATION',
-  'adm.feature.tint_palette': 'PREVIEW_APPROXIMATION',
+  'adm.feature.tint_palette': 'REFERENCE_ONLY',
 };
+
+export function materialSystemPreviewSupport(doc: AdmModelDocument | null | undefined): {
+  required: string[];
+  optional: string[];
+} {
+  const required: string[] = [];
+  const optional: string[] = [];
+  for (const [materialIndex, material] of (doc?.materials ?? []).entries()) {
+    const payload = material?.extensions?.ADM_material_system_v1;
+    if (!isObject(payload) || !Array.isArray(payload.features)) continue;
+    const seen = new Set<string>();
+    for (const feature of payload.features) {
+      if (!isObject(feature) || typeof feature.id !== 'string') continue;
+      const identity = `${feature.id}@${String(feature.version)}`;
+      const module = modules.find((item) => item.id === feature.id && item.version === feature.version);
+      const status = module ? STUDIO_FEATURE_STATUS[feature.id] : undefined;
+      const duplicate = seen.has(feature.id);
+      seen.add(feature.id);
+      const label = `materials[${materialIndex}] ${identity}/${String(feature.instanceId)}`;
+      const parameters = isObject(feature.parameters) ? feature.parameters : {};
+      const texture: JsonObject = isObject(parameters.texture) ? parameters.texture : {};
+      const unsupportedMacroUv = feature.id === 'adm.feature.macro_normal'
+        && parameters.projection !== 'SHARED_WORLD'
+        && typeof texture.texCoord === 'number' && texture.texCoord > 1;
+      if (!duplicate && !unsupportedMacroUv && status && status !== 'REFERENCE_ONLY' && status !== 'UNSUPPORTED_CAPABILITY') {
+        if (feature.id === 'adm.feature.edge_wear') {
+          const hasTexture = isObject(parameters.mask_texture) && typeof parameters.mask_texture.index === 'number';
+          const hasBinding = Array.isArray(payload.vertexBindings) && payload.vertexBindings.some((binding) =>
+            isObject(binding) && binding.semantic === 'EFFECT_MASK'
+            && binding.featureInstanceId === feature.instanceId && binding.parameterId === 'strength');
+          optional.push(hasTexture || hasBinding
+            ? `${label}: CURVATURE unavailable; USE_AUTHORED_MASK_ONLY`
+            : `${label}: CURVATURE unavailable; MATERIAL_EDGE_WEAR_OMITTED: no authored mask`);
+        }
+        continue;
+      }
+      const cause = duplicate ? 'multiple instances are not rendered'
+        : unsupportedMacroUv ? `texture UV${texture.texCoord} is not rendered`
+          : 'feature is not rendered';
+      if (feature.required !== false || !module?.fallback?.reportCode) {
+        required.push(`${label}: ${cause}`);
+      } else {
+        optional.push(`${label}: ${cause}; ${module.fallback.reportCode}: ${module.fallback.behavior}`);
+      }
+    }
+  }
+  return { required, optional };
+}
 
 export function evaluateMaterialSystemCapabilities(
   payload: unknown,
@@ -551,12 +600,14 @@ export function evaluateMaterialSystemCapabilities(
 
   if (familyId === 'adm.family.water') {
     for (const resId of ['scene_depth', 'scene_reflection', 'scene_refraction']) {
-      if (availableRuntimeResources[resId] === false) {
+      if (resId === 'scene_reflection' || availableRuntimeResources[resId] !== true) {
         entries.push({
           id: resId,
           kind: 'runtime_resource',
           status: 'RUNTIME_RESOURCE_UNAVAILABLE',
-          reason: `Optional runtime resource ${resId} is unavailable; deterministic fallback is active.`,
+          reason: resId === 'scene_reflection'
+            ? 'Studio does not sample a scene reflection texture.'
+            : `Runtime resource ${resId} was not reported available; the water preview uses a fallback.`,
         });
       }
     }

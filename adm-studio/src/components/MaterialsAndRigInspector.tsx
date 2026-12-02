@@ -28,6 +28,7 @@ import {
   SHADER_GROUP_ITEM_LABELS,
   shaderParamGroups,
 } from '../adm/shaders';
+import { evaluateMaterialSystemCapabilities } from '../adm/materialSystem';
 import {
   TextureBindingTarget,
   TextureUploadTargetFormat,
@@ -1089,6 +1090,68 @@ export const MaterialsAndRigInspector: React.FC<MaterialsAndRigInspectorProps> =
                           </div>
                         </div>
                       )}
+
+                      {/* Material System Extension (ADM_material_system_v1) */}
+                      {mat.extensions?.ADM_material_system_v1 && (() => {
+                        const msExt = mat.extensions.ADM_material_system_v1;
+                        const cap = evaluateMaterialSystemCapabilities(msExt);
+                        const statusColor =
+                          cap.overallStatus === 'FULLY_IMPLEMENTED'
+                            ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                            : cap.overallStatus === 'PREVIEW_APPROXIMATION' || cap.overallStatus === 'RUNTIME_RESOURCE_UNAVAILABLE'
+                              ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                              : 'bg-rose-500/20 text-rose-300 border-rose-500/40';
+                        return (
+                          <div className="pt-3 border-t border-slate-800/80 space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                              <span className="font-medium text-cyan-300 flex items-center gap-1.5">
+                                <Layers className="w-3.5 h-3.5" />
+                                <span>
+                                  ADM_material_system_v1@{msExt.version} — {msExt.family.id}@{msExt.family.version}
+                                </span>
+                              </span>
+                              <span className={`px-2 py-0.5 rounded text-[10px] font-mono border ${statusColor}`}>
+                                {cap.overallStatus}
+                              </span>
+                            </div>
+                            {Array.isArray(msExt.family.layers) && msExt.family.layers.length > 0 && (
+                              <div className="text-[11px] text-slate-300 font-mono">
+                                Layers ({msExt.family.layers.length}):{' '}
+                                {msExt.family.layers.map((l) => l.physicalSurfaceId ? `${l.id}[phys:${l.physicalSurfaceId}]` : l.id).join(', ')}
+                              </div>
+                            )}
+                            {msExt.features.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5">
+                                {msExt.features.map((feat) => {
+                                  const fCap = cap.entries.find((e) => e.kind === 'feature' && e.id === feat.id);
+                                  return (
+                                    <span
+                                      key={feat.instanceId}
+                                      title={fCap?.reason || feat.id}
+                                      className="px-2 py-0.5 rounded bg-slate-800/80 border border-slate-700 text-[10px] font-mono text-slate-200"
+                                    >
+                                      {feat.instanceId}: {feat.id.replace('adm.feature.', '')}
+                                      {feat.required ? ' (req)' : ''}
+                                      {fCap && fCap.status !== 'FULLY_IMPLEMENTED' ? ` [${fCap.status}]` : ''}
+                                    </span>
+                                  );
+                                })}
+                              </div>
+                            )}
+                            {msExt.vertexBindings.length > 0 && (
+                              <div className="text-[11px] text-slate-400 font-mono">
+                                Bindings:{' '}
+                                {msExt.vertexBindings
+                                  .map((b) => `${b.attribute}.${b.channel}→${b.semantic}${b.layerId ? `(${b.layerId})` : ''}`)
+                                  .join(', ')}
+                              </div>
+                            )}
+                            <div className="text-[10px] text-slate-500">
+                              External targets ({cap.unverifiedTargets.join(', ')}): UNVERIFIED_TARGET_PLATFORM
+                            </div>
+                          </div>
+                        );
+                      })()}
 
                       {/* Height & Parallax / POM Material Extension (ADM_material_height_v1) */}
                       {mat.extensions?.ADM_material_height_v1 && (() => {

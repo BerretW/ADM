@@ -26,6 +26,7 @@ import {
 } from './adm/fixtures';
 import { convert3DVehicleToAdm } from './adm/fivemVehicleConverter';
 import { detectBinaryImageFormat } from './adm/textures';
+import { materialSystemPreviewSupport } from './adm/materialSystem';
 import { AdmAnimDocument, AdmModelDocument, ParsedAdmContainer } from './adm/types';
 import { parseAndValidateAdm } from './adm/validator';
 import { layeredPreviewLimitations, previewExtensionStatus } from './adm/viewportShader';
@@ -578,6 +579,7 @@ export default function App() {
   const invalidPreviewDeclarations = previewExtensions === null;
   const unsupportedRequired = previewExtensions?.required;
   const unsupportedOptional = previewExtensions?.optional ?? [];
+  const materialPreview = materialSystemPreviewSupport(modelContainer?.doc);
   const layerWarnings = !visibility.forceShaderFallback && visibility.showTextures
     ? layeredPreviewLimitations(modelContainer?.doc) : { atlas: false, legacyTextures: false };
   const unresolvedImages = (modelContainer?.doc?.images ?? [])
@@ -1082,6 +1084,12 @@ export default function App() {
                 <p className="mt-2 break-all">{unsupportedRequired.join(', ')}</p>
                 <p className="mt-2">Soubor můžete dále zkontrolovat v inspektoru a validátoru.</p>
               </div>
+            ) : materialPreview.required.length > 0 ? (
+              <div role="alert" className="p-6 text-sm text-amber-200">
+                <p>3D náhled nelze zobrazit: renderer nepodporuje požadované funkce materiálu.</p>
+                <p className="mt-2 break-all">{materialPreview.required.join('; ')}</p>
+                <p className="mt-2">Soubor můžete dále zkontrolovat v inspektoru a validátoru.</p>
+              </div>
             ) : <AdmViewport3D
               modelContainer={modelContainer}
               animContainer={animContainer}
@@ -1107,9 +1115,11 @@ export default function App() {
               compactSplitView={activeTab !== 'viewport'}
             />}
             {!invalidPreviewDeclarations && unresolvedImages.length === 0 &&
-              unsupportedRequired?.length === 0 && (unsupportedOptional.length > 0 || layerWarnings.atlas || layerWarnings.legacyTextures) && (
+              unsupportedRequired?.length === 0 && materialPreview.required.length === 0 &&
+              (unsupportedOptional.length > 0 || materialPreview.optional.length > 0 || layerWarnings.atlas || layerWarnings.legacyTextures) && (
               <div role="status" className="absolute bottom-4 left-4 right-4 z-20 rounded border border-amber-600 bg-slate-950/95 p-3 text-xs text-amber-200">
                 {unsupportedOptional.length > 0 && <p>Náhled neobsahuje volitelná rozšíření: {unsupportedOptional.join(', ')}.</p>}
+                {materialPreview.optional.length > 0 && <p>Omezení a fallbacky materiálů: {materialPreview.optional.join('; ')}.</p>}
                 {layerWarnings.atlas && <p>Vrstvené textury se převzorkují do atlasů; rozlišení, filtrování, mipy a hranice se mohou lišit od původních textur.</p>}
                 {layerWarnings.legacyTextures && <p>Náhled nevykresluje textury jednotlivých vrstev ADM_material_layers_v1.</p>}
               </div>

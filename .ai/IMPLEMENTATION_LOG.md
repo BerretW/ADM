@@ -1,5 +1,11 @@
 # Implementation log
 
+## 2026-12-02 — M6–M10 Completion (Blender Authoring, Studio Inspector, World Tile Layered Export, Material Lab Fixtures & Compatibility Matrix)
+- **M6 (Blender Authoring):** Added registry-driven `material_system_preset`, `material_system_family`, and `material_system_add_feature` selectors in `adm_blender/blender/props.py`; 5 authoring operators (`adm.material_system_apply_preset`, `adm.material_system_init_family`, `adm.material_system_add_feature`, `adm.material_system_remove_feature`, `adm.material_system_clear`) in `adm_blender/blender/operators.py`; and `draw_material_system_authoring` UI panel with 6-state capability readout in `adm_blender/blender/ui.py`.
+- **M7 (ADM Studio Inspector & Live Viewport):** Added `ADM_material_system_v1` inspection card (family, layers, features, bindings, 6-state capability badge) in `adm-studio/src/components/MaterialsAndRigInspector.tsx` and live `evalTime` water runtime resource updates in `adm-studio/src/components/AdmViewport3D.tsx`.
+- **M8 (World Tile Shared Layered Integration):** Added `ExportSettings.export_material_system` in `appartus_world_tile/awt/adm_export.py` to emit validated `ADM_material_system_v1` `adm.family.layered_surface` payloads with `COLOR_1` bindings while preserving identical colliders and `ADM_physical_surfaces_v1`; verified by `test_material_system_layered_export_validates_and_preserves_colliders`.
+- **M9 & M10 (Material Lab & Compatibility Matrix):** Created `adm-standard/tools/build_material_lab_and_matrix.py` generating 7 deterministic reference `.adm` fixtures (`adm-standard/fixtures/materials/lab_*.adm`) and `adm-standard/materials/compatibility_matrix.json`, cross-validated by both Python (`test_material_system.py`) and ADM Studio (`materialSystem.test.ts`).
+
 ## 2026-12-02 — M3–M5 Completion (Shared Modules, Specialized Families, Conformance Lab, Budgets, Consumer Report)
 - Unified Blender material-system preview (`adm_blender/blender/shader_preview.py`)
   with `_apply_material_system_shared_features` across all 7 families, adding

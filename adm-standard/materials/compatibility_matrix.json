@@ -1,0 +1,396 @@
+{
+  "schemaVersion": "1.0.0",
+  "registryVersion": "1.0.0",
+  "supportedLayerCounts": [
+    1,
+    2,
+    4
+  ],
+  "eightLayerDecision": "REJECTED",
+  "statusLegend": [
+    "FULLY_IMPLEMENTED",
+    "REFERENCE_ONLY",
+    "PREVIEW_APPROXIMATION",
+    "RUNTIME_RESOURCE_UNAVAILABLE",
+    "UNSUPPORTED_CAPABILITY",
+    "UNVERIFIED_TARGET_PLATFORM"
+  ],
+  "families": [
+    {
+      "id": "adm.family.standard_pbr",
+      "version": "1.0.0",
+      "fixture": "adm-standard/fixtures/materials/lab_standard_pbr.adm",
+      "blenderCycles": "FULLY_IMPLEMENTED",
+      "admStudioWebGL": "FULLY_IMPLEMENTED",
+      "worldTile": "UNSUPPORTED_CAPABILITY",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.family.layered_surface",
+      "version": "1.0.0",
+      "fixture": "adm-standard/fixtures/materials/lab_layered_surface.adm",
+      "blenderCycles": "PREVIEW_APPROXIMATION",
+      "admStudioWebGL": "FULLY_IMPLEMENTED",
+      "worldTile": "FULLY_IMPLEMENTED",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.family.transmission",
+      "version": "1.0.0",
+      "fixture": "adm-standard/fixtures/materials/lab_transmission.adm",
+      "blenderCycles": "FULLY_IMPLEMENTED",
+      "admStudioWebGL": "FULLY_IMPLEMENTED",
+      "worldTile": "UNSUPPORTED_CAPABILITY",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.family.organic",
+      "version": "1.0.0",
+      "fixture": "adm-standard/fixtures/materials/lab_organic.adm",
+      "blenderCycles": "FULLY_IMPLEMENTED",
+      "admStudioWebGL": "PREVIEW_APPROXIMATION",
+      "worldTile": "UNSUPPORTED_CAPABILITY",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.family.fiber",
+      "version": "1.0.0",
+      "fixture": "adm-standard/fixtures/materials/lab_fiber.adm",
+      "blenderCycles": "PREVIEW_APPROXIMATION",
+      "admStudioWebGL": "FULLY_IMPLEMENTED",
+      "worldTile": "UNSUPPORTED_CAPABILITY",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.family.water",
+      "version": "1.0.0",
+      "fixture": "adm-standard/fixtures/materials/lab_water.adm",
+      "blenderCycles": "PREVIEW_APPROXIMATION",
+      "admStudioWebGL": "PREVIEW_APPROXIMATION",
+      "worldTile": "UNSUPPORTED_CAPABILITY",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.family.interactive_surface",
+      "version": "1.0.0",
+      "fixture": "adm-standard/fixtures/materials/lab_interactive_surface.adm",
+      "blenderCycles": "RUNTIME_RESOURCE_UNAVAILABLE",
+      "admStudioWebGL": "FULLY_IMPLEMENTED",
+      "worldTile": "UNSUPPORTED_CAPABILITY",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    }
+  ],
+  "modules": [
+    {
+      "id": "adm.feature.detail_maps",
+      "version": "1.0.0",
+      "blenderCycles": "FULLY_IMPLEMENTED",
+      "admStudioWebGL": "FULLY_IMPLEMENTED",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.feature.macro_color",
+      "version": "1.0.0",
+      "blenderCycles": "FULLY_IMPLEMENTED",
+      "admStudioWebGL": "PREVIEW_APPROXIMATION",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.feature.macro_normal",
+      "version": "1.0.0",
+      "blenderCycles": "FULLY_IMPLEMENTED",
+      "admStudioWebGL": "PREVIEW_APPROXIMATION",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.feature.triplanar_projection",
+      "version": "1.0.0",
+      "blenderCycles": "FULLY_IMPLEMENTED",
+      "admStudioWebGL": "REFERENCE_ONLY",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.feature.uv_transform",
+      "version": "1.0.0",
+      "blenderCycles": "FULLY_IMPLEMENTED",
+      "admStudioWebGL": "FULLY_IMPLEMENTED",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.feature.anti_tiling",
+      "version": "1.0.0",
+      "blenderCycles": "PREVIEW_APPROXIMATION",
+      "admStudioWebGL": "REFERENCE_ONLY",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.feature.stochastic_sampling",
+      "version": "1.0.0",
+      "blenderCycles": "PREVIEW_APPROXIMATION",
+      "admStudioWebGL": "REFERENCE_ONLY",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.feature.height_blending",
+      "version": "1.0.0",
+      "blenderCycles": "FULLY_IMPLEMENTED",
+      "admStudioWebGL": "FULLY_IMPLEMENTED",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.feature.parallax_mapping",
+      "version": "1.0.0",
+      "blenderCycles": "PREVIEW_APPROXIMATION",
+      "admStudioWebGL": "FULLY_IMPLEMENTED",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.feature.parallax_self_shadow",
+      "version": "1.0.0",
+      "blenderCycles": "REFERENCE_ONLY",
+      "admStudioWebGL": "REFERENCE_ONLY",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.feature.material_displacement",
+      "version": "1.0.0",
+      "blenderCycles": "FULLY_IMPLEMENTED",
+      "admStudioWebGL": "REFERENCE_ONLY",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.feature.material_distance_lod",
+      "version": "1.0.0",
+      "blenderCycles": "FULLY_IMPLEMENTED",
+      "admStudioWebGL": "REFERENCE_ONLY",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.feature.clearcoat",
+      "version": "1.0.0",
+      "blenderCycles": "FULLY_IMPLEMENTED",
+      "admStudioWebGL": "FULLY_IMPLEMENTED",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.feature.anisotropy",
+      "version": "1.0.0",
+      "blenderCycles": "FULLY_IMPLEMENTED",
+      "admStudioWebGL": "FULLY_IMPLEMENTED",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.feature.sheen",
+      "version": "1.0.0",
+      "blenderCycles": "FULLY_IMPLEMENTED",
+      "admStudioWebGL": "FULLY_IMPLEMENTED",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.feature.emission",
+      "version": "1.0.0",
+      "blenderCycles": "FULLY_IMPLEMENTED",
+      "admStudioWebGL": "FULLY_IMPLEMENTED",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.feature.alpha_modes",
+      "version": "1.0.0",
+      "blenderCycles": "FULLY_IMPLEMENTED",
+      "admStudioWebGL": "FULLY_IMPLEMENTED",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.feature.dirt",
+      "version": "1.0.0",
+      "blenderCycles": "FULLY_IMPLEMENTED",
+      "admStudioWebGL": "PREVIEW_APPROXIMATION",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.feature.edge_wear",
+      "version": "1.0.0",
+      "blenderCycles": "FULLY_IMPLEMENTED",
+      "admStudioWebGL": "PREVIEW_APPROXIMATION",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.feature.weathering",
+      "version": "1.0.0",
+      "blenderCycles": "FULLY_IMPLEMENTED",
+      "admStudioWebGL": "PREVIEW_APPROXIMATION",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.feature.surface_overlay",
+      "version": "1.0.0",
+      "blenderCycles": "FULLY_IMPLEMENTED",
+      "admStudioWebGL": "PREVIEW_APPROXIMATION",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.feature.tint_palette",
+      "version": "1.0.0",
+      "blenderCycles": "FULLY_IMPLEMENTED",
+      "admStudioWebGL": "REFERENCE_ONLY",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.feature.vertex_masks",
+      "version": "1.0.0",
+      "blenderCycles": "FULLY_IMPLEMENTED",
+      "admStudioWebGL": "FULLY_IMPLEMENTED",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.feature.physical_surface_classification",
+      "version": "1.0.0",
+      "blenderCycles": "FULLY_IMPLEMENTED",
+      "admStudioWebGL": "FULLY_IMPLEMENTED",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.feature.thin_transmission",
+      "version": "1.0.0",
+      "blenderCycles": "FULLY_IMPLEMENTED",
+      "admStudioWebGL": "FULLY_IMPLEMENTED",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.feature.subsurface_scattering",
+      "version": "1.0.0",
+      "blenderCycles": "FULLY_IMPLEMENTED",
+      "admStudioWebGL": "PREVIEW_APPROXIMATION",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.feature.fiber_direction",
+      "version": "1.0.0",
+      "blenderCycles": "FULLY_IMPLEMENTED",
+      "admStudioWebGL": "FULLY_IMPLEMENTED",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.feature.metallic_flakes",
+      "version": "1.0.0",
+      "blenderCycles": "PREVIEW_APPROXIMATION",
+      "admStudioWebGL": "PREVIEW_APPROXIMATION",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.feature.water_waves",
+      "version": "1.0.0",
+      "blenderCycles": "FULLY_IMPLEMENTED",
+      "admStudioWebGL": "PREVIEW_APPROXIMATION",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.feature.water_foam",
+      "version": "1.0.0",
+      "blenderCycles": "PREVIEW_APPROXIMATION",
+      "admStudioWebGL": "PREVIEW_APPROXIMATION",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.feature.water_depth_absorption",
+      "version": "1.0.0",
+      "blenderCycles": "FULLY_IMPLEMENTED",
+      "admStudioWebGL": "PREVIEW_APPROXIMATION",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.feature.water_flow",
+      "version": "1.0.0",
+      "blenderCycles": "FULLY_IMPLEMENTED",
+      "admStudioWebGL": "PREVIEW_APPROXIMATION",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    },
+    {
+      "id": "adm.feature.interactive_runtime_surface",
+      "version": "1.0.0",
+      "blenderCycles": "RUNTIME_RESOURCE_UNAVAILABLE",
+      "admStudioWebGL": "FULLY_IMPLEMENTED",
+      "ps5": "UNVERIFIED_TARGET_PLATFORM",
+      "echo3d": "UNVERIFIED_TARGET_PLATFORM",
+      "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
+    }
+  ]
+}

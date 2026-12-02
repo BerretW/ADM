@@ -608,6 +608,7 @@ export async function instantiateArenaAdmModel(
       }
       geometry.setAttribute('aAdmUv0', uv0Attr);
       geometry.setAttribute('aAdmUv1', uv1Attr);
+      geometry.setAttribute('aAdmWaterUv1', uv1Attr);
 
       const hasSkinningAttrs =
         prim.attributes.JOINTS_0 !== undefined &&

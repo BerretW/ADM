@@ -49,8 +49,10 @@ import {
   applyAdmPbrMaterialSystemAnimation,
   applyAdmWaterUvAnimation,
   buildAdmPbrMaterial,
+  updateAdmWaterRuntimeResources,
 } from '../adm/pbrMaterial';
 import { DecodedTextureInfo, decodeAllAdmModelImages } from '../adm/textures';
+import { AdmWaterScenePass } from '../adm/waterScene';
 import {
   AdmAnimClip,
   AdmAnimDocument,
@@ -171,6 +173,7 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [vertexPreviewMode, setVertexPreviewMode] = useState<VertexPreviewMode>('OFF');
+  const [shaderError, setShaderError] = useState<string | null>(null);
   const [showVertexColorEditor, setShowVertexColorEditor] = useState<boolean>(false);
   const [vcEditorAttr, setVcEditorAttr] = useState<'COLOR_0' | 'COLOR_1'>('COLOR_1');
   const [vcEditorTargetMat, setVcEditorTargetMat] = useState<number>(-1); // -1 = all meshes
@@ -620,6 +623,10 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
 
   // Initialize WebGLRenderer & Scene once
   useEffect(() => {
+    setShaderError(null);
+  }, [modelContainer]);
+
+  useEffect(() => {
     const container = mountRef.current;
     if (!container) return;
 
@@ -637,6 +644,15 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
       antialias: !isSoftwareGl,
       powerPreference: 'high-performance',
     });
+    renderer.debug.onShaderError = (gl, program, vertexShader, fragmentShader) => {
+      const details = [
+        gl.getProgramInfoLog(program),
+        gl.getShaderInfoLog(vertexShader),
+        gl.getShaderInfoLog(fragmentShader),
+      ].filter(Boolean).join('\n');
+      console.error('THREE.WebGLProgram: Shader Error', details);
+      setShaderError(details || 'WebGL shader program linking failed.');
+    };
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.12;
@@ -647,6 +663,7 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
     renderer.domElement.style.height = '100%';
     renderer.shadowMap.enabled = !isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    const waterScenePass = new AdmWaterScenePass();
 
     container.innerHTML = '';
     container.appendChild(renderer.domElement);
@@ -1891,6 +1908,9 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
               wearDirtHarness: st.wearDirtHarness,
             });
           }
+          if (admMat.extensions?.ADM_material_system_v1?.family?.id === 'adm.family.water') {
+            updateAdmWaterRuntimeResources(threeMat, { time: clock.elapsedTime });
+          }
         });
 
         // Update per-binding ADM_interactive_surfaces_v1 runtime feeds & shader uniforms
@@ -2463,6 +2483,22 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
         }
       }
 
+      if (objs) {
+        const waterMaterials = objs.threeMaterials.filter((_, index) =>
+          objs.admMaterials[index]?.extensions?.ADM_material_system_v1?.family?.id === 'adm.family.water'
+        );
+        if (waterMaterials.length > 0) {
+          waterScenePass.render(renderer, scene, camera, waterMaterials);
+          for (const material of waterMaterials) {
+            updateAdmWaterRuntimeResources(material, {
+              sceneDepthTexture: waterScenePass.depthTexture,
+              refractionTexture: waterScenePass.colorTexture,
+              viewportSize: waterScenePass.viewportSize,
+              camera,
+            });
+          }
+        }
+      }
       renderer.render(scene, camera);
       if (isSoftwareGl) afterDraw(tick);
       else frameId = requestAnimationFrame(tick);
@@ -2482,6 +2518,7 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
       renderer.domElement.removeEventListener('pointerup', onPointerUp);
       renderer.domElement.removeEventListener('dblclick', onDoubleClick);
       disposeIkTestRoomRuntime(ikRoom);
+      waterScenePass.dispose();
       renderer.dispose();
     };
   }, [frameCameraToScene]);
@@ -2789,6 +2826,7 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
           uv1Attr = uv0Attr;
         }
         geometry.setAttribute('aAdmUv1', uv1Attr);
+        geometry.setAttribute('aAdmWaterUv1', uv1Attr);
 
         const hasSkinningAttrs =
           prim.attributes.JOINTS_0 !== undefined &&
@@ -3851,6 +3889,12 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
   return (
     <div className="relative w-full h-full select-none overflow-hidden bg-[#0B0F17]">
       <div ref={mountRef} className="w-full h-full cursor-grab active:cursor-grabbing" />
+      {shaderError && (
+        <div role="alert" className="absolute top-3 left-3 right-3 z-30 rounded border border-red-500 bg-slate-950/95 p-3 text-xs text-red-200">
+          <p>Shader nelze vykreslit. Zkontrolujte podporu WebGL a počet použitých textur.</p>
+          <pre className="mt-2 max-h-32 overflow-auto whitespace-pre-wrap break-all">{shaderError}</pre>
+        </div>
+      )}
 
       {/* Interactive IK & Emissive Test Room Panel (Top-Left below file selector, zero backdrop-blur) */}
       {ikRoomSettings.enabled && (

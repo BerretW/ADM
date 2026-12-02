@@ -8,7 +8,7 @@ import {
   parseAdmContainerBytes,
   writeAdmContainerBytes,
 } from '../container';
-import { evaluateMaterialSystemCapabilities, validateMaterialSystemPayload } from '../materialSystem';
+import { evaluateMaterialSystemCapabilities, materialSystemPreviewSupport, validateMaterialSystemPayload } from '../materialSystem';
 import {
   applyMaterialSystemAnimationOverrides,
   decodeMaterialSystemAnimationValue,
@@ -58,6 +58,60 @@ function payload(): TestPayload {
 }
 
 describe('ADM material-system validation', () => {
+  it('rejects unrendered required features and reports optional fallback and repeated instances', () => {
+    const system: AdmMaterialSystemExt = {
+      version: '1.0.0',
+      family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+      features: [
+        { id: 'adm.feature.anti_tiling', version: '1.0.0', instanceId: 'anti', required: false },
+        { id: 'adm.feature.clearcoat', version: '1.0.0', instanceId: 'first', required: false },
+        { id: 'adm.feature.clearcoat', version: '1.0.0', instanceId: 'second', required: true },
+      ],
+      vertexBindings: [],
+    };
+    const doc: AdmModelDocument = {
+      asset: {}, scene: 0, scenes: [], nodes: [], meshes: [], bufferViews: [], accessors: [],
+      materials: [{ extensions: { ADM_material_system_v1: system } }],
+    };
+    let result = materialSystemPreviewSupport(doc);
+    assert.equal(result.required.length, 1);
+    assert.match(result.required[0], /clearcoat@1\.0\.0\/second/);
+    assert.equal(result.optional.length, 1);
+    assert.match(result.optional[0], /MATERIAL_ANTI_TILING_OMITTED/);
+
+    system.features[0].required = true;
+    system.features[2].required = false;
+    result = materialSystemPreviewSupport(doc);
+    assert.match(result.required[0], /anti_tiling@1\.0\.0\/anti/);
+    assert.match(result.optional[0], /clearcoat@1\.0\.0\/second/);
+
+    system.features = [{ id: 'adm.feature.unknown', version: '1.0.0', instanceId: 'unknown', required: false }];
+    result = materialSystemPreviewSupport(doc);
+    assert.equal(result.required.length, 1, 'unknown optional features have no known fallback');
+    assert.equal(result.optional.length, 0);
+
+    system.features = [{ id: 'adm.feature.edge_wear', version: '1.0.0', instanceId: 'wear', required: true }];
+    result = materialSystemPreviewSupport(doc);
+    assert.equal(result.required.length, 0);
+    assert.match(result.optional[0], /MATERIAL_EDGE_WEAR_OMITTED/);
+    system.vertexBindings = [{
+      attribute: 'COLOR_1', channel: 'R', semantic: 'EFFECT_MASK', featureInstanceId: 'wear', parameterId: 'strength',
+    }];
+    result = materialSystemPreviewSupport(doc);
+    assert.match(result.optional[0], /USE_AUTHORED_MASK_ONLY/);
+
+    system.features = [{
+      id: 'adm.feature.macro_normal', version: '1.0.0', instanceId: 'macro', required: false,
+      parameters: { texture: { index: 0, texCoord: 2 } },
+    }];
+    system.vertexBindings = [];
+    result = materialSystemPreviewSupport(doc);
+    assert.match(result.optional[0], /UV2.*MATERIAL_MACRO_NORMAL_OMITTED/);
+    system.features[0].required = true;
+    result = materialSystemPreviewSupport(doc);
+    assert.match(result.required[0], /UV2/);
+  });
+
   it('accepts a registry-backed payload and detects when it requires the extension', () => {
     const valid = validateMaterialSystemPayload(payload(), 'material', options);
     assert.deepEqual(valid.issues, []);
@@ -491,6 +545,19 @@ describe('ADM material-system validation', () => {
     );
     assert.equal(waterMissingDepth.overallStatus, 'PREVIEW_APPROXIMATION');
 
+    const waterWithResources = evaluateMaterialSystemCapabilities({
+      family: { id: 'adm.family.water' },
+      features: ['water_waves', 'water_foam', 'water_depth_absorption', 'water_flow']
+        .map((id) => ({ id: `adm.feature.${id}` })),
+    }, { scene_depth: true, scene_reflection: true, scene_refraction: true });
+    assert.ok(waterWithResources.entries.some(
+      (e) => e.id === 'scene_reflection' && e.status === 'RUNTIME_RESOURCE_UNAVAILABLE'));
+    assert.ok(!waterWithResources.entries.some(
+      (e) => e.id === 'scene_depth' || e.id === 'scene_refraction'));
+    for (const entry of waterWithResources.entries.filter((e) => e.kind === 'feature')) {
+      assert.equal(entry.status, 'PREVIEW_APPROXIMATION');
+    }
+
     const refOnlyReport = evaluateMaterialSystemCapabilities({
       version: '1.0.0',
       family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
@@ -508,5 +575,27 @@ describe('ADM material-system validation', () => {
       vertexBindings: [],
     });
     assert.equal(unsupportedReport.overallStatus, 'UNSUPPORTED_CAPABILITY');
+  });
+
+  it('validates all 7 Material Laboratory .adm fixtures and compatibility_matrix.json', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const { parseAndValidateAdm } = await import('../validator');
+    const repoRoot = resolve(import.meta.dirname, '../../../../');
+    const matrix = JSON.parse(
+      readFileSync(resolve(repoRoot, 'adm-standard/materials/compatibility_matrix.json'), 'utf-8')
+    );
+    assert.equal(matrix.families.length, 7);
+    assert.equal(matrix.modules.length, 33);
+    assert.equal(matrix.eightLayerDecision, 'REJECTED');
+    for (const fam of matrix.families) {
+      const fixtureBytes = readFileSync(resolve(repoRoot, fam.fixture));
+      const result = parseAndValidateAdm(new Uint8Array(fixtureBytes), fam.fixture);
+      const errors = result.issues.filter((i) => i.severity === 'error');
+      assert.equal(errors.length, 0, `${fam.fixture} failed Studio validation: ${JSON.stringify(errors)}`);
+      assert.equal(result.kind, 'adm');
+      assert.ok(result.doc && 'materials' in result.doc && result.doc.materials?.[0]?.extensions?.ADM_material_system_v1);
+      assert.equal(result.doc.materials[0].extensions.ADM_material_system_v1.family.id, fam.id);
+    }
   });
 });

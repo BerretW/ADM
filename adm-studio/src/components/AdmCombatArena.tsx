@@ -40,6 +40,7 @@ import {
   updateArenaAdmInstanceFrame,
 } from '../adm/arenaModelRuntime';
 import { AdmAnimDocument, AdmModelDocument, ParsedAdmContainer } from '../adm/types';
+import { materialSystemPreviewSupport } from '../adm/materialSystem';
 import { parseAndValidateAdm } from '../adm/validator';
 import { layeredPreviewLimitations, previewExtensionStatus } from '../adm/viewportShader';
 
@@ -1504,6 +1505,13 @@ export const AdmCombatArena: React.FC<AdmCombatArenaProps> = ({
           }
           if (support.optional.length > 0) {
             previewWarnings.push(`${name}: nepodporovaná volitelná rozšíření ${support.optional.join(', ')}`);
+          }
+          const materialSupport = materialSystemPreviewSupport(model.doc);
+          if (materialSupport.required.length > 0) {
+            throw new Error(`${name} nelze zobrazit v aréně: renderer nepodporuje požadované funkce materiálu ${materialSupport.required.join('; ')}.`);
+          }
+          if (materialSupport.optional.length > 0) {
+            previewWarnings.push(`${name}: omezení a fallbacky materiálu ${materialSupport.optional.join('; ')}`);
           }
           const layers = layeredPreviewLimitations(model.doc);
           if (layers.atlas) {

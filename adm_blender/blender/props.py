@@ -471,6 +471,40 @@ def _material_system_animation_enum_items(self, context):
     ]
 
 
+def _material_system_preset_items(self, context):
+    return [
+        (p["id"], p["id"].replace("adm.preset.", "").replace("_", " ").title(), p.get("description", ""))
+        for p in K.MATERIAL_REGISTRY["presets"]
+    ]
+
+
+def _material_system_family_items(self, context):
+    return [
+        (f["id"], f["id"].replace("adm.family.", "").replace("_", " ").title(), f.get("description", ""))
+        for f in K.MATERIAL_REGISTRY["families"]
+    ]
+
+
+def _material_system_feature_items(self, context):
+    from .materials import MATERIAL_SYSTEM_DATA
+    mat = self.id_data
+    family_id = None
+    if isinstance(mat, bpy.types.Material) and MATERIAL_SYSTEM_DATA in mat:
+        try:
+            family_id = json.loads(mat[MATERIAL_SYSTEM_DATA]).get("family", {}).get("id")
+        except (TypeError, ValueError):
+            family_id = None
+    items = []
+    for mod in K.MATERIAL_REGISTRY["modules"]:
+        if family_id is None or family_id in mod.get("compatibleFamilies", ()):
+            items.append((
+                mod["id"],
+                mod["id"].replace("adm.feature.", "").replace("_", " ").title(),
+                mod.get("description", ""),
+            ))
+    return items or [("NONE", "None", "No compatible features")]
+
+
 def _material_system_animation_enum_get(self):
     return int(round(self.value_f))
 
@@ -1267,6 +1301,21 @@ class ADMMaterialProps(PropertyGroup):
         type=ADMMaterialSystemTexture, options={"HIDDEN"})
     material_system_animation_values: CollectionProperty(
         type=ADMMaterialSystemAnimationValue, options={"HIDDEN"})
+    material_system_preset: EnumProperty(
+        name="Preset",
+        items=_material_system_preset_items,
+        description="Built-in ADM material-system preset to resolve into this material",
+    )
+    material_system_family: EnumProperty(
+        name="Family",
+        items=_material_system_family_items,
+        description="ADM material-system family to initialize on this material",
+    )
+    material_system_add_feature: EnumProperty(
+        name="Feature Module",
+        items=_material_system_feature_items,
+        description="Compatible ADM material-system feature module to add",
+    )
     params_shader_id: StringProperty(options={"HIDDEN"})
     active_param: IntProperty()
 

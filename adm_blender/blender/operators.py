@@ -2618,6 +2618,208 @@ class ADM_OT_material_key_system_param(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class ADM_OT_material_system_apply_preset(bpy.types.Operator):
+    """Resolve a built-in ADM material-system preset into the active material"""
+    bl_idname = "adm.material_system_apply_preset"
+    bl_label = "Apply Material Preset"
+    bl_options = {"REGISTER", "UNDO"}
+
+    preset_id: StringProperty(default="")
+
+    @classmethod
+    def poll(cls, context):
+        return _active_material(context) is not None
+
+    def execute(self, context):
+        mat = _active_material(context)
+        preset = self.preset_id or mat.adm.material_system_preset
+        try:
+            from ..core.material_system import resolve_material_preset
+            from .materials import MATERIAL_SYSTEM_DATA, refresh_shader_preview
+            payload = resolve_material_preset(preset)
+            mat[MATERIAL_SYSTEM_DATA] = json.dumps(payload, sort_keys=True)
+            refresh_shader_preview(mat)
+        except Exception as exc:
+            self.report({"ERROR"}, f"Cannot apply material preset '{preset}': {exc}")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"Applied resolved preset '{preset}'")
+        return {"FINISHED"}
+
+
+class ADM_OT_material_system_init_family(bpy.types.Operator):
+    """Initialize a registry-backed ADM_material_system_v1 family on the active material"""
+    bl_idname = "adm.material_system_init_family"
+    bl_label = "Initialize Material Family"
+    bl_options = {"REGISTER", "UNDO"}
+
+    family_id: StringProperty(default="")
+
+    @classmethod
+    def poll(cls, context):
+        return _active_material(context) is not None
+
+    def execute(self, context):
+        mat = _active_material(context)
+        fid = self.family_id or mat.adm.material_system_family
+        try:
+            from ..core.material_system import validate_material_payload
+            from .materials import MATERIAL_SYSTEM_DATA, refresh_shader_preview
+            fam = next(f for f in K.MATERIAL_REGISTRY["families"] if f["id"] == fid)
+            fam_obj = {
+                "id": fam["id"],
+                "version": fam["version"],
+                "parameters": {p["id"]: p["default"] for p in fam.get("parameters", ())},
+            }
+            features = []
+            bindings = []
+            if fid == "adm.family.layered_surface":
+                layer_defaults = {
+                    p["id"]: p["default"]
+                    for p in fam.get("layerParameters", ())
+                    if p["default"] is not None
+                }
+                fam_obj["layers"] = [
+                    {"id": "layer_0", "parameters": dict(layer_defaults)},
+                    {"id": "layer_1", "parameters": dict(layer_defaults)},
+                ]
+                vm = next(m for m in K.MATERIAL_REGISTRY["modules"] if m["id"] == "adm.feature.vertex_masks")
+                features.append({
+                    "id": vm["id"],
+                    "version": vm["version"],
+                    "instanceId": "weights",
+                    "required": False,
+                    "parameters": {p["id"]: p["default"] for p in vm.get("parameters", ()) if p["default"] is not None},
+                })
+                bindings = [
+                    {"attribute": "COLOR_1", "channel": "R", "semantic": "LAYER_WEIGHT", "layerId": "layer_0"},
+                    {"attribute": "COLOR_1", "channel": "G", "semantic": "LAYER_WEIGHT", "layerId": "layer_1"},
+                ]
+            payload = {
+                "version": "1.0.0",
+                "family": fam_obj,
+                "features": features,
+                "vertexBindings": bindings,
+            }
+            validate_material_payload(payload)
+            mat[MATERIAL_SYSTEM_DATA] = json.dumps(payload, sort_keys=True)
+            refresh_shader_preview(mat)
+        except Exception as exc:
+            self.report({"ERROR"}, f"Cannot initialize family '{fid}': {exc}")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"Initialized family '{fid}'")
+        return {"FINISHED"}
+
+
+class ADM_OT_material_system_add_feature(bpy.types.Operator):
+    """Add a compatible feature module instance to ADM_material_system_v1"""
+    bl_idname = "adm.material_system_add_feature"
+    bl_label = "Add Feature Module"
+    bl_options = {"REGISTER", "UNDO"}
+
+    feature_id: StringProperty(default="")
+
+    @classmethod
+    def poll(cls, context):
+        mat = _active_material(context)
+        from .materials import MATERIAL_SYSTEM_DATA
+        return mat is not None and MATERIAL_SYSTEM_DATA in mat
+
+    def execute(self, context):
+        mat = _active_material(context)
+        fid = self.feature_id or mat.adm.material_system_add_feature
+        if not fid or fid == "NONE":
+            return {"CANCELLED"}
+        try:
+            from ..core.material_system import validate_material_payload
+            from .materials import MATERIAL_SYSTEM_DATA, refresh_shader_preview
+            payload = json.loads(mat[MATERIAL_SYSTEM_DATA])
+            mod = next(m for m in K.MATERIAL_REGISTRY["modules"] if m["id"] == fid)
+            existing_ids = {f["instanceId"] for f in payload.get("features", ())}
+            base_slug = fid.replace("adm.feature.", "")
+            inst_id = base_slug
+            suffix = 2
+            while inst_id in existing_ids:
+                inst_id = f"{base_slug}_{suffix}"
+                suffix += 1
+            payload.setdefault("features", []).append({
+                "id": mod["id"],
+                "version": mod["version"],
+                "instanceId": inst_id,
+                "required": False,
+                "parameters": {
+                    p["id"]: p["default"]
+                    for p in mod.get("parameters", ())
+                    if p["default"] is not None
+                },
+            })
+            validate_material_payload(payload)
+            mat[MATERIAL_SYSTEM_DATA] = json.dumps(payload, sort_keys=True)
+            refresh_shader_preview(mat)
+        except Exception as exc:
+            self.report({"ERROR"}, f"Cannot add feature '{fid}': {exc}")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"Added feature '{fid}' ({inst_id})")
+        return {"FINISHED"}
+
+
+class ADM_OT_material_system_remove_feature(bpy.types.Operator):
+    """Remove a feature module instance from ADM_material_system_v1"""
+    bl_idname = "adm.material_system_remove_feature"
+    bl_label = "Remove Feature Module"
+    bl_options = {"REGISTER", "UNDO"}
+
+    instance_id: StringProperty()
+
+    @classmethod
+    def poll(cls, context):
+        mat = _active_material(context)
+        from .materials import MATERIAL_SYSTEM_DATA
+        return mat is not None and MATERIAL_SYSTEM_DATA in mat
+
+    def execute(self, context):
+        mat = _active_material(context)
+        try:
+            from ..core.material_system import validate_material_payload
+            from .materials import MATERIAL_SYSTEM_DATA, refresh_shader_preview
+            payload = json.loads(mat[MATERIAL_SYSTEM_DATA])
+            payload["features"] = [
+                f for f in payload.get("features", ())
+                if f.get("instanceId") != self.instance_id
+            ]
+            payload["vertexBindings"] = [
+                b for b in payload.get("vertexBindings", ())
+                if b.get("featureInstanceId") != self.instance_id
+            ]
+            validate_material_payload(payload)
+            mat[MATERIAL_SYSTEM_DATA] = json.dumps(payload, sort_keys=True)
+            refresh_shader_preview(mat)
+        except Exception as exc:
+            self.report({"ERROR"}, f"Cannot remove feature '{self.instance_id}': {exc}")
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class ADM_OT_material_system_clear(bpy.types.Operator):
+    """Remove ADM_material_system_v1 payload from the active material"""
+    bl_idname = "adm.material_system_clear"
+    bl_label = "Clear Material System"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        mat = _active_material(context)
+        from .materials import MATERIAL_SYSTEM_DATA
+        return mat is not None and MATERIAL_SYSTEM_DATA in mat
+
+    def execute(self, context):
+        mat = _active_material(context)
+        from .materials import MATERIAL_SYSTEM_DATA, refresh_shader_preview
+        if MATERIAL_SYSTEM_DATA in mat:
+            del mat[MATERIAL_SYSTEM_DATA]
+        refresh_shader_preview(mat)
+        return {"FINISHED"}
+
+
 class ADM_OT_material_set_map_factor(bpy.types.Operator):
     """Set a scalar map's factor to one so the map has its full effect"""
     bl_idname = "adm.material_set_map_factor"
@@ -2783,6 +2985,9 @@ CLASSES = (
     ADM_OT_material_texture_uv,
     ADM_OT_material_texture_alpha,
     ADM_OT_material_link_clip, ADM_OT_material_key_param, ADM_OT_material_key_system_param,
+    ADM_OT_material_system_apply_preset, ADM_OT_material_system_init_family,
+    ADM_OT_material_system_add_feature, ADM_OT_material_system_remove_feature,
+    ADM_OT_material_system_clear,
     ADM_OT_material_set_map_factor,
     ADM_OT_material_distance_lod_band_add, ADM_OT_material_distance_lod_band_remove,
     ADM_OT_create_terrain_heightmap, ADM_OT_terrain_preview_fixed_grid,

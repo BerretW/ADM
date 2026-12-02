@@ -712,6 +712,13 @@ skipped test does not verify a requirement.
 - `.\build.bat -CheckOnly` for baseline version 1.24.54: **PASS**, all 46
   configured steps and 2,514 test cases, 0 failures, 10 skips.
 
+## 1.24.58 M6–M10 completion release build (2026-12-02)
+- M6 Blender authoring operators verified in headless Blender 5.2.3 (`adm.material_system_apply_preset`, `adm.material_system_init_family`, `adm.material_system_add_feature`, `adm.material_system_remove_feature`, `adm.material_system_clear`).
+- M7 ADM Studio inspector & viewport water-time updates: `npm run lint` (**PASS**), `npm test` (**50 passed, 0 failed**), `npm run test:interop` (**15 passed, 0 failed**), `npm run build` (**PASS**).
+- M8 World Tile (`appartus_world_tile`): `python -m pytest tests -q` with absolute `PYTHONPATH`: **267 passed, 0 failed** (including `test_material_system_layered_export_validates_and_preserves_colliders`).
+- M9 & M10 Material Lab fixtures & compatibility matrix: `python .\adm-standard\tools\build_material_lab_and_matrix.py --check` (**PASS**); cross-validated by Python (`test_material_system.py`: **20 passed**, `test_container.py`: **30 passed**) and ADM Studio (`materialSystem.test.ts`).
+- Full `.\build.bat`: **PASS** (exit 0); bumped add-on from `1.24.57` to `1.24.58` and packaged `dist/adm_tools-1.24.58.zip` with `dist/build-report-1.24.58.txt`, `dist/qa-report-1.24.58.json`, and `dist/qa-report-1.24.58.md`.
+
 ## 1.24.57 M3–M5 completion release build (2026-12-02)
 - `python -m unittest adm_blender.tests.test_material_system -q`: **PASS** (19 tests, including 6-state capability reporting).
 - `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\tools\run_material_conformance_lab.py' 600`: **PASS** (9/9 lit-render Cycles assertions, 14 PNGs in `dist/render-evidence/`, report `dist/render-conformance-report.json`).

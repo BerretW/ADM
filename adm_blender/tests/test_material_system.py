@@ -660,6 +660,22 @@ class MaterialSystemTests(unittest.TestCase):
         })
         self.assertEqual(evaluate_material_system_capabilities(ref_only)["overallStatus"], "REFERENCE_ONLY")
 
+    def test_material_lab_fixtures_and_compatibility_matrix(self):
+        import json
+        from pathlib import Path
+        repo = Path(__file__).resolve().parents[2]
+        matrix_path = repo / "adm-standard" / "materials" / "compatibility_matrix.json"
+        matrix = json.loads(matrix_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(matrix["families"]), 7)
+        self.assertEqual(len(matrix["modules"]), 33)
+        self.assertEqual(matrix["supportedLayerCounts"], [1, 2, 4])
+        self.assertEqual(matrix["eightLayerDecision"], "REJECTED")
+        for fam in matrix["families"]:
+            fixture_path = repo / fam["fixture"]
+            self.assertTrue(fixture_path.exists(), f"missing fixture {fixture_path}")
+            report = validate_adm(fixture_path.read_bytes())
+            self.assertTrue(report.ok, f"{fam['fixture']}: {report.format()}")
+
 
 if __name__ == "__main__":
     unittest.main()

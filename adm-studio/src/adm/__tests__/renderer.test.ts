@@ -19,6 +19,7 @@ describe('Material shader WebGL sampling', () => {
   let server: ViteDevServer;
   let browser: Browser;
   let page: Page;
+  const shaderErrors: string[] = [];
 
   before(async () => {
     server = await createServer({
@@ -33,6 +34,11 @@ describe('Material shader WebGL sampling', () => {
       ? { executablePath, headless: true, args: ['--enable-unsafe-swiftshader'] }
       : { channel: 'chrome', headless: true, args: ['--enable-unsafe-swiftshader'] });
     page = await browser.newPage();
+    page.on('console', (message) => {
+      if (message.type() === 'error' && message.text().includes('THREE.WebGLProgram: Shader Error')) {
+        shaderErrors.push(message.text());
+      }
+    });
     await page.addInitScript('globalThis.__name = (target) => target');
     await page.goto(`http://127.0.0.1:${address.port}/`, { waitUntil: 'domcontentloaded' });
   });
@@ -40,6 +46,7 @@ describe('Material shader WebGL sampling', () => {
   after(async () => {
     await browser?.close();
     await server?.close();
+    assert.deepEqual(shaderErrors, [], 'WebGL shaders compile without program errors');
   });
 
   it('uses independent layered UVs, per-axis wrapping and mirrored parallax frames', async () => {
@@ -2316,6 +2323,84 @@ describe('Material shader WebGL sampling', () => {
     assert.match(await alert.innerText(), /renderer nepodporuje povinná rozšíření/);
   });
 
+  it('rejects a required unrendered material feature and reports an optional fallback in the viewport', async () => {
+    const bytes = readFileSync(new URL(
+      '../../../../adm-standard/fixtures/materials/lab_standard_pbr.adm', import.meta.url));
+    const source = parseAndValidateAdm(bytes, 'material.adm');
+    assert.ok(source.ok && source.doc && source.kind === 'adm');
+    const doc = structuredClone(source.doc) as AdmModelDocument;
+    const system = doc.materials?.[0]?.extensions?.ADM_material_system_v1;
+    assert.ok(system);
+    system.features = [{
+      id: 'adm.feature.anti_tiling', version: '1.0.0', instanceId: 'anti',
+      required: true, parameters: {},
+    }];
+    doc.extensionsUsed = [...new Set([...(doc.extensionsUsed ?? []), 'ADM_material_system_v1'])];
+    doc.extensionsRequired = [...new Set([...(doc.extensionsRequired ?? []), 'ADM_material_system_v1'])];
+    const makeFixture = () => writeAdmContainerBytes('ADM0', doc, source.chunks.map((chunk) => ({
+      chunkId: chunk.chunkId, chunkType: chunk.chunkType, payload: chunk.payload, required: chunk.required,
+    })));
+    let fixture = makeFixture();
+    assert.equal(parseAndValidateAdm(fixture, 'required.adm').ok, true);
+    await page.locator('input[accept*=".adm"]').setInputFiles({
+      name: 'required.adm', mimeType: 'application/octet-stream', buffer: Buffer.from(fixture),
+    });
+    const alert = page.getByRole('alert').filter({ hasText: 'adm.feature.anti_tiling' });
+    await alert.waitFor({ state: 'visible', timeout: 10000 });
+    assert.match(await alert.innerText(), /renderer nepodporuje požadované funkce materiálu/);
+
+    system.features[0].required = false;
+    doc.extensionsRequired = doc.extensionsRequired.filter((name) => name !== 'ADM_material_system_v1');
+    fixture = makeFixture();
+    assert.equal(parseAndValidateAdm(fixture, 'optional.adm').ok, true);
+    await page.locator('input[accept*=".adm"]').setInputFiles({
+      name: 'optional.adm', mimeType: 'application/octet-stream', buffer: Buffer.from(fixture),
+    });
+    const warning = page.getByRole('status').filter({ hasText: 'MATERIAL_ANTI_TILING_OMITTED' });
+    await warning.waitFor({ state: 'visible', timeout: 10000 });
+    assert.equal(await alert.count(), 0);
+  });
+
+  it('shows a WebGL shader compilation failure rather than a blank viewport', async () => {
+    const bytes = readFileSync(new URL(
+      '../../../../adm-standard/fixtures/materials/lab_standard_pbr.adm', import.meta.url));
+    const source = parseAndValidateAdm(bytes, 'material.adm');
+    assert.ok(source.ok && source.doc && source.kind === 'adm');
+    const doc = structuredClone(source.doc) as AdmModelDocument;
+    const system = doc.materials?.[0]?.extensions?.ADM_material_system_v1;
+    assert.ok(system);
+    system.features = [{
+      id: 'adm.feature.macro_color', version: '1.0.0', instanceId: 'macro', required: false, parameters: {},
+    }];
+    const fixture = writeAdmContainerBytes('ADM0', doc, source.chunks.map((chunk) => ({
+      chunkId: chunk.chunkId, chunkType: chunk.chunkType, payload: chunk.payload, required: chunk.required,
+    })));
+    const errorPage = await browser.newPage();
+    try {
+      await errorPage.addInitScript(() => {
+        const original = WebGL2RenderingContext.prototype.shaderSource;
+        let injected = false;
+        WebGL2RenderingContext.prototype.shaderSource = function (shader, source) {
+          if (!injected && this.getShaderParameter(shader, this.SHADER_TYPE) === this.FRAGMENT_SHADER
+            && source.includes('vAdmMsUv')) {
+            injected = true;
+            source += '\n#error forced_shader_test_failure\n';
+          }
+          original.call(this, shader, source);
+        };
+      });
+      await errorPage.goto(page.url(), { waitUntil: 'domcontentloaded' });
+      await errorPage.locator('input[accept*=".adm"]').setInputFiles({
+        name: 'shader-error.adm', mimeType: 'application/octet-stream', buffer: Buffer.from(fixture),
+      });
+      const alert = errorPage.getByRole('alert').filter({ hasText: 'Shader nelze vykreslit' });
+      await alert.waitFor({ state: 'visible', timeout: 15000 });
+      assert.match(await alert.innerText(), /forced_shader_test_failure/i);
+    } finally {
+      await errorPage.close();
+    }
+  });
+
   it('renders Fur and Fabric tangent fiber response with profile weights and linear detail', async () => {
     const result = await page.evaluate(async (urls) => {
       const THREE = await import(urls.three);
@@ -2552,9 +2637,712 @@ describe('Material shader WebGL sampling', () => {
     });
     assert.equal(result.anisotropy, 0.75);
     assert.equal(result.anisotropyRoughness, 0.55);
-    assert.ok(Math.abs(result.flakesMetalness - 0.5) > 0.01);
+    assert.equal(result.flakesMetalness, 0.5, 'flakes do not change the base metalness');
     assert.equal(result.thinTransmission, 0.6);
     assert.ok(result.thinRed < 0.5);
+  });
+
+  it('renders masked surface effects after standard and layered composition', async () => {
+    const result = await page.evaluate(async (urls) => {
+      const THREE = await import(urls.three);
+      const pbr = await import(urls.pbr);
+      const viewport = await import(urls.viewport);
+      const texture = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255, 255, 255, 255, 255]), 2, 1);
+      texture.needsUpdate = true;
+      const color = new THREE.DataTexture(new Uint8Array([255, 0, 0, 255]), 1, 1);
+      color.needsUpdate = true;
+      const images = [
+        { imageIndex: 0, previewUrl: 'mask', threeTexture: texture, clonedTextures: [] as import('three').Texture[] },
+        { imageIndex: 1, previewUrl: 'color', threeTexture: color, clonedTextures: [] as import('three').Texture[] },
+      ];
+      const doc = { asset: {}, scene: 0, scenes: [], nodes: [], meshes: [], bufferViews: [], accessors: [],
+        textures: [{ source: 0, sampler: 0 }, { source: 1, sampler: 0 }],
+        samplers: [{ magFilter: 'NEAREST', minFilter: 'NEAREST' }] };
+      const renderer = new THREE.WebGLRenderer({ antialias: false });
+      const target = new THREE.WebGLRenderTarget(32, 32);
+      const scene = new THREE.Scene();
+      scene.add(new THREE.AmbientLight(0xffffff, 1));
+      const light = new THREE.DirectionalLight(0xffffff, 2);
+      light.position.set(0, 0, 1);
+      scene.add(light);
+      const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+      camera.position.z = 2;
+      const geometry = new THREE.PlaneGeometry(2, 2);
+      const uv = geometry.getAttribute('uv');
+      const uv1 = uv.clone();
+      for (let i = 0; i < uv1.count; i++) uv1.setX(i, 1 - uv1.getX(i));
+      geometry.setAttribute('aAdmWaterUv1', uv1);
+      geometry.setAttribute('aAdmUv0', uv.clone());
+      geometry.setAttribute('aAdmUv1', uv1);
+      const render = (family: string, effect: string, uvSet: number, strength: number,
+        probeRoughness = false, vertexMask?: number, noMask = false, vertexAttribute = 'COLOR_0') => {
+        const color = new THREE.Float32BufferAttribute(
+          Array.from({ length: uv.count }, () => [vertexMask ?? 1, 0, 0, 1]).flat(), 4);
+        geometry.setAttribute('aAdmColor0', color);
+        geometry.setAttribute('aAdmColor1', color);
+        const familyPayload = family === 'layered_surface'
+          ? { id: 'adm.family.layered_surface', version: '1.0.0', parameters: {},
+            layers: [{ id: 'base', parameters: { base_color_factor: [0.2, 0.2, 0.2, 1], roughness_factor: 0.5 } }] }
+          : { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} };
+        const admMat = { baseColorFactor: [0.2, 0.2, 0.2, 1], roughnessFactor: 0.5,
+          extensions: { ADM_material_system_v1: { version: '1.0.0', family: familyPayload,
+            features: [{ id: `adm.feature.${effect}`, version: '1.0.0', instanceId: effect,
+              required: false, parameters: effect === 'surface_overlay'
+                ? { color_texture: { index: 1 }, mask_texture: { index: 0, texCoord: uvSet }, opacity: strength }
+                : { ...(noMask ? {} : { mask_texture: { index: 0, texCoord: uvSet } }), tint: [1, 0, 0], strength } }],
+            vertexBindings: vertexMask === undefined ? [] : [{
+              attribute: vertexAttribute, channel: 'R', semantic: 'EFFECT_MASK', featureInstanceId: effect, parameterId: 'strength',
+            }],
+          } },
+        };
+        const built = pbr.buildAdmPbrMaterial(admMat, doc, images);
+        const uniforms = viewport.createAdmMaterialShaderUniforms();
+        viewport.attachAdmShaderToMaterial(built.material, uniforms, admMat);
+        if (probeRoughness) {
+          const compile = built.material.onBeforeCompile;
+          const cacheKey = built.material.customProgramCacheKey.bind(built.material);
+          built.material.customProgramCacheKey = () => `${cacheKey()}_roughness_probe`;
+          built.material.onBeforeCompile = (shader: { fragmentShader: string }, activeRenderer: unknown) => {
+            compile(shader, activeRenderer);
+            shader.fragmentShader = shader.fragmentShader
+              .replace('#include <opaque_fragment>', 'gl_FragColor = vec4(vec3(material.roughness), 1.0);')
+              .replace('#include <colorspace_fragment>', '');
+          };
+        }
+        viewport.updateAdmMaterialShaderUniforms({
+          uniforms, doc, admMat, decodedImages: images, getParam: (_name: string, value: unknown) => value,
+          showTextures: true, forceShaderFallback: false, vertexPreviewMode: 'OFF', evalTime: 0,
+          hasVertexControlMesh: false, tintMode: 'MULTIPLY', tintOffset: 0,
+          normalMultiplier: 1, reflectionMultiplier: 1, wetnessOffset: 0,
+        });
+        const mesh = new THREE.Mesh(geometry, built.material);
+        scene.add(mesh);
+        renderer.setRenderTarget(target);
+        renderer.render(scene, camera);
+        const left = new Uint8Array(4);
+        const right = new Uint8Array(4);
+        renderer.readRenderTargetPixels(target, 8, 16, 1, 1, left);
+        renderer.readRenderTargetPixels(target, 24, 16, 1, 1, right);
+        scene.remove(mesh);
+        built.material.dispose();
+        viewport.disposeAdmMaterialShaderUniforms(uniforms);
+        return { left: Array.from(left), right: Array.from(right) };
+      };
+      try {
+        return ['standard_pbr', 'layered_surface'].flatMap((family) =>
+          ['dirt', 'weathering', 'surface_overlay', 'edge_wear'].map((effect) => ({
+            family, effect, base: render(family, effect, 0, 0),
+            uv0: render(family, effect, 0, 1), uv1: render(family, effect, 1, 1),
+            roughnessBase: render(family, effect, 0, 0, true),
+            roughnessMasked: render(family, effect, 0, 1, true),
+            vertexBlocked: effect === 'edge_wear' ? render(family, effect, 0, 1, false, 0) : null,
+            noMask: effect === 'edge_wear' ? render(family, effect, 0, 1, false, undefined, true) : null,
+            vertexOnly: effect === 'edge_wear' ? render(family, effect, 0, 1, false, 1, true, 'COLOR_1') : null,
+          })));
+      } finally {
+        for (const image of images) {
+          for (const clone of image.clonedTextures) clone.dispose();
+          image.threeTexture.dispose();
+        }
+        geometry.dispose(); target.dispose(); renderer.dispose();
+      }
+    }, { three: '/node_modules/three/build/three.module.js',
+      pbr: '/src/adm/pbrMaterial.ts', viewport: '/src/adm/viewportShader.ts' });
+    for (const sample of result) {
+      const label = `${sample.family} ${sample.effect}`;
+      assert.ok(Math.abs(sample.uv0.left[0] - sample.base.left[0]) <= 2, `${label} black mask preserves surface`);
+      if (sample.effect === 'edge_wear') {
+        assert.ok(Math.abs(sample.uv0.right[0] - sample.base.right[0]) > 20,
+          `${label} white mask changes the surface: ${sample.uv0.right} vs ${sample.base.right}`);
+        assert.ok(Math.abs(sample.uv1.left[0] - sample.base.left[0]) > 20,
+          `${label} uses UV1 for the mask`);
+      } else {
+        assert.ok(sample.uv0.right[0] > sample.base.right[0] + 20, `${label} white mask applies tint`);
+        assert.ok(sample.uv1.left[0] > sample.base.left[0] + 20, `${label} uses UV1 for the mask`);
+      }
+      assert.ok(Math.abs(sample.uv1.right[0] - sample.base.right[0]) <= 2, `${label} UV1 black mask preserves surface`);
+      assert.ok(Math.abs(sample.roughnessMasked.left[0] - sample.roughnessBase.left[0]) <= 2,
+        `${label} black mask preserves roughness`);
+      if (sample.effect === 'surface_overlay') {
+        assert.ok(Math.abs(sample.roughnessMasked.right[0] - sample.roughnessBase.right[0]) <= 2,
+          `${label} does not alter roughness`);
+      } else if (sample.effect === 'edge_wear') {
+        assert.ok(sample.roughnessMasked.right[0] < sample.roughnessBase.right[0] - 20,
+          `${label} white mask reduces roughness`);
+        assert.ok(Math.abs(sample.vertexBlocked!.right[0] - sample.base.right[0]) <= 2,
+          `${label} honors the authored COLOR_0 effect binding`);
+        assert.ok(Math.abs(sample.noMask!.right[0] - sample.base.right[0]) <= 2,
+          `${label} omits wear without curvature or an authored mask`);
+        assert.ok(Math.abs(sample.vertexOnly!.right[0] - sample.base.right[0]) > 20,
+          `${label} uses an authored COLOR_1 mask without curvature or a texture`);
+      } else {
+        assert.ok(sample.roughnessMasked.right[0] > sample.roughnessBase.right[0] + 20,
+          `${label} white mask adjusts roughness`);
+      }
+    }
+  });
+
+  it('renders animated macro color on standard and layered surfaces with independent UVs', async () => {
+    const result = await page.evaluate(async (urls) => {
+      const THREE = await import(urls.three);
+      const pbr = await import(urls.pbr);
+      const viewport = await import(urls.viewport);
+      const texture = new THREE.DataTexture(new Uint8Array([
+        255, 32, 32, 255, 32, 255, 32, 255,
+      ]), 2, 1);
+      texture.needsUpdate = true;
+      const images = [{ imageIndex: 0, previewUrl: 'macro', threeTexture: texture, clonedTextures: [] as import('three').Texture[] }];
+      const doc = { asset: {}, scene: 0, scenes: [], nodes: [], meshes: [], bufferViews: [], accessors: [],
+        textures: [{ source: 0, sampler: 0 }], samplers: [{ magFilter: 'NEAREST', minFilter: 'NEAREST' }] };
+      const renderer = new THREE.WebGLRenderer({ antialias: false });
+      const target = new THREE.WebGLRenderTarget(32, 32);
+      const scene = new THREE.Scene();
+      scene.add(new THREE.AmbientLight(0xffffff, 1));
+      const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+      camera.position.z = 2;
+      const geometry = new THREE.PlaneGeometry(2, 2);
+      const uv = geometry.getAttribute('uv');
+      const uv1 = uv.clone();
+      for (let i = 0; i < uv1.count; i++) uv1.setX(i, 1 - uv1.getX(i));
+      geometry.setAttribute('aAdmWaterUv1', uv1);
+      geometry.setAttribute('aAdmUv0', uv.clone());
+      geometry.setAttribute('aAdmUv1', uv1);
+      const render = (family: string, uvSet: number, blendMode: string, influence: number, showTextures = true, projection = 'LOCAL_UV') => {
+        const familyPayload = family === 'layered_surface'
+          ? { id: 'adm.family.layered_surface', version: '1.0.0', parameters: {},
+            layers: [{ id: 'base', parameters: { base_color_factor: [0.2, 0.2, 0.2, 1], roughness_factor: 0.5 } }] }
+          : { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} };
+        const admMat = { baseColorFactor: [0.2, 0.2, 0.2, 1], roughnessFactor: 0.5,
+          extensions: { ADM_material_system_v1: { version: '1.0.0', family: familyPayload,
+            features: [{ id: 'adm.feature.macro_color', version: '1.0.0', instanceId: 'macro',
+              required: false, parameters: { texture: { index: 0, texCoord: uvSet }, blend_mode: blendMode, projection, influence: 1 } }],
+            vertexBindings: [],
+          } },
+        };
+        const built = pbr.buildAdmPbrMaterial(admMat, doc, images, showTextures);
+        pbr.applyAdmPbrMaterialSystemAnimation(built.material, admMat, [{
+          target: { kind: 'materialSystemParameter', materialId: 'm', scope: 'feature',
+            familyId: familyPayload.id, familyVersion: '1.0.0', featureId: 'adm.feature.macro_color',
+            featureVersion: '1.0.0', instanceId: 'macro', parameterId: 'influence' },
+          value: influence,
+        }], built.textureMaps, showTextures);
+        const uniforms = viewport.createAdmMaterialShaderUniforms();
+        viewport.attachAdmShaderToMaterial(built.material, uniforms, admMat);
+        viewport.updateAdmMaterialShaderUniforms({
+          uniforms, doc, admMat, decodedImages: images, getParam: (_name: string, value: unknown) => value,
+          showTextures, forceShaderFallback: false, vertexPreviewMode: 'OFF', evalTime: 0,
+          hasVertexControlMesh: false, tintMode: 'MULTIPLY', tintOffset: 0,
+          normalMultiplier: 1, reflectionMultiplier: 1, wetnessOffset: 0,
+        });
+        const mesh = new THREE.Mesh(geometry, built.material);
+        scene.add(mesh);
+        renderer.setRenderTarget(target);
+        renderer.render(scene, camera);
+        const left = new Uint8Array(4), right = new Uint8Array(4);
+        renderer.readRenderTargetPixels(target, 8, 16, 1, 1, left);
+        renderer.readRenderTargetPixels(target, 24, 16, 1, 1, right);
+        scene.remove(mesh);
+        built.material.dispose();
+        viewport.disposeAdmMaterialShaderUniforms(uniforms);
+        return { left: Array.from(left), right: Array.from(right) };
+      };
+      try {
+        return ['standard_pbr', 'layered_surface'].map((family) => ({
+          family, base: render(family, 0, 'LERP', 0), lerp: render(family, 0, 'LERP', 1),
+          multiply: render(family, 0, 'MULTIPLY', 1), uv1: render(family, 1, 'LERP', 1),
+          hidden: render(family, 0, 'LERP', 1, false), world: render(family, 0, 'LERP', 1, true, 'SHARED_WORLD'),
+        }));
+      } finally {
+        for (const clone of images[0].clonedTextures) clone.dispose();
+        texture.dispose(); geometry.dispose(); target.dispose(); renderer.dispose();
+      }
+    }, { three: '/node_modules/three/build/three.module.js',
+      pbr: '/src/adm/pbrMaterial.ts', viewport: '/src/adm/viewportShader.ts' });
+    for (const sample of result) {
+      assert.ok(sample.lerp.left[0] > sample.lerp.left[1] + 30, `${sample.family} UV0 left is red`);
+      assert.ok(sample.lerp.right[1] > sample.lerp.right[0] + 30, `${sample.family} UV0 right is green`);
+      assert.ok(sample.uv1.left[1] > sample.uv1.left[0] + 30, `${sample.family} UV1 reverses the texture`);
+      assert.ok(sample.lerp.left[0] > sample.multiply.left[0] + 20, `${sample.family} lerp differs from multiply`);
+      assert.ok(Math.abs(sample.base.left[0] - sample.hidden.left[0]) <= 2, `${sample.family} animation and hidden textures disable macro color`);
+      assert.notDeepEqual(sample.world.left, sample.lerp.left, `${sample.family} shared-world projection differs from UV0`);
+    }
+  });
+
+  it('composes macro normals with independent UVs and BC5 reconstruction', async () => {
+    const result = await page.evaluate(async (urls) => {
+      const THREE = await import(urls.three);
+      const pbr = await import(urls.pbr);
+      const viewport = await import(urls.viewport);
+      const makeTexture = (blue: number) => {
+        const texture = new THREE.DataTexture(new Uint8Array([
+          218, 128, blue, 255, 37, 128, blue, 255,
+        ]), 2, 1);
+        texture.needsUpdate = true;
+        return texture;
+      };
+      const rgb = makeTexture(218);
+      const bc5 = makeTexture(0);
+      const images = [
+        { imageIndex: 0, kind: 'RGBA8', previewUrl: 'rgb', threeTexture: rgb, clonedTextures: [] as import('three').Texture[] },
+        { imageIndex: 1, kind: 'BC5', previewUrl: 'bc5', threeTexture: bc5, clonedTextures: [] as import('three').Texture[] },
+      ];
+      const doc = { asset: {}, scene: 0, scenes: [], nodes: [], meshes: [], bufferViews: [], accessors: [],
+        textures: [{ source: 0, sampler: 0 }, { source: 1, sampler: 0 }],
+        samplers: [{ magFilter: 'NEAREST', minFilter: 'NEAREST' }] };
+      const renderer = new THREE.WebGLRenderer({ antialias: false });
+      const target = new THREE.WebGLRenderTarget(32, 32);
+      const scene = new THREE.Scene();
+      const light = new THREE.DirectionalLight(0xffffff, 3);
+      light.position.set(2, 0, 2);
+      scene.add(light);
+      const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+      camera.position.z = 2;
+      const geometry = new THREE.PlaneGeometry(2, 2);
+      const uv = geometry.getAttribute('uv');
+      const uv1 = uv.clone();
+      for (let i = 0; i < uv1.count; i++) uv1.setX(i, 0.5 + uv1.getX(i));
+      geometry.setAttribute('aAdmWaterUv1', uv1);
+      geometry.setAttribute('aAdmUv0', uv.clone());
+      geometry.setAttribute('aAdmUv1', uv1);
+      const render = (family: string, index: number, uvSet: number, strength: number, showTextures = true, mirrored = false, world = false, animateZero = false) => {
+        for (let i = 0; i < uv1.count; i++) uv1.setX(i, mirrored ? 1 - uv.getX(i) : 0.5 + uv.getX(i));
+        uv1.needsUpdate = true;
+        camera.position.set(0, world ? 2 : 0, world ? 0 : 2);
+        camera.up.set(0, world ? 0 : 1, world ? -1 : 0);
+        camera.lookAt(0, 0, 0);
+        camera.zoom = world ? 2 : 1;
+        camera.updateProjectionMatrix();
+        light.position.set(2, world ? 2 : 0, world ? 0 : 2);
+        const familyPayload = family === 'layered_surface'
+          ? { id: 'adm.family.layered_surface', version: '1.0.0', parameters: {},
+            layers: [{ id: 'base', parameters: { base_color_factor: [0.5, 0.5, 0.5, 1], roughness_factor: 1 } }] }
+          : { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} };
+        const admMat = { baseColorFactor: [0.5, 0.5, 0.5, 1], roughnessFactor: 1,
+          extensions: { ADM_material_system_v1: { version: '1.0.0', family: familyPayload,
+            features: [{ id: 'adm.feature.macro_normal', version: '1.0.0', instanceId: 'macro',
+              required: false, parameters: { texture: { index, texCoord: uvSet }, strength,
+                projection: world ? 'SHARED_WORLD' : 'LOCAL_UV' } }],
+            vertexBindings: [],
+          } },
+        };
+        const built = pbr.buildAdmPbrMaterial(admMat, doc, images, showTextures);
+        if (animateZero) pbr.applyAdmPbrMaterialSystemAnimation(built.material, admMat, [{
+          target: { kind: 'materialSystemParameter', materialId: 'm', scope: 'feature',
+            familyId: familyPayload.id, familyVersion: '1.0.0', featureId: 'adm.feature.macro_normal',
+            featureVersion: '1.0.0', instanceId: 'macro', parameterId: 'strength' },
+          value: 0,
+        }], built.textureMaps, showTextures);
+        const uniforms = viewport.createAdmMaterialShaderUniforms();
+        viewport.attachAdmShaderToMaterial(built.material, uniforms, admMat);
+        viewport.updateAdmMaterialShaderUniforms({
+          uniforms, doc, admMat, decodedImages: images, getParam: (_name: string, value: unknown) => value,
+          showTextures, forceShaderFallback: false, vertexPreviewMode: 'OFF', evalTime: 0,
+          hasVertexControlMesh: false, tintMode: 'MULTIPLY', tintOffset: 0,
+          normalMultiplier: 1, reflectionMultiplier: 1, wetnessOffset: 0,
+        });
+        const mesh = new THREE.Mesh(geometry, built.material);
+        if (world) mesh.rotation.x = -Math.PI / 2;
+        scene.add(mesh);
+        renderer.setRenderTarget(target);
+        renderer.render(scene, camera);
+        const left = new Uint8Array(4), right = new Uint8Array(4);
+        renderer.readRenderTargetPixels(target, 8, 16, 1, 1, left);
+        renderer.readRenderTargetPixels(target, 24, 16, 1, 1, right);
+        scene.remove(mesh);
+        built.material.dispose();
+        viewport.disposeAdmMaterialShaderUniforms(uniforms);
+        return { left: left[0], right: right[0] };
+      };
+      try {
+        return ['standard_pbr', 'layered_surface'].map((family) => ({
+          family, base: render(family, 0, 0, 0), rgb: render(family, 0, 0, 1),
+          uv1: render(family, 0, 1, 1), bc5: render(family, 1, 0, 1),
+          hidden: render(family, 0, 0, 1, false), mirrored: render(family, 0, 1, 1, true, true),
+          world: render(family, 0, 0, 1, true, false, true),
+          animated: render(family, 0, 0, 1, true, false, false, true),
+          unsupportedUv: render(family, 0, 2, 1),
+        }));
+      } finally {
+        for (const image of images) for (const clone of image.clonedTextures) clone.dispose();
+        rgb.dispose(); bc5.dispose(); geometry.dispose(); target.dispose(); renderer.dispose();
+      }
+    }, { three: '/node_modules/three/build/three.module.js',
+      pbr: '/src/adm/pbrMaterial.ts', viewport: '/src/adm/viewportShader.ts' });
+    for (const sample of result) {
+      assert.ok(sample.rgb.left > sample.rgb.right + 30, `${sample.family} normal map changes lighting`);
+      assert.ok(sample.uv1.right > sample.uv1.left + 30, `${sample.family} uses UV1`);
+      assert.ok(Math.abs(sample.rgb.left - sample.bc5.left) < 3, `${sample.family} reconstructs BC5 blue`);
+      assert.ok(Math.abs(sample.base.left - sample.hidden.left) <= 2, `${sample.family} disables hidden textures`);
+      assert.ok(Math.abs(sample.rgb.left - sample.mirrored.left) <= 2, `${sample.family} preserves mirrored tangent orientation`);
+      assert.ok(sample.world.right > sample.world.left + 30, `${sample.family} samples world-space normals`);
+      assert.ok(Math.abs(sample.base.left - sample.animated.left) <= 2, `${sample.family} animates strength`);
+      assert.ok(Math.abs(sample.base.left - sample.unsupportedUv.left) <= 2, `${sample.family} omits unsupported UV sets`);
+    }
+  });
+
+  it('renders spatially varying seeded metallic flakes without changing base metalness', async () => {
+    const result = await page.evaluate(async (urls) => {
+      const THREE = await import(urls.three);
+      const pbr = await import(urls.pbr);
+      const viewport = await import(urls.viewport);
+      const doc = { asset: {}, scene: 0, scenes: [], nodes: [], meshes: [], bufferViews: [], accessors: [], textures: [], samplers: [] };
+      const admMat = {
+        baseColorFactor: [0.4, 0.25, 0.1, 1], metallicFactor: 0.7, roughnessFactor: 0.3,
+        extensions: { ADM_material_system_v1: {
+          version: '1.0.0', family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+          features: [{ id: 'adm.feature.metallic_flakes', version: '1.0.0', instanceId: 'flakes',
+            required: false, parameters: { scale: 12, intensity: 1, seed: 7 } }],
+          vertexBindings: [],
+        } },
+      };
+      const built = pbr.buildAdmPbrMaterial(admMat, doc, []);
+      const uniforms = viewport.createAdmMaterialShaderUniforms();
+      viewport.attachAdmShaderToMaterial(built.material, uniforms, admMat);
+      viewport.updateAdmMaterialShaderUniforms({
+        uniforms, doc, admMat, decodedImages: [], getParam: (_name: string, value: unknown) => value,
+        showTextures: true, forceShaderFallback: false, vertexPreviewMode: 'OFF', evalTime: 0,
+        hasVertexControlMesh: false, tintMode: 'MULTIPLY', tintOffset: 0,
+        normalMultiplier: 1, reflectionMultiplier: 1, wetnessOffset: 0,
+      });
+      const geometry = new THREE.PlaneGeometry(2, 2);
+      geometry.setAttribute('aAdmUv0', geometry.getAttribute('uv').clone());
+      geometry.setAttribute('aAdmUv1', geometry.getAttribute('uv').clone());
+      const scene = new THREE.Scene();
+      scene.add(new THREE.AmbientLight(0xffffff, 0.2));
+      const light = new THREE.DirectionalLight(0xffffff, 4);
+      light.position.set(1, 0.5, 2);
+      scene.add(light);
+      scene.add(new THREE.Mesh(geometry, built.material));
+      const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+      camera.position.z = 2;
+      const renderer = new THREE.WebGLRenderer({ antialias: false });
+      const target = new THREE.WebGLRenderTarget(64, 64);
+      const render = (intensity: number, seed: number, scale: number) => {
+        const overrides = Object.entries({ intensity, seed, scale }).map(([parameterId, value]) => ({
+          target: { kind: 'materialSystemParameter', materialId: 'm', scope: 'feature',
+            familyId: 'adm.family.standard_pbr', familyVersion: '1.0.0',
+            featureId: 'adm.feature.metallic_flakes', featureVersion: '1.0.0',
+            instanceId: 'flakes', parameterId }, value,
+        }));
+        pbr.applyAdmPbrMaterialSystemAnimation(built.material, admMat, overrides, built.textureMaps, true);
+        renderer.setRenderTarget(target);
+        renderer.render(scene, camera);
+        const frame = new Uint8Array(64 * 64 * 4);
+        renderer.readRenderTargetPixels(target, 0, 0, 64, 64, frame);
+        return Array.from(frame);
+      };
+      try {
+        return {
+          baseline: render(0, 7, 12), flakes: render(1, 7, 12),
+          repeat: render(1, 7, 12), differentSeed: render(1, 65543, 12),
+          differentScale: render(1, 7, 20), metalness: built.material.metalness,
+        };
+      } finally {
+        viewport.disposeAdmMaterialShaderUniforms(uniforms);
+        geometry.dispose();
+        built.material.dispose();
+        target.dispose();
+        renderer.dispose();
+      }
+    }, { three: '/node_modules/three/build/three.module.js',
+      pbr: '/src/adm/pbrMaterial.ts', viewport: '/src/adm/viewportShader.ts' });
+    const changed = (a: number[], b: number[]) =>
+      a.filter((value, index) => index % 4 !== 3 && Math.abs(value - b[index]) > 1).length;
+    assert.equal(result.metalness, 0.7);
+    assert.deepEqual(result.flakes, result.repeat, 'the same seed renders deterministically');
+    assert.ok(changed(result.flakes, result.baseline) > 100, 'flakes affect reflected light');
+    assert.ok(changed(result.flakes, result.differentSeed) > 100, 'both seed halves affect the pattern');
+    assert.ok(changed(result.flakes, result.differentScale) > 100, 'scale changes flake frequency');
+  });
+
+  it('uses the water scene pass for depth and transmitted scene color', async () => {
+    const result = await page.evaluate(async (urls) => {
+      const THREE = await import(urls.three);
+      const pbr = await import(urls.pbr);
+      const viewport = await import(urls.viewport);
+      const { AdmWaterScenePass } = await import(urls.waterScene);
+      const doc = { asset: {}, scene: 0, scenes: [], nodes: [], meshes: [], bufferViews: [], accessors: [], textures: [], samplers: [] };
+      const admMat = { extensions: { ADM_material_system_v1: {
+        version: '1.0.0', family: { id: 'adm.family.water', version: '1.0.0',
+          parameters: { water_tint: [0.1, 0.4, 0.6], clarity_m: 1, surface_roughness: 0.1 } },
+        features: [{ id: 'adm.feature.water_depth_absorption', version: '1.0.0', instanceId: 'depth',
+          required: false, parameters: { clarity_m: 1, absorption_color: [0.01, 0.03, 0.08] } }],
+        vertexBindings: [],
+      } } };
+      const built = pbr.buildAdmPbrMaterial(admMat, doc, []);
+      const uniforms = viewport.createAdmMaterialShaderUniforms();
+      viewport.attachAdmShaderToMaterial(built.material, uniforms, admMat);
+      viewport.updateAdmMaterialShaderUniforms({
+        uniforms, doc, admMat, decodedImages: [], getParam: (_name: string, value: unknown) => value,
+        showTextures: true, forceShaderFallback: false, vertexPreviewMode: 'OFF', evalTime: 0,
+        hasVertexControlMesh: false, tintMode: 'MULTIPLY', tintOffset: 0,
+        normalMultiplier: 1, reflectionMultiplier: 1, wetnessOffset: 0,
+      });
+      const geometry = new THREE.PlaneGeometry(3, 3);
+      const uv = geometry.getAttribute('uv');
+      geometry.setAttribute('aAdmUv0', uv.clone());
+      geometry.setAttribute('aAdmUv1', uv.clone());
+      geometry.setAttribute('aAdmWaterUv1', uv.clone());
+      const scene = new THREE.Scene();
+      scene.add(new THREE.AmbientLight(0xffffff, 0.4));
+      scene.add(new THREE.Mesh(geometry, built.material));
+      const backdropMaterial = new THREE.MeshBasicMaterial({ color: 0xff0000 });
+      const backdrop = new THREE.Mesh(geometry, backdropMaterial);
+      scene.add(backdrop);
+      const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 100);
+      camera.position.z = 2;
+      const renderer = new THREE.WebGLRenderer({ antialias: false });
+      renderer.setSize(32, 32, false);
+      const target = new THREE.WebGLRenderTarget(32, 32);
+      const pass = new AdmWaterScenePass();
+      const hidden = new THREE.MeshBasicMaterial({ visible: false });
+      let restored = false;
+      const render = (z: number, color: number) => {
+        backdrop.position.z = z;
+        backdropMaterial.color.setHex(color);
+        renderer.setRenderTarget(target);
+        pass.render(renderer, scene, camera, [built.material, hidden]);
+        restored = renderer.getRenderTarget() === target && built.material.visible && !hidden.visible;
+        pbr.updateAdmWaterRuntimeResources(built.material, {
+          sceneDepthTexture: pass.depthTexture, refractionTexture: pass.colorTexture,
+          viewportSize: pass.viewportSize, camera,
+        });
+        renderer.render(scene, camera);
+        const pixel = new Uint8Array(4);
+        renderer.readRenderTargetPixels(target, 16, 16, 1, 1, pixel);
+        return Array.from(pixel);
+      };
+      try {
+        return { shallowRed: render(-0.15, 0xff0000), shallowBlue: render(-0.15, 0x0000ff),
+          deepRed: render(-4, 0xff0000), restored };
+      } finally {
+        pass.dispose(); target.dispose(); renderer.dispose(); geometry.dispose();
+        built.material.dispose(); backdropMaterial.dispose(); hidden.dispose();
+        viewport.disposeAdmMaterialShaderUniforms(uniforms);
+      }
+    }, { three: '/node_modules/three/build/three.module.js',
+      pbr: '/src/adm/pbrMaterial.ts', viewport: '/src/adm/viewportShader.ts',
+      waterScene: '/src/adm/waterScene.ts' });
+    const diff = (a: number[], b: number[]) =>
+      Math.max(...a.slice(0, 3).map((value, index) => Math.abs(value - b[index])));
+    assert.ok(result.restored, 'prepass restores render target and material visibility');
+    assert.ok(diff(result.shallowRed, result.shallowBlue) > 30, 'shallow water transmits scene color');
+    assert.ok(diff(result.shallowRed, result.deepRed) > 20, 'scene depth changes water absorption');
+  });
+
+  it('refracts scene color and rejects foreground samples in perspective and orthographic cameras', async () => {
+    const result = await page.evaluate(async (urls) => {
+      const THREE = await import(urls.three);
+      const pbr = await import(urls.pbr);
+      const viewport = await import(urls.viewport);
+      const normalPixels = [
+        new Uint8Array([128, 128, 255, 255]),
+        new Uint8Array([255, 128, 255, 255]),
+      ];
+      const images = normalPixels.map((pixels, imageIndex) => {
+        const texture = new THREE.DataTexture(pixels, 1, 1);
+        texture.needsUpdate = true;
+        return { imageIndex, previewUrl: `normal-${imageIndex}`, threeTexture: texture,
+          clonedTextures: [] as import('three').Texture[] };
+      });
+      const doc = { asset: {}, scene: 0, scenes: [], nodes: [], meshes: [], bufferViews: [], accessors: [],
+        textures: [{ source: 0 }, { source: 1 }], samplers: [] };
+      const colorPixels = new Uint8Array(32 * 32 * 4);
+      for (let y = 0; y < 32; y++) for (let x = 0; x < 32; x++) {
+        const offset = (y * 32 + x) * 4;
+        colorPixels[offset] = x < 14 ? 255 : 0;
+        colorPixels[offset + 1] = x < 14 ? 0 : 255;
+        colorPixels[offset + 3] = 255;
+      }
+      const colorTexture = new THREE.DataTexture(colorPixels, 32, 32);
+      colorTexture.needsUpdate = true;
+      const renderer = new THREE.WebGLRenderer({ antialias: false });
+      renderer.setSize(32, 32, false);
+      const target = new THREE.WebGLRenderTarget(32, 32);
+      const geometry = new THREE.PlaneGeometry(3, 3);
+      const uv = geometry.getAttribute('uv');
+      geometry.setAttribute('aAdmWaterUv1', uv.clone());
+      geometry.setAttribute('aAdmUv0', uv.clone());
+      geometry.setAttribute('aAdmUv1', uv.clone());
+      const scene = new THREE.Scene();
+      const makeDepth = (camera: import('three').Camera, occluded: boolean) => {
+        const bytes = new Uint8Array(32 * 32 * 4);
+        const depthAt = (z: number) => {
+          const point = new THREE.Vector3(0, 0, z).project(camera);
+          return Math.round((point.z * 0.5 + 0.5) * 255);
+        };
+        const behind = depthAt(-1);
+        const foreground = depthAt(0.5);
+        for (let y = 0; y < 32; y++) for (let x = 0; x < 32; x++) {
+          bytes[(y * 32 + x) * 4] = occluded && x < 14 ? foreground : behind;
+          bytes[(y * 32 + x) * 4 + 3] = 255;
+        }
+        const depth = new THREE.DataTexture(bytes, 32, 32);
+        depth.needsUpdate = true;
+        return depth;
+      };
+      const render = (camera: import('three').PerspectiveCamera | import('three').OrthographicCamera, normalIndex: number, occluded: boolean) => {
+        camera.position.z = 2;
+        camera.updateMatrixWorld();
+        camera.updateProjectionMatrix();
+        const depth = makeDepth(camera, occluded);
+        const admMat = { extensions: { ADM_material_system_v1: {
+          version: '1.0.0', family: { id: 'adm.family.water', version: '1.0.0',
+            parameters: { water_tint: [0.1, 0.4, 0.6], clarity_m: 100, surface_roughness: 0.1 } },
+          features: [
+            { id: 'adm.feature.water_waves', version: '1.0.0', instanceId: 'waves', required: false,
+              parameters: { normal_texture: { index: normalIndex }, speed: [0, 0] } },
+            { id: 'adm.feature.water_depth_absorption', version: '1.0.0', instanceId: 'depth', required: false,
+              parameters: { clarity_m: 100, absorption_color: [0.01, 0.03, 0.08] } },
+          ], vertexBindings: [],
+        } } };
+        const built = pbr.buildAdmPbrMaterial(admMat, doc, images, true, { waterResources: {
+          sceneDepthTexture: depth, refractionTexture: colorTexture, viewportSize: new THREE.Vector2(32, 32), camera,
+        } });
+        const uniforms = viewport.createAdmMaterialShaderUniforms();
+        viewport.attachAdmShaderToMaterial(built.material, uniforms, admMat);
+        viewport.updateAdmMaterialShaderUniforms({
+          uniforms, doc, admMat, decodedImages: images, getParam: (_name: string, value: unknown) => value,
+          showTextures: true, forceShaderFallback: false, vertexPreviewMode: 'OFF', evalTime: 0,
+          hasVertexControlMesh: false, tintMode: 'MULTIPLY', tintOffset: 0,
+          normalMultiplier: 1, reflectionMultiplier: 1, wetnessOffset: 0,
+        });
+        const mesh = new THREE.Mesh(geometry, built.material);
+        scene.add(mesh);
+        renderer.setRenderTarget(target);
+        renderer.render(scene, camera);
+        const pixel = new Uint8Array(4);
+        renderer.readRenderTargetPixels(target, 16, 16, 1, 1, pixel);
+        scene.remove(mesh);
+        built.material.dispose(); depth.dispose(); viewport.disposeAdmMaterialShaderUniforms(uniforms);
+        return Array.from(pixel);
+      };
+      try {
+        return [
+          new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10),
+          new THREE.PerspectiveCamera(45, 1, 0.1, 10),
+        ].map((camera) => ({
+          flat: render(camera, 0, false), refracted: render(camera, 1, false),
+          occluded: render(camera, 1, true),
+        }));
+      } finally {
+        for (const image of images) {
+          for (const clone of image.clonedTextures) clone.dispose();
+          image.threeTexture.dispose();
+        }
+        colorTexture.dispose(); geometry.dispose(); target.dispose(); renderer.dispose();
+      }
+    }, { three: '/node_modules/three/build/three.module.js',
+      pbr: '/src/adm/pbrMaterial.ts', viewport: '/src/adm/viewportShader.ts' });
+    for (const [index, camera] of result.entries()) {
+      assert.ok(camera.flat[1] > camera.flat[0] + 30, `${index}: flat water samples the green background: ${camera.flat}`);
+      assert.ok(camera.refracted[0] > camera.refracted[1] + 30, `${index}: tilted water refracts the red background: ${camera.refracted}`);
+      assert.ok(camera.occluded[1] > camera.occluded[0] + 30, `${index}: foreground samples are rejected: ${camera.occluded}`);
+    }
+  });
+
+  it('samples authored water wave and flow textures through the viewport shader', async () => {
+    const result = await page.evaluate(async (urls) => {
+      const THREE = await import(urls.three);
+      const pbr = await import(urls.pbr);
+      const viewport = await import(urls.viewport);
+      const pixels = [
+        new Uint8Array([255, 128, 200, 255, 128, 255, 200, 255, 0, 128, 200, 255, 128, 0, 200, 255]),
+        new Uint8Array([255, 128, 0, 255]),
+        new Uint8Array([0, 128, 0, 255]),
+      ];
+      const images = pixels.map((data, index) => {
+        const texture = new THREE.DataTexture(data, index === 0 ? 4 : 1, 1);
+        texture.needsUpdate = true;
+        return {
+          imageIndex: index, previewUrl: `water-${index}`, threeTexture: texture,
+          clonedTextures: [] as import('three').Texture[],
+        };
+      });
+      const doc = {
+        asset: {}, scene: 0, scenes: [], nodes: [], meshes: [], bufferViews: [], accessors: [],
+        textures: images.map((_, source) => ({ source, sampler: 0 })),
+        samplers: [{ wrapS: 'REPEAT', wrapT: 'REPEAT', magFilter: 'NEAREST', minFilter: 'NEAREST' }],
+      };
+      const makeMaterial = (normalUv: number, flowIndex: number) => ({
+        extensions: {
+          ADM_material_system_v1: {
+            version: '1.0.0',
+            family: { id: 'adm.family.water', version: '1.0.0', parameters: { surface_roughness: 0.1 } },
+            features: [
+              { id: 'adm.feature.water_waves', version: '1.0.0', instanceId: 'waves', required: false,
+                parameters: { normal_texture: { index: 0, texCoord: normalUv }, small_scale: 0.25, large_scale: 0.25, speed: [0, 0] } },
+              { id: 'adm.feature.water_flow', version: '1.0.0', instanceId: 'flow', required: false,
+                parameters: { flow_texture: { index: flowIndex }, direction: [0, 0], speed: 1 } },
+            ],
+            vertexBindings: [],
+          },
+        },
+      });
+      const renderer = new THREE.WebGLRenderer({ antialias: false });
+      const target = new THREE.WebGLRenderTarget(32, 32);
+      const scene = new THREE.Scene();
+      scene.add(new THREE.AmbientLight(0xffffff, 0.5));
+      const light = new THREE.DirectionalLight(0xffffff, 3);
+      light.position.set(1, 0.5, 2);
+      scene.add(light);
+      const geometry = new THREE.PlaneGeometry(2, 2);
+      const uv = geometry.getAttribute('uv');
+      const uv1 = uv.clone();
+      for (let i = 0; i < uv1.count; i++) uv1.setX(i, uv1.getX(i) + 0.25);
+      geometry.setAttribute('aAdmWaterUv1', uv1);
+      geometry.setAttribute('aAdmUv0', uv.clone());
+      geometry.setAttribute('aAdmUv1', uv1);
+      const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+      camera.position.z = 2;
+      const render = (normalUv: number, flowIndex: number, showTextures: boolean) => {
+        const admMat = makeMaterial(normalUv, flowIndex);
+        const built = pbr.buildAdmPbrMaterial(admMat, doc, images, showTextures, {
+          waterResources: { time: 0.25 },
+        });
+        const uniforms = viewport.createAdmMaterialShaderUniforms();
+        viewport.attachAdmShaderToMaterial(built.material, uniforms, admMat);
+        viewport.updateAdmMaterialShaderUniforms({
+          uniforms, doc, admMat, decodedImages: images, getParam: (_name: string, value: unknown) => value,
+          showTextures, forceShaderFallback: false, vertexPreviewMode: 'OFF', evalTime: 0.25,
+          hasVertexControlMesh: false, tintMode: 'MULTIPLY', tintOffset: 0,
+          normalMultiplier: 1, reflectionMultiplier: 1, wetnessOffset: 0,
+        });
+        const mesh = new THREE.Mesh(geometry, built.material);
+        scene.add(mesh);
+        renderer.setRenderTarget(target);
+        renderer.render(scene, camera);
+        const frame = new Uint8Array(32 * 32 * 4);
+        renderer.readRenderTargetPixels(target, 0, 0, 32, 32, frame);
+        scene.remove(mesh);
+        built.material.dispose();
+        viewport.disposeAdmMaterialShaderUniforms(uniforms);
+        return Array.from(frame);
+      };
+      try {
+        return {
+          uv0: render(0, 1, true), uv1: render(1, 1, true),
+          reverseFlow: render(0, 2, true), hidden: render(0, 1, false),
+        };
+      } finally {
+        target.dispose();
+        geometry.dispose();
+        renderer.dispose();
+        for (const image of images) {
+          image.threeTexture.dispose();
+          for (const texture of image.clonedTextures) texture.dispose();
+        }
+      }
+    }, {
+      three: '/node_modules/three/build/three.module.js',
+      pbr: '/src/adm/pbrMaterial.ts',
+      viewport: '/src/adm/viewportShader.ts',
+    });
+    const changed = (a: number[], b: number[]) =>
+      a.filter((value, index) => index % 4 !== 3 && Math.abs(value - b[index]) > 1).length;
+    assert.ok(changed(result.uv0, result.uv1) > 30, 'wave texture respects its UV set');
+    assert.ok(changed(result.uv0, result.reverseFlow) > 30, 'flow texture changes wave advection');
+    assert.ok(changed(result.uv0, result.hidden) > 30, 'texture visibility controls authored maps');
   });
 
   it('renders M4 specialized families (Transmission, Organic, Fiber, Water, Interactive) and M5 multi-instance isolation in WebGL', async () => {
@@ -2584,7 +3372,7 @@ describe('Material shader WebGL sampling', () => {
       camera.position.set(0, 0, 2);
       camera.lookAt(0, 0, 0);
 
-      const renderMaterial = (material: unknown, color1Val = [1, 1, 1, 1], withBackdrop = false) => {
+      const renderMaterial = (material: unknown, color1Val = [1, 1, 1, 1], withBackdrop = false, fullFrame = false) => {
         const scene = new THREE.Scene();
         scene.background = new THREE.Color(0.05, 0.05, 0.05);
         const dirLight = new THREE.DirectionalLight(0xffffff, 2.2);
@@ -2601,15 +3389,15 @@ describe('Material shader WebGL sampling', () => {
         }
         const geom = new THREE.PlaneGeometry(1.8, 1.8);
         const count = geom.getAttribute('position').count;
-        geom.setAttribute('color_1', new THREE.Float32BufferAttribute(
+        geom.setAttribute('aAdmColor1', new THREE.Float32BufferAttribute(
           Array.from({ length: count }, () => color1Val).flat(), 4
         ));
         const mesh = new THREE.Mesh(geom, material);
         scene.add(mesh);
         renderer.setRenderTarget(target);
         renderer.render(scene, camera);
-        const px = new Uint8Array(4);
-        renderer.readRenderTargetPixels(target, 16, 16, 1, 1, px);
+        const px = new Uint8Array(fullFrame ? 32 * 32 * 4 : 4);
+        renderer.readRenderTargetPixels(target, fullFrame ? 0 : 16, fullFrame ? 0 : 16, fullFrame ? 32 : 1, fullFrame ? 32 : 1, px);
         geom.dispose();
         return Array.from(px);
       };
@@ -2742,7 +3530,7 @@ describe('Material shader WebGL sampling', () => {
               family: {
                 id: 'adm.family.water',
                 version: '1.0.0',
-                parameters: { water_tint: [0.15, 0.65, 0.75], clarity_m: 3.0, surface_roughness: 0.08 },
+                parameters: { water_tint: [0.15, 0.65, 0.75], clarity_m: 3.0, surface_roughness: 0.25 },
               },
               features: [
                 { id: 'adm.feature.water_depth_absorption', version: '1.0.0', instanceId: 'depth', required: false, parameters: { absorption_color: [0.01, 0.04, 0.12], clarity_m: 2.0 } },
@@ -2758,10 +3546,23 @@ describe('Material shader WebGL sampling', () => {
           waterResources: { time: 0.0, depthMeters: 0.2 },
         });
         const pxWaterShallow = renderMaterial(waterShallow.material);
+        const frameWaterShallow = renderMaterial(waterShallow.material, undefined, false, true);
         pbr.updateAdmWaterRuntimeResources(waterShallow.material, { time: 0.0, depthMeters: 12.0 });
         const pxWaterDeep = renderMaterial(waterShallow.material);
         pbr.updateAdmWaterRuntimeResources(waterShallow.material, { time: 2.5, depthMeters: 0.2 });
-        const pxWaterFlow = renderMaterial(waterShallow.material);
+        const frameWaterFlow = renderMaterial(waterShallow.material, undefined, false, true);
+        pbr.applyAdmPbrMaterialSystemAnimation(waterShallow.material, waterAdmMat, [{
+          target: { kind: 'materialSystemParameter', materialId: 'w', scope: 'feature', familyId: 'adm.family.water', familyVersion: '1.0.0', featureId: 'adm.feature.water_flow', featureVersion: '1.0.0', instanceId: 'flow', parameterId: 'speed' },
+          value: 0,
+        }], waterShallow.textureMaps, true, { waterResources: { time: 2.5, depthMeters: 0.2 } });
+        const frameWaterNoFlow = renderMaterial(waterShallow.material, undefined, false, true);
+        const waterNoDepth = pbr.buildAdmPbrMaterial(waterAdmMat, doc, decodedImages);
+        const pxWaterNoDepth = renderMaterial(waterNoDepth.material);
+        pbr.applyAdmPbrMaterialSystemAnimation(waterNoDepth.material, waterAdmMat, [{
+          target: { kind: 'materialSystemParameter', materialId: 'w', scope: 'feature', familyId: 'adm.family.water', familyVersion: '1.0.0', featureId: 'adm.feature.water_foam', featureVersion: '1.0.0', instanceId: 'foam', parameterId: 'strength' },
+          value: 0.95,
+        }], waterNoDepth.textureMaps, true);
+        const pxWaterNoDepthFoam = renderMaterial(waterNoDepth.material);
         pbr.applyAdmPbrMaterialSystemAnimation(waterShallow.material, waterAdmMat, [{
           target: { kind: 'materialSystemParameter', materialId: 'w', scope: 'feature', familyId: 'adm.family.water', familyVersion: '1.0.0', featureId: 'adm.feature.water_foam', featureVersion: '1.0.0', instanceId: 'foam', parameterId: 'strength' },
           value: 0.95,
@@ -2857,7 +3658,9 @@ describe('Material shader WebGL sampling', () => {
           pxFlatSkin, pxSssSkin, pxFoliageNoBack, pxFoliageBacklit,
           fiberRotations: { h: fiberH.material.anisotropyRotation, v: fiberV.material.anisotropyRotation },
           pxFiberH, pxFiberV, pxFur,
-          pxWaterShallow, pxWaterDeep, pxWaterFlow, pxWaterFoam,
+          pxWaterShallow, pxWaterDeep, pxWaterFoam,
+          pxWaterNoDepth, pxWaterNoDepthFoam,
+          frameWaterShallow, frameWaterFlow, frameWaterNoFlow,
           pxDispA, pxDispB, pxDispAFallback, pxDispBStillGreen, pxDispBDisabled,
           dispBAuthoredEnabled,
           dispASourceAfterUnregister: dispA.material.userData.admInteractiveSource,
@@ -2893,7 +3696,17 @@ describe('Material shader WebGL sampling', () => {
     // Water assertions
     assert.ok(diff(result.pxWaterShallow, result.pxWaterDeep) > 15, 'Water depth changes absorption color');
     assert.ok(diff(result.pxWaterFoam, result.pxWaterShallow) > 25, 'Water shoreline foam brightens surface');
-    assert.ok(diff(result.pxWaterFlow, result.pxWaterShallow) >= 0, 'Water flow/time updates cleanly');
+    assert.ok(diff(result.pxWaterNoDepth, result.pxWaterNoDepthFoam) <= 1,
+      'Without scene depth or an authored mask, shoreline foam is omitted');
+    const changedWaterChannels = result.frameWaterFlow.filter(
+      (value, index) => index % 4 !== 3 && Math.abs(value - result.frameWaterShallow[index]) > 1
+    ).length;
+    assert.ok(changedWaterChannels > 30,
+      `Water animation changes rendered pixels; changed channels: ${changedWaterChannels}`);
+    const flowChannels = result.frameWaterFlow.filter(
+      (value, index) => index % 4 !== 3 && Math.abs(value - result.frameWaterNoFlow[index]) > 1
+    ).length;
+    assert.ok(flowChannels > 30, `Water flow changes rendered pixels; changed channels: ${flowChannels}`);
 
     // Interactive Surface assertions
     assert.ok(result.pxDispA[0] > 200 && result.pxDispA[1] < 60, `display_a renders red runtime texture: ${result.pxDispA}`);

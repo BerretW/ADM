@@ -72,12 +72,20 @@ class ContainerTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             expected = {p.relative_to(FIXTURES): p.read_bytes()
                         for p in FIXTURES.rglob("*")
-                        if p.is_file() and "advanced-materials" not in p.relative_to(FIXTURES).parts}
+                        if p.is_file()
+                        and "advanced-materials" not in p.relative_to(FIXTURES).parts
+                        and "materials" not in p.relative_to(FIXTURES).parts}
             actual = {p.relative_to(output): p.read_bytes() for p in output.rglob("*") if p.is_file()}
             self.assertEqual(actual.keys(), expected.keys())
             for name in expected:
                 with self.subTest(fixture=str(name)):
                     self.assertEqual(actual[name], expected[name])
+
+    def test_material_lab_fixture_generator(self):
+        script = FIXTURES.parent / "tools" / "build_material_lab_and_matrix.py"
+        result = subprocess.run([sys.executable, str(script), "--check"],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     @unittest.skipUnless(importlib.util.find_spec("PIL"), "Pillow is required for material fixtures")
     def test_advanced_material_fixture_generator(self):

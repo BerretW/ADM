@@ -8,6 +8,7 @@ import {
   Eye,
   Footprints,
   GitBranch,
+  Grid3X3,
   Image as ImageIcon,
   Layers,
   Lightbulb,
@@ -421,6 +422,21 @@ export const BottomControlDock: React.FC<BottomControlDockProps> = ({
             >
               <Box className="w-3.5 h-3.5" />
               <span>Mesh</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onChangeVisibility({ showGrid: !visibility.showGrid })}
+              aria-pressed={visibility.showGrid}
+              title="Zobrazit nebo skrýt mřížku a kontaktní stín"
+              className={`flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                visibility.showGrid
+                  ? 'bg-sky-500/15 text-sky-300 border-sky-500/40'
+                  : 'bg-[#0B0F17] text-slate-400 border-slate-800 hover:text-slate-200'
+              }`}
+            >
+              <Grid3X3 className="w-3.5 h-3.5" />
+              <span>Mřížka a stín</span>
             </button>
 
             <button

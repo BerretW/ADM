@@ -1317,6 +1317,61 @@ def _draw_shader_params(layout, p, params):
         draw_names(vb, val)
 
 
+def draw_material_system_authoring(layout, mat):
+    from .materials import MATERIAL_SYSTEM_DATA
+    from ..core.material_system import evaluate_material_system_capabilities
+
+    header, body = layout.panel("adm_material_system_authoring", default_closed=True)
+    header.label(text="Material System (ADM_material_system_v1)", icon="MATERIAL")
+    if body is None:
+        return
+
+    row = body.row(align=True)
+    row.prop(mat.adm, "material_system_preset", text="Preset")
+    row.operator("adm.material_system_apply_preset", text="Apply", icon="PRESET")
+
+    row = body.row(align=True)
+    row.prop(mat.adm, "material_system_family", text="Family")
+    row.operator("adm.material_system_init_family", text="Init", icon="ADD")
+
+    if MATERIAL_SYSTEM_DATA not in mat:
+        body.label(text="No ADM_material_system_v1 payload attached.", icon="INFO")
+        return
+
+    try:
+        payload = json.loads(mat[MATERIAL_SYSTEM_DATA])
+        fam = payload.get("family", {})
+        box = body.box()
+        top = box.row(align=True)
+        top.label(text=f"Family: {fam.get('id', '?')}@{fam.get('version', '?')}", icon="SHADING_RENDERED")
+        top.operator("adm.material_system_clear", text="", icon="X")
+
+        cap = evaluate_material_system_capabilities(payload)
+        box.label(text=f"Capability: {cap['overallStatus']}", icon="CHECKMARK" if cap["overallStatus"] == "FULLY_IMPLEMENTED" else "INFO")
+
+        if "layers" in fam:
+            box.label(text=f"Active Layers: {len(fam['layers'])} ({', '.join(l['id'] for l in fam['layers'])})")
+
+        add_row = box.row(align=True)
+        add_row.prop(mat.adm, "material_system_add_feature", text="Feature")
+        add_row.operator("adm.material_system_add_feature", text="Add", icon="ADD")
+
+        for feat in payload.get("features", ()):
+            frow = box.row(align=True)
+            frow.label(text=f"{feat['instanceId']} · {feat['id'].replace('adm.feature.', '')}")
+            op = frow.operator("adm.material_system_remove_feature", text="", icon="TRASH")
+            op.instance_id = feat["instanceId"]
+
+        diag = mat.get("_adm_material_system_preview_diagnostic", "")
+        if diag:
+            dbox = body.box()
+            dbox.label(text=f"Preview note: {diag[:120]}", icon="INFO")
+    except Exception as exc:
+        err = body.row()
+        err.alert = True
+        err.label(text=f"Invalid material-system data: {exc}", icon="ERROR")
+
+
 def draw_material_system_animation(layout, mat):
     from .materials import MATERIAL_SYSTEM_DATA
 
@@ -1817,6 +1872,7 @@ def draw_material(lay, context, mat):
             and obj.active_material == mat:
         draw_vertex_colors(controls, context, show_palette_picker=False)
 
+    draw_material_system_authoring(lay, mat)
     draw_material_system_animation(lay, mat)
     draw_texture_slots(lay, context, mat)
 

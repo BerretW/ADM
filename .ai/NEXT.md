@@ -1,5 +1,25 @@
 # Next mission task
 
+## M3–M10 Complete — Only Legacy Transition Removal (M11) & External Target Verification Remain
+
+Milestones M0–M10 are complete and verified across Blender 5.2.3, ADM Studio,
+and World Tile:
+- M6: Registry-driven Blender material-system authoring UI and operators.
+- M7: ADM Studio `ADM_material_system_v1` inspector card with 6-state capability
+  badges and live viewport water time updates.
+- M8: World Tile `export_material_system` Layered Surface export with verified
+  collider and physical-surface independence.
+- M9: Deterministic Material Laboratory `.adm` fixtures for all 7 families
+  (`adm-standard/fixtures/materials/lab_*.adm`) + Cycles lit-render conformance lab.
+- M10: Machine-readable `adm-standard/materials/compatibility_matrix.json` +
+  `adm-standard/MATERIAL_CONSUMER_INTEGRATION.md`.
+
+Remaining future steps (M11 / External):
+1. Verify Vulkan/console runtime behavior on Echo3D, Raven Engine, and PS5 devkit hardware.
+2. Remove the 48 legacy transition shader profiles once external consumers no longer depend on them.
+
+---
+Previous context:
 ## M3–M5 Complete — Ready for M6–M8 Authoring & Integration
 
 Milestones M3, M4, and M5 are complete for Blender Cycles and ADM Studio WebGL,

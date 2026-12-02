@@ -462,7 +462,6 @@ describe('ADM 1.0 Independent Conformance Suite (adm-studio)', () => {
 
   it('identifies unsupported preview effects without rejecting advisory distance LOD', () => {
     const unsupported = [
-      MATERIAL_SYSTEM_EXT,
       MATERIAL_DISPLACEMENT_EXT,
       MATERIAL_HEIGHT_EXT,
       PARALLAX_SELF_SHADOW_EXT,
@@ -478,7 +477,7 @@ describe('ADM 1.0 Independent Conformance Suite (adm-studio)', () => {
       TEXTURE_ROLE_FALLBACK_EXT,
     ];
     assert.deepEqual(unsupportedPreviewExtensions([
-      TERRAIN_SURFACE_EXT, ...unsupported, MATERIAL_DISTANCE_LOD_EXT,
+      TERRAIN_SURFACE_EXT, ...unsupported, MATERIAL_DISTANCE_LOD_EXT, MATERIAL_SYSTEM_EXT,
     ]), unsupported);
     assert.deepEqual(unsupportedPreviewExtensions(['ADM_unknown_future_extension']), ['ADM_unknown_future_extension']);
     assert.deepEqual(unsupportedPreviewExtensions(undefined), []);
@@ -489,7 +488,7 @@ describe('ADM 1.0 Independent Conformance Suite (adm-studio)', () => {
     { required: [MATERIAL_HEIGHT_EXT], optional: [TERRAIN_MACRO_COLOR_EXT] });
     assert.deepEqual(
       previewExtensionStatus([MATERIAL_SYSTEM_EXT], [MATERIAL_SYSTEM_EXT]),
-      { required: [MATERIAL_SYSTEM_EXT], optional: [] },
+      { required: [], optional: [] },
     );
     assert.deepEqual(previewExtensionStatus(undefined, [MATERIAL_HEIGHT_EXT]),
       { required: [], optional: [MATERIAL_HEIGHT_EXT] });

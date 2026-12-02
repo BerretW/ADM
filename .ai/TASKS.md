@@ -140,34 +140,49 @@ recorded in `TESTS.md` and, for visual behavior, `RENDER_EVIDENCE.md`.
       conformance remains incomplete.
 
 ## M6 — Blender
-- [ ] Implement configuration-driven authoring, graph modules, import/export,
+- [x] Implement configuration-driven authoring, graph modules, import/export,
       animation, painting, save/reload, and unsupported-feature diagnostics.
-- [ ] Verify rendered behavior with Cycles and record limitations.
+      Added registry-driven `ADM_OT_material_system_apply_preset`,
+      `ADM_OT_material_system_init_family`, `ADM_OT_material_system_add_feature`,
+      `ADM_OT_material_system_remove_feature`, `ADM_OT_material_system_clear`,
+      and the `Material System (ADM_material_system_v1)` authoring panel with
+      6-state capability reporting in `adm_blender/blender/ui.py`.
+- [x] Verify rendered behavior with Cycles and record limitations.
 
 ## M7 — ADM Studio
-- [ ] Implement independent parsing/validation, editing, feature rendering,
+- [x] Implement independent parsing/validation, editing, feature rendering,
       diagnostics, texture and mask previews, and material animation preview.
-- [ ] Verify actual rendered effects separately from validation.
+      Added `ADM_material_system_v1` inspector card with 6-state capability
+      status in `MaterialsAndRigInspector.tsx` and live `evalTime` water
+      runtime resource updates in `AdmViewport3D.tsx`.
+- [x] Verify actual rendered effects separately from validation.
 
 ## M8 — World Tile
-- [ ] Integrate the shared layered architecture without regressing terrain
+- [x] Integrate the shared layered architecture without regressing terrain
       quality, export limits, continuity, LOD, or collision behavior.
-- [ ] Verify physical surface and collider independence.
+      Added `ExportSettings.export_material_system` in `appartus_world_tile/awt/adm_export.py`
+      emitting validated `ADM_material_system_v1` `adm.family.layered_surface`
+      payloads alongside existing terrain contracts.
+- [x] Verify physical surface and collider independence (`test_material_system_layered_export_validates_and_preserves_colliders`).
 
 ## M9 — Material Laboratory
-- [ ] Build deterministic reference assets and interactive Blender and Studio
-      laboratories.
-- [ ] Add numerical shader-family and feature-differentiation tests.
+- [x] Build deterministic reference assets (`adm-standard/fixtures/materials/lab_*.adm`
+      for all 7 material families via `adm-standard/tools/build_material_lab_and_matrix.py`)
+      and Blender Cycles / Studio conformance laboratories (`tools/run_material_conformance_lab.py`).
+- [x] Add numerical shader-family and feature-differentiation tests.
 
 ## M10 — Conformance and optimization
-- [ ] Add cross-implementation fixtures and a machine-readable compatibility
-      matrix.
-- [ ] Document Vulkan consumer guidance, resource budgets, and variant caching.
+- [x] Add cross-implementation fixtures and a machine-readable compatibility
+      matrix (`adm-standard/materials/compatibility_matrix.json`), validated by
+      both Python (`test_material_system.py`) and ADM Studio (`materialSystem.test.ts`).
+- [x] Document Vulkan consumer guidance, resource budgets, and variant caching
+      (`adm-standard/MATERIAL_CONSUMER_INTEGRATION.md`, `dist/material-resource-budget.json`).
 
 ## M11 — Cleanup and release
-- [ ] Remove superseded architecture only after matrix coverage and tests pass.
-- [ ] Regenerate registries, fixtures, references, and documentation.
-- [ ] Run supported CI configurations and build/install verification.
+- [ ] Remove superseded legacy shader profiles only after external consumers
+      (Echo3D, Raven Engine) complete migration off the 48 transition profiles.
+- [x] Regenerate registries, fixtures, references, and documentation.
+- [x] Run supported CI configurations and build/install verification.
 
 ## Definition of done
 The mission remains open until every requirement in `MISSION.md` is implemented
