@@ -439,3 +439,178 @@ export function validateMaterialSystemPayload(
     requiresExtension,
   };
 }
+
+export type MaterialCapabilityStatus =
+  | 'FULLY_IMPLEMENTED'
+  | 'REFERENCE_ONLY'
+  | 'PREVIEW_APPROXIMATION'
+  | 'RUNTIME_RESOURCE_UNAVAILABLE'
+  | 'UNSUPPORTED_CAPABILITY'
+  | 'UNVERIFIED_TARGET_PLATFORM';
+
+export interface MaterialCapabilityEntry {
+  id: string;
+  kind: 'family' | 'feature' | 'runtime_resource' | 'platform';
+  status: MaterialCapabilityStatus;
+  reason: string;
+}
+
+export interface MaterialCapabilityReport {
+  overallStatus: MaterialCapabilityStatus;
+  familyId: string;
+  entries: MaterialCapabilityEntry[];
+  unverifiedTargets: string[];
+}
+
+const STUDIO_FAMILY_STATUS: Record<string, { status: MaterialCapabilityStatus; reason: string }> = {
+  'adm.family.standard_pbr': {
+    status: 'FULLY_IMPLEMENTED',
+    reason: 'Standard PBR core slots, alpha modes, clearcoat, emission, sheen, anisotropy, detail, dirt, weathering, and vertex bindings are rendered in WebGL.',
+  },
+  'adm.family.layered_surface': {
+    status: 'FULLY_IMPLEMENTED',
+    reason: 'Layered Surface 1/2/4-layer factor/texture blending, all 6 weight modes, height blending, and indirect AO are rendered in WebGL.',
+  },
+  'adm.family.transmission': {
+    status: 'FULLY_IMPLEMENTED',
+    reason: 'Transmission renders Fresnel IOR, thin vs solid-volume thickness, volumetric attenuation, roughness blur, and surface tint in WebGL.',
+  },
+  'adm.family.organic': {
+    status: 'PREVIEW_APPROXIMATION',
+    reason: 'Organic renders diffuse-wrap subsurface scattering and foliage backlighting in WebGL; full multi-scatter BSSRDF is approximated.',
+  },
+  'adm.family.fiber': {
+    status: 'FULLY_IMPLEMENTED',
+    reason: 'Fiber renders direct-light GGX anisotropy, IBL directional sheen response, fiber direction rotation, and detail normals in WebGL.',
+  },
+  'adm.family.water': {
+    status: 'PREVIEW_APPROXIMATION',
+    reason: 'Water renders animated multi-scale wave normals, Fresnel reflection, depth absorption, shoreline foam, flow advection, and bounded displacement; screen-space refraction uses runtime resources when provided.',
+  },
+  'adm.family.interactive_surface': {
+    status: 'FULLY_IMPLEMENTED',
+    reason: 'Interactive Surface renders dynamic runtime textures via InteractiveSurfaceProvider with isolated display IDs, static fallback, enable/disable, and LIT/UNLIT modes.',
+  },
+};
+
+const STUDIO_FEATURE_STATUS: Record<string, MaterialCapabilityStatus> = {
+  'adm.feature.alpha_modes': 'FULLY_IMPLEMENTED',
+  'adm.feature.clearcoat': 'FULLY_IMPLEMENTED',
+  'adm.feature.emission': 'FULLY_IMPLEMENTED',
+  'adm.feature.sheen': 'FULLY_IMPLEMENTED',
+  'adm.feature.anisotropy': 'FULLY_IMPLEMENTED',
+  'adm.feature.fiber_direction': 'FULLY_IMPLEMENTED',
+  'adm.feature.detail_maps': 'FULLY_IMPLEMENTED',
+  'adm.feature.uv_transform': 'FULLY_IMPLEMENTED',
+  'adm.feature.dirt': 'FULLY_IMPLEMENTED',
+  'adm.feature.weathering': 'FULLY_IMPLEMENTED',
+  'adm.feature.vertex_masks': 'FULLY_IMPLEMENTED',
+  'adm.feature.height_blending': 'FULLY_IMPLEMENTED',
+  'adm.feature.parallax_mapping': 'FULLY_IMPLEMENTED',
+  'adm.feature.physical_surface_classification': 'FULLY_IMPLEMENTED',
+  'adm.feature.thin_transmission': 'FULLY_IMPLEMENTED',
+  'adm.feature.subsurface_scattering': 'PREVIEW_APPROXIMATION',
+  'adm.feature.metallic_flakes': 'PREVIEW_APPROXIMATION',
+  'adm.feature.water_waves': 'FULLY_IMPLEMENTED',
+  'adm.feature.water_foam': 'FULLY_IMPLEMENTED',
+  'adm.feature.water_depth_absorption': 'FULLY_IMPLEMENTED',
+  'adm.feature.water_flow': 'FULLY_IMPLEMENTED',
+  'adm.feature.interactive_runtime_surface': 'FULLY_IMPLEMENTED',
+  'adm.feature.macro_color': 'PREVIEW_APPROXIMATION',
+  'adm.feature.macro_normal': 'PREVIEW_APPROXIMATION',
+  'adm.feature.triplanar_projection': 'PREVIEW_APPROXIMATION',
+  'adm.feature.anti_tiling': 'REFERENCE_ONLY',
+  'adm.feature.stochastic_sampling': 'REFERENCE_ONLY',
+  'adm.feature.parallax_self_shadow': 'REFERENCE_ONLY',
+  'adm.feature.material_displacement': 'PREVIEW_APPROXIMATION',
+  'adm.feature.material_distance_lod': 'REFERENCE_ONLY',
+  'adm.feature.edge_wear': 'PREVIEW_APPROXIMATION',
+  'adm.feature.surface_overlay': 'PREVIEW_APPROXIMATION',
+  'adm.feature.tint_palette': 'PREVIEW_APPROXIMATION',
+};
+
+export function evaluateMaterialSystemCapabilities(
+  payload: unknown,
+  availableRuntimeResources: Record<string, boolean> = {}
+): MaterialCapabilityReport {
+  const obj = isObject(payload) ? payload : {};
+  const familyObj = isObject(obj.family) ? obj.family : {};
+  const familyId = typeof familyObj.id === 'string' ? familyObj.id : 'unknown';
+  const entries: MaterialCapabilityEntry[] = [];
+
+  const famInfo = STUDIO_FAMILY_STATUS[familyId] ?? {
+    status: 'UNSUPPORTED_CAPABILITY' as MaterialCapabilityStatus,
+    reason: `Family ${familyId} is not implemented in ADM Studio.`,
+  };
+  entries.push({
+    id: familyId,
+    kind: 'family',
+    status: famInfo.status,
+    reason: famInfo.reason,
+  });
+
+  if (familyId === 'adm.family.water') {
+    for (const resId of ['scene_depth', 'scene_reflection', 'scene_refraction']) {
+      if (availableRuntimeResources[resId] === false) {
+        entries.push({
+          id: resId,
+          kind: 'runtime_resource',
+          status: 'RUNTIME_RESOURCE_UNAVAILABLE',
+          reason: `Optional runtime resource ${resId} is unavailable; deterministic fallback is active.`,
+        });
+      }
+    }
+  }
+  if (familyId === 'adm.family.interactive_surface' && availableRuntimeResources.interactive_display === false) {
+    entries.push({
+      id: 'interactive_display',
+      kind: 'runtime_resource',
+      status: 'RUNTIME_RESOURCE_UNAVAILABLE',
+      reason: 'Interactive display runtime texture is unavailable; authored static fallback is active.',
+    });
+  }
+
+  const featureList = Array.isArray(obj.features) ? obj.features : [];
+  for (const feat of featureList) {
+    if (!isObject(feat) || typeof feat.id !== 'string') continue;
+    const status = STUDIO_FEATURE_STATUS[feat.id] ?? 'UNSUPPORTED_CAPABILITY';
+    entries.push({
+      id: feat.id,
+      kind: 'feature',
+      status,
+      reason: status === 'FULLY_IMPLEMENTED'
+        ? `Feature ${feat.id} is implemented and WebGL-verified.`
+        : status === 'PREVIEW_APPROXIMATION'
+          ? `Feature ${feat.id} uses a documented preview approximation.`
+          : status === 'REFERENCE_ONLY'
+            ? `Feature ${feat.id} is validated and reference-tested only in Studio.`
+            : `Feature ${feat.id} is unsupported in ADM Studio.`,
+    });
+  }
+
+  const unverifiedTargets = ['PS5', 'Echo3D', 'RavenEngine'];
+  entries.push({
+    id: 'external_targets',
+    kind: 'platform',
+    status: 'UNVERIFIED_TARGET_PLATFORM',
+    reason: 'External console and engine targets (PS5, Echo3D, Raven Engine) are not verified by local WebGL/Cycles tests.',
+  });
+
+  const severityRank: Record<MaterialCapabilityStatus, number> = {
+    FULLY_IMPLEMENTED: 0,
+    RUNTIME_RESOURCE_UNAVAILABLE: 1,
+    PREVIEW_APPROXIMATION: 2,
+    REFERENCE_ONLY: 3,
+    UNSUPPORTED_CAPABILITY: 4,
+    UNVERIFIED_TARGET_PLATFORM: 0,
+  };
+  let overallStatus: MaterialCapabilityStatus = 'FULLY_IMPLEMENTED';
+  for (const entry of entries) {
+    if (entry.kind === 'platform') continue;
+    if (severityRank[entry.status] > severityRank[overallStatus]) {
+      overallStatus = entry.status;
+    }
+  }
+
+  return { overallStatus, familyId, entries, unverifiedTargets };
+}

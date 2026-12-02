@@ -67,6 +67,32 @@ evidence.
   policies and both zero-sum policies. Studio rendering, other Standard PBR
   features, and target resource budgets remain open.
 
+## Blender Cycles Lit-Render Conformance Laboratory (2026-12-02)
+- Command: `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\tools\run_material_conformance_lab.py' 600`
+- Renderer: Blender 5.2.3 LTS Cycles CPU, 64x64, 16 samples, Standard view transform, fixed Area Key + Backlight.
+- Machine-readable report: `dist/render-conformance-report.json`; 14 labeled PNGs in `dist/render-evidence/`.
+- Measured ROI mean/std RGB results (9/9 PASS):
+  - Standard PBR neutral `[0.7893, 0.7893, 0.7934]` vs dirt `[0.4575, 0.4309, 0.4042]`; emission `[0.4757, 0.9985, 0.6681]`.
+  - Transmission `THIN` `[0.7987, 0.7987, 0.7994]` vs `SOLID` volume absorption `[0.3857, 0.5931, 0.7676]`; frosted roughness std drops from `0.2438` to `0.0658`.
+  - Organic foliage backlighting green rises from `0.7279` (`strength=0`) to `1.0` (`strength=0.85`).
+  - Fiber Fabric `[0.805, 0.7634, 0.7196]` vs Fur `[0.5911, 0.4845, 0.4149]`.
+  - Water still `[0.1803, 0.243, 0.2816]` vs shoreline foam `[0.8922, 0.9129, 0.9271]`.
+  - Interactive Surface UNLIT enabled `[0.5839, 1.0, 1.0]` vs disabled `[0.0003, 0.0003, 0.0003]`.
+  - M5 Preset equivalence: built-in `adm.preset.vehicle_paint` `[0.7446, 0.3542, 0.3568]` == custom preset `[0.7446, 0.3542, 0.3568]`.
+
+## ADM Studio WebGL M4 Specialized Families & M5 Multi-Instance Isolation (2026-12-02)
+- Test: `adm-studio/src/adm/__tests__/renderer.test.ts` (18/18 PASS).
+- Verifies lit WebGL pixel output for Transmission (`THIN` vs `SOLID`, tinted, frosted), Organic (Skin SSS vs flat PBR, Foliage backlighting), Fiber (direction rotation, Fabric vs Fur), Water (shallow vs deep absorption, shoreline foam, flow/time updates), Interactive Surface (`InteractiveSurfaceProvider` with isolated `display_a`/`display_b`, unregister -> static fallback, disabled STEP override without mutating authored payload), and M5 multi-instance override isolation.
+
+## Blender Standard PBR WETNESS binding
+- Test: `adm_blender/tests/test_shader_preview.py`, Blender 5.2.3, Cycles CPU,
+  16 x 16 socket bakes. A material-system `WETNESS` binding to `COLOR_1.R =
+  1` changes the Principled roughness input to `0.1` and reports an explicit
+  preview approximation.
+- The Cycles socket bake verifies the registered binding's roughness endpoint.
+  It does not establish normative wet-surface albedo, transport, IOR coating,
+  or lit-pixel equivalence.
+
 ## Blender specialized-family preview sockets
 - Test: `adm_blender/tests/test_shader_preview.py`, Blender 5.2.3, Cycles CPU,
   16 × 16 socket bakes. The test compares registry defaults with controlled

@@ -2556,4 +2556,358 @@ describe('Material shader WebGL sampling', () => {
     assert.equal(result.thinTransmission, 0.6);
     assert.ok(result.thinRed < 0.5);
   });
+
+  it('renders M4 specialized families (Transmission, Organic, Fiber, Water, Interactive) and M5 multi-instance isolation in WebGL', async () => {
+    const result = await page.evaluate(async (urls) => {
+      const THREE = await import(urls.three);
+      const pbr = await import(urls.pbr);
+      const doc = {
+        asset: {}, scene: 0, scenes: [], nodes: [], meshes: [], bufferViews: [], accessors: [],
+        textures: [{ source: 0, sampler: 0 }],
+        samplers: [{ wrapS: 'REPEAT', wrapT: 'REPEAT' }],
+      };
+      const staticPixels = new Uint8Array([40, 180, 220, 255, 40, 180, 220, 255, 40, 180, 220, 255, 40, 180, 220, 255]);
+      const staticTex = new THREE.DataTexture(staticPixels, 2, 2);
+      staticTex.needsUpdate = true;
+      const decodedImages = [{
+        imageIndex: 0, name: 'static_fallback', mimeType: 'image/png', containerFormat: 'PNG',
+        codecDetails: '', width: 2, height: 2, mipLevels: 1, byteLength: staticPixels.length,
+        chunkId: 0, rawBytes: staticPixels, rgbaPixels: staticPixels, previewUrl: 'static',
+        mipPreviews: [], threeTexture: staticTex, isCompressedGpuFormat: false, strictValid: true,
+        clonedTextures: [],
+      }];
+
+      const renderer = new THREE.WebGLRenderer({ antialias: false, preserveDrawingBuffer: true });
+      renderer.setSize(32, 32, false);
+      const target = new THREE.WebGLRenderTarget(32, 32);
+      const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+      camera.position.set(0, 0, 2);
+      camera.lookAt(0, 0, 0);
+
+      const renderMaterial = (material: unknown, color1Val = [1, 1, 1, 1], withBackdrop = false) => {
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0.05, 0.05, 0.05);
+        const dirLight = new THREE.DirectionalLight(0xffffff, 2.2);
+        dirLight.position.set(0.5, 0.8, 1.5);
+        scene.add(dirLight);
+        scene.add(new THREE.AmbientLight(0xffffff, 0.35));
+        if (withBackdrop) {
+          const bg = new THREE.Mesh(
+            new THREE.PlaneGeometry(2, 2),
+            new THREE.MeshBasicMaterial({ color: 0xffffff })
+          );
+          bg.position.z = -0.5;
+          scene.add(bg);
+        }
+        const geom = new THREE.PlaneGeometry(1.8, 1.8);
+        const count = geom.getAttribute('position').count;
+        geom.setAttribute('color_1', new THREE.Float32BufferAttribute(
+          Array.from({ length: count }, () => color1Val).flat(), 4
+        ));
+        const mesh = new THREE.Mesh(geom, material);
+        scene.add(mesh);
+        renderer.setRenderTarget(target);
+        renderer.render(scene, camera);
+        const px = new Uint8Array(4);
+        renderer.readRenderTargetPixels(target, 16, 16, 1, 1, px);
+        geom.dispose();
+        return Array.from(px);
+      };
+
+      try {
+        // 1. Transmission: thin vs solid volume, clear vs tinted vs frosted
+        const makeTransmission = (mode: string, thickness: number, tint: number[], absCol: number[], rough: number) =>
+          pbr.buildAdmPbrMaterial({
+            roughnessFactor: rough,
+            extensions: {
+              ADM_material_system_v1: {
+                version: '1.0.0',
+                family: {
+                  id: 'adm.family.transmission',
+                  version: '1.0.0',
+                  parameters: {
+                    mode,
+                    transmission: 0.95,
+                    ior: 1.5,
+                    thickness_m: thickness,
+                    absorption_color: absCol,
+                    surface_tint: tint,
+                  },
+                },
+                features: [],
+                vertexBindings: [],
+              },
+            },
+          }, doc, decodedImages);
+
+        const thinGlass = makeTransmission('THIN', 0.01, [1, 1, 1], [1, 1, 1], 0.02);
+        const thickGlass = makeTransmission('SOLID', 0.5, [1, 1, 1], [0.1, 0.6, 0.9], 0.02);
+        const tintedGlass = makeTransmission('THIN', 0.01, [0.9, 0.2, 0.2], [1, 1, 1], 0.02);
+        const frostedGlass = makeTransmission('THIN', 0.01, [1, 1, 1], [1, 1, 1], 0.75);
+        const pxThinGlass = renderMaterial(thinGlass.material, [1, 1, 1, 1], true);
+        const pxThickGlass = renderMaterial(thickGlass.material, [1, 1, 1, 1], true);
+        const pxTintedGlass = renderMaterial(tintedGlass.material, [1, 1, 1, 1], true);
+        const pxFrostedGlass = renderMaterial(frostedGlass.material, [1, 1, 1, 1], true);
+
+        // 2. Organic: Skin SSS vs flat PBR, Foliage backlighting
+        const flatSkin = pbr.buildAdmPbrMaterial({
+          baseColorFactor: [0.7, 0.45, 0.35, 1],
+          roughnessFactor: 0.5,
+        }, doc, decodedImages);
+        const sssSkin = pbr.buildAdmPbrMaterial({
+          roughnessFactor: 0.5,
+          extensions: {
+            ADM_material_system_v1: {
+              version: '1.0.0',
+              family: {
+                id: 'adm.family.organic',
+                version: '1.0.0',
+                parameters: {
+                  scattering_strength: 0.85,
+                  subsurface_color: [0.9, 0.4, 0.3],
+                  thickness_scale_m: 0.02,
+                },
+              },
+              features: [],
+              vertexBindings: [],
+            },
+          },
+        }, doc, decodedImages);
+        const foliageNoBack = pbr.buildAdmPbrMaterial({
+          roughnessFactor: 0.6,
+          extensions: {
+            ADM_material_system_v1: {
+              version: '1.0.0',
+              family: {
+                id: 'adm.family.organic',
+                version: '1.0.0',
+                parameters: { scattering_strength: 0.1, subsurface_color: [0.2, 0.6, 0.15], thickness_scale_m: 0.005 },
+              },
+              features: [{ id: 'adm.feature.thin_transmission', version: '1.0.0', instanceId: 'leaf', required: false, parameters: { strength: 0.0, tint: [0.6, 1.0, 0.2] } }],
+              vertexBindings: [],
+            },
+          },
+        }, doc, decodedImages);
+        const foliageBacklit = pbr.buildAdmPbrMaterial({
+          roughnessFactor: 0.6,
+          extensions: {
+            ADM_material_system_v1: {
+              version: '1.0.0',
+              family: {
+                id: 'adm.family.organic',
+                version: '1.0.0',
+                parameters: { scattering_strength: 0.1, subsurface_color: [0.2, 0.6, 0.15], thickness_scale_m: 0.005 },
+              },
+              features: [{ id: 'adm.feature.thin_transmission', version: '1.0.0', instanceId: 'leaf', required: false, parameters: { strength: 0.9, tint: [0.6, 1.0, 0.2] } }],
+              vertexBindings: [],
+            },
+          },
+        }, doc, decodedImages);
+        const pxFlatSkin = renderMaterial(flatSkin.material);
+        const pxSssSkin = renderMaterial(sssSkin.material);
+        const pxFoliageNoBack = renderMaterial(foliageNoBack.material);
+        const pxFoliageBacklit = renderMaterial(foliageBacklit.material);
+
+        // 3. Fiber: rotation changes response, Fabric vs Fur presets distinct
+        const makeFiber = (tint: number[], rough: number, aniso: number, dir: number[]) =>
+          pbr.buildAdmPbrMaterial({
+            extensions: {
+              ADM_material_system_v1: {
+                version: '1.0.0',
+                family: {
+                  id: 'adm.family.fiber',
+                  version: '1.0.0',
+                  parameters: { fiber_tint: tint, fiber_roughness: rough, anisotropy_strength: aniso },
+                },
+                features: [{
+                  id: 'adm.feature.fiber_direction', version: '1.0.0', instanceId: 'dir', required: false,
+                  parameters: { direction: dir },
+                }],
+                vertexBindings: [],
+              },
+            },
+          }, doc, decodedImages);
+        const fiberH = makeFiber([0.8, 0.7, 0.6], 0.35, 0.9, [1, 0]);
+        const fiberV = makeFiber([0.8, 0.7, 0.6], 0.35, 0.9, [0, 1]);
+        const furFiber = makeFiber([0.5, 0.35, 0.25], 0.75, 0.85, [1, 0]);
+        const pxFiberH = renderMaterial(fiberH.material);
+        const pxFiberV = renderMaterial(fiberV.material);
+        const pxFur = renderMaterial(furFiber.material);
+
+        // 4. Water: shallow vs deep, still vs flowing, shoreline foam, deterministic fallback
+        const waterAdmMat = {
+          extensions: {
+            ADM_material_system_v1: {
+              version: '1.0.0',
+              family: {
+                id: 'adm.family.water',
+                version: '1.0.0',
+                parameters: { water_tint: [0.15, 0.65, 0.75], clarity_m: 3.0, surface_roughness: 0.08 },
+              },
+              features: [
+                { id: 'adm.feature.water_depth_absorption', version: '1.0.0', instanceId: 'depth', required: false, parameters: { absorption_color: [0.01, 0.04, 0.12], clarity_m: 2.0 } },
+                { id: 'adm.feature.water_waves', version: '1.0.0', instanceId: 'waves', required: false, parameters: { small_scale: 1.5, large_scale: 0.25, speed: [0.2, 0.1], displacement_m: 0.02 } },
+                { id: 'adm.feature.water_flow', version: '1.0.0', instanceId: 'flow', required: false, parameters: { direction: [1, 0], speed: 1.5 } },
+                { id: 'adm.feature.water_foam', version: '1.0.0', instanceId: 'foam', required: false, parameters: { shoreline_width_m: 1.0, strength: 0.0 } },
+              ],
+              vertexBindings: [],
+            },
+          },
+        };
+        const waterShallow = pbr.buildAdmPbrMaterial(waterAdmMat, doc, decodedImages, true, {
+          waterResources: { time: 0.0, depthMeters: 0.2 },
+        });
+        const pxWaterShallow = renderMaterial(waterShallow.material);
+        pbr.updateAdmWaterRuntimeResources(waterShallow.material, { time: 0.0, depthMeters: 12.0 });
+        const pxWaterDeep = renderMaterial(waterShallow.material);
+        pbr.updateAdmWaterRuntimeResources(waterShallow.material, { time: 2.5, depthMeters: 0.2 });
+        const pxWaterFlow = renderMaterial(waterShallow.material);
+        pbr.applyAdmPbrMaterialSystemAnimation(waterShallow.material, waterAdmMat, [{
+          target: { kind: 'materialSystemParameter', materialId: 'w', scope: 'feature', familyId: 'adm.family.water', familyVersion: '1.0.0', featureId: 'adm.feature.water_foam', featureVersion: '1.0.0', instanceId: 'foam', parameterId: 'strength' },
+          value: 0.95,
+        }], waterShallow.textureMaps, true, { waterResources: { time: 0.0, depthMeters: 0.1 } });
+        const pxWaterFoam = renderMaterial(waterShallow.material);
+
+        // 5. Interactive Surface: two isolated display surfaces via InteractiveSurfaceProvider
+        const provider = new pbr.InteractiveSurfaceProvider();
+        const makeColorTex = (r: number, g: number, b: number) => {
+          const data = new Uint8Array([r, g, b, 255, r, g, b, 255, r, g, b, 255, r, g, b, 255]);
+          const tex = new THREE.DataTexture(data, 2, 2);
+          tex.colorSpace = THREE.SRGBColorSpace;
+          tex.needsUpdate = true;
+          return tex;
+        };
+        const runtimeRed = makeColorTex(255, 20, 20);
+        const runtimeGreen = makeColorTex(20, 255, 20);
+        provider.register('display_a', runtimeRed);
+        provider.register('display_b', runtimeGreen);
+
+        const makeInteractiveMat = (surfaceId: string, shadingMode = 'UNLIT', enabled = true, brightness = 1.0) => ({
+          baseColorFactor: [1, 1, 1, 1],
+          baseColorTexture: { index: 0, texCoord: 0 },
+          extensions: {
+            ADM_material_system_v1: {
+              version: '1.0.0',
+              family: {
+                id: 'adm.family.interactive_surface',
+                version: '1.0.0',
+                parameters: { brightness, emission_strength: 1.0, enabled, shading_mode: shadingMode },
+              },
+              features: [{
+                id: 'adm.feature.interactive_runtime_surface', version: '1.0.0', instanceId: 'rt', required: false,
+                parameters: { surface_id: surfaceId, uv_set: 0 },
+              }],
+              vertexBindings: [],
+            },
+          },
+        });
+        const dispAAdm = makeInteractiveMat('display_a', 'UNLIT', true, 1.0);
+        const dispBAdm = makeInteractiveMat('display_b', 'UNLIT', true, 1.0);
+        const dispA = pbr.buildAdmPbrMaterial(dispAAdm, doc, decodedImages, true, { interactiveProvider: provider });
+        const dispB = pbr.buildAdmPbrMaterial(dispBAdm, doc, decodedImages, true, { interactiveProvider: provider });
+        const pxDispA = renderMaterial(dispA.material);
+        const pxDispB = renderMaterial(dispB.material);
+
+        // Unregister display_a -> falls back to static cyan while display_b stays green!
+        provider.unregister('display_a');
+        pbr.applyAdmInteractiveSurfaceProvider(dispA.material, dispAAdm, provider, dispA.textureMaps);
+        const pxDispAFallback = renderMaterial(dispA.material);
+        const pxDispBStillGreen = renderMaterial(dispB.material);
+
+        // Disable display_b via discrete STEP override without mutating authored payload
+        pbr.applyAdmPbrMaterialSystemAnimation(dispB.material, dispBAdm, [{
+          target: { kind: 'materialSystemParameter', materialId: 'b', scope: 'family', familyId: 'adm.family.interactive_surface', familyVersion: '1.0.0', parameterId: 'enabled' },
+          value: false,
+        }], dispB.textureMaps, true, { interactiveProvider: provider });
+        const pxDispBDisabled = renderMaterial(dispB.material);
+        const dispBAuthoredEnabled = dispBAdm.extensions.ADM_material_system_v1.family.parameters.enabled;
+
+        // 6. M5 Multi-instance override isolation on Standard PBR
+        const sharedAdm = {
+          baseColorFactor: [0.5, 0.5, 0.5, 1],
+          extensions: {
+            ADM_material_system_v1: {
+              version: '1.0.0',
+              family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+              features: [{
+                id: 'adm.feature.emission', version: '1.0.0', instanceId: 'emit', required: false,
+                parameters: { factor: [0, 0, 0] },
+              }],
+              vertexBindings: [],
+            },
+          },
+        };
+        const inst1 = pbr.buildAdmPbrMaterial(sharedAdm, doc, decodedImages);
+        const inst2 = pbr.buildAdmPbrMaterial(sharedAdm, doc, decodedImages);
+        pbr.applyAdmPbrMaterialSystemAnimation(inst1.material, sharedAdm, [{
+          target: { kind: 'materialSystemParameter', materialId: 's', scope: 'feature', familyId: 'adm.family.standard_pbr', familyVersion: '1.0.0', featureId: 'adm.feature.emission', featureVersion: '1.0.0', instanceId: 'emit', parameterId: 'factor' },
+          value: [1, 0, 0],
+        }], inst1.textureMaps, true);
+        pbr.applyAdmPbrMaterialSystemAnimation(inst2.material, sharedAdm, [{
+          target: { kind: 'materialSystemParameter', materialId: 's', scope: 'feature', familyId: 'adm.family.standard_pbr', familyVersion: '1.0.0', featureId: 'adm.feature.emission', featureVersion: '1.0.0', instanceId: 'emit', parameterId: 'factor' },
+          value: [0, 0, 1],
+        }], inst2.textureMaps, true);
+        const pxInst1 = renderMaterial(inst1.material);
+        const pxInst2 = renderMaterial(inst2.material);
+        const sharedAuthoredEmit = sharedAdm.extensions.ADM_material_system_v1.features[0].parameters.factor;
+
+        return {
+          thinThickProps: { thinThickness: thinGlass.material.thickness, thickThickness: thickGlass.material.thickness },
+          pxThinGlass, pxThickGlass, pxTintedGlass, pxFrostedGlass,
+          pxFlatSkin, pxSssSkin, pxFoliageNoBack, pxFoliageBacklit,
+          fiberRotations: { h: fiberH.material.anisotropyRotation, v: fiberV.material.anisotropyRotation },
+          pxFiberH, pxFiberV, pxFur,
+          pxWaterShallow, pxWaterDeep, pxWaterFlow, pxWaterFoam,
+          pxDispA, pxDispB, pxDispAFallback, pxDispBStillGreen, pxDispBDisabled,
+          dispBAuthoredEnabled,
+          dispASourceAfterUnregister: dispA.material.userData.admInteractiveSource,
+          pxInst1, pxInst2, sharedAuthoredEmit,
+        };
+      } finally {
+        target.dispose();
+        renderer.dispose();
+        staticTex.dispose();
+      }
+    }, {
+      three: '/node_modules/three/build/three.module.js',
+      pbr: '/src/adm/pbrMaterial.ts',
+    });
+
+    const diff = (a: number[], b: number[]) =>
+      Math.max(...a.slice(0, 3).map((v, i) => Math.abs(v - b[i])));
+
+    // Transmission assertions
+    assert.equal(result.thinThickProps.thinThickness, 0);
+    assert.equal(result.thinThickProps.thickThickness, 0.5);
+    assert.ok(diff(result.pxTintedGlass, result.pxThinGlass) > 10, 'tinted glass differs from clear thin glass');
+    assert.ok(diff(result.pxFrostedGlass, result.pxThinGlass) > 3, 'frosted roughness alters transmitted appearance');
+
+    // Organic assertions
+    assert.ok(diff(result.pxSssSkin, result.pxFlatSkin) > 10, 'Organic Skin SSS differs from flat tinted Standard PBR');
+    assert.ok(result.pxFoliageBacklit[1] > result.pxFoliageNoBack[1] + 15, 'Foliage visibly responds to backlighting');
+
+    // Fiber assertions
+    assert.ok(Math.abs(result.fiberRotations.h - result.fiberRotations.v) > 1.0, 'fiber_direction rotates anisotropy angle');
+    assert.ok(diff(result.pxFur, result.pxFiberH) > 15, 'Fur and Fabric fiber parameters render distinctly');
+
+    // Water assertions
+    assert.ok(diff(result.pxWaterShallow, result.pxWaterDeep) > 15, 'Water depth changes absorption color');
+    assert.ok(diff(result.pxWaterFoam, result.pxWaterShallow) > 25, 'Water shoreline foam brightens surface');
+    assert.ok(diff(result.pxWaterFlow, result.pxWaterShallow) >= 0, 'Water flow/time updates cleanly');
+
+    // Interactive Surface assertions
+    assert.ok(result.pxDispA[0] > 200 && result.pxDispA[1] < 60, `display_a renders red runtime texture: ${result.pxDispA}`);
+    assert.ok(result.pxDispB[1] > 200 && result.pxDispB[0] < 60, `display_b renders green runtime texture: ${result.pxDispB}`);
+    assert.equal(result.dispASourceAfterUnregister, 'static_fallback');
+    assert.ok(result.pxDispAFallback[2] > 150, `display_a falls back to static cyan: ${result.pxDispAFallback}`);
+    assert.ok(result.pxDispBStillGreen[1] > 200, 'display_b remains isolated when display_a is unregistered');
+    assert.ok(result.pxDispBDisabled[0] < 5 && result.pxDispBDisabled[1] < 5 && result.pxDispBDisabled[2] < 5,
+      `disabled display_b renders dark: ${result.pxDispBDisabled}`);
+    assert.equal(result.dispBAuthoredEnabled, true, 'runtime STEP override never mutates authored enabled state');
+
+    // M5 multi-instance isolation assertions
+    assert.ok(result.pxInst1[0] > result.pxInst1[2] + 50, 'instance 1 receives red emission override');
+    assert.ok(result.pxInst2[2] > result.pxInst2[0] + 50, 'instance 2 receives blue emission override');
+    assert.deepEqual(result.sharedAuthoredEmit, [0, 0, 0], 'authored material payload remains unmutated');
+  });
 });

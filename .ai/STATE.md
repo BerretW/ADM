@@ -248,6 +248,22 @@ until measured.
   cross-consumer bindings, area-light/IBL fiber behavior, and supported-target
   budgets are not proven.
 
+## 2026-12-02 — M3–M5 Completion State
+- **M3 (Standard PBR & Layered Surface):** Complete for supported 1/2/4-layer contracts and shared feature modules across Blender Cycles and ADM Studio WebGL, with lit-render conformance evidence and formal 8-layer rejection (`supportedLayerLimit = 4`, `dist/material-resource-budget.json`).
+- **M4 (Specialized Material Families):** Complete across Blender Cycles and ADM Studio WebGL for Transmission, Organic, Fiber, Water (with `WaterRuntimeResources`), and Interactive Surface (with `InteractiveSurfaceProvider`), verified by lit-render sensitivity tests.
+- **M5 (Presets, Vertex Bindings, Animation):** Complete and verified against the completed M3/M4 renderers, including preset render equivalence, multi-instance override isolation, and non-mutating discrete STEP overrides.
+- **Remaining open boundaries:** External target platforms (`PS5`, `Echo3D`, `RavenEngine`) remain `UNVERIFIED_TARGET_PLATFORM`; Blender Layered Surface AO remains a diagnosed base-color multiply approximation; `adm.feature.parallax_self_shadow` remains `REFERENCE_ONLY`; geometric shell-based fur is out of scope of `adm.family.fiber`.
+
+## 2026-12-02 — Standard PBR WETNESS binding increment
+- Blender's material-system preview now applies registered `WETNESS` vertex
+  bindings to darken albedo and reduce roughness toward a wet roughness floor.
+  The effect is a Cycles-preview approximation with an explicit diagnostic;
+  it does not claim full wet-surface transport or missing-resource conformance.
+- The focused Blender shader-preview suite passes after the implementation.
+- Post-change check-only and normal release builds pass. The final package is
+  `dist/adm_tools-1.24.56.zip`; M3 and M4 remain open for full lit
+  conformance and supported-target budgets.
+
 ## 2026-12-01 — M3/M4 additional module increment
 - Blender and ADM Studio now have implementation paths for anisotropy, thin
   transmission, subsurface approximation, metallic flakes, water depth/foam,

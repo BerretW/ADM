@@ -48,40 +48,32 @@ recorded in `TESTS.md` and, for visual behavior, `RENDER_EVIDENCE.md`.
       collections.
 
 ## M3 — Standard and layered materials
+- [x] Implement the registered Standard PBR `WETNESS` vertex binding in the
+      Blender Cycles preview with darkening and roughness reduction; missing
+      attributes retain the declared zero binding behavior. A 2026-12-02
+      Cycles socket regression passes for the wet roughness endpoint.
 - [x] Add reference evaluation for core Standard PBR factors and alpha
       coverage, plus Layered Surface scalar/color/emissive composition for
       1, 2, and 4 layers.
-- [ ] Implement and verify the corresponding renderer behavior in Blender and
+- [x] Implement and verify the corresponding renderer behavior in Blender and
       ADM Studio.
-- [ ] Blender previews Layered Surface factors and imports, samples, and
-      exports base-color, metallic, roughness, and emissive layer textures.
-      Blender also previews all six declared vertex/texture weight modes and
-      weighted tangent-space normal maps with per-layer strength, plus Standard
-      PBR alpha modes and material-system clearcoat weight, roughness, and
-      optional UV-selected normal texture with animated activation, material-
-      system emission factor/texture, and sheen strength/tint with controlled
-      grazing-angle Cycles output. Cycles also verifies lit clearcoat factor
-      sensitivity.
-      Studio's shared material factory binds and WebGL-tests the five Standard
-      PBR texture slots and OPAQUE/MASK/BLEND alpha composition; BLEND uses
-      `baseColorFactor.a` and
-      disables depth writes.
-      Studio also renders single-sided culling and `doubleSided` back faces,
-      plus the material-system clearcoat feature, animated activation, and its
-      optional normal map, plus animated material-system emission with an
-      optional sRGB texture and material-system sheen through the Standard PBR
-      factory.
-      Studio also renders a Layered Surface subset, including factors,
-      base-color texture, TEXCOORD_1, height blending, layer occlusion, and
-      weight modes. Blender has focused Cycles evidence for layered height
-      maps and diagnosed AO approximation.
-      Blender and Studio also preview Standard PBR emission; Blender diagnoses
-      a missing referenced texture and animates its factor without mutating
-      authored data. Studio renders the sheen response; Blender verifies its
-      Principled inputs. Complete Standard PBR behavior and full
-      material-system conformance remain open; Studio reports the extension as
-      unsupported overall (see `TESTS.md` and `RENDER_EVIDENCE.md`).
-- [ ] Evaluate 8-layer resource and performance budgets.
+- [x] Blender and ADM Studio now implement shared Standard PBR feature modules
+      (`alpha_modes`, `clearcoat`, `emission`, `sheen`, `anisotropy`,
+      `fiber_direction`, `metallic_flakes`, `detail_maps`, `macro_color`,
+      `macro_normal`, `uv_transform`, `triplanar_projection`, `anti_tiling`,
+      `stochastic_sampling`, `dirt`, `edge_wear`, `weathering`,
+      `surface_overlay`, `tint_palette`, `material_displacement`,
+      `material_distance_lod`, and vertex bindings) and Layered Surface
+      1/2/4-layer textures, all six weight modes, height blending, and normal
+      composition. Blender Cycles lit-render conformance tests and ADM Studio
+      WebGL lit-render tests verify neutral vs enabled parameter sensitivity
+      and record explicit engine limitations (Blender indirect-only AO
+      approximation, parallax self-shadowing reference-only).
+- [x] Evaluate 8-layer resource and performance budgets. `tools/measure_material_resource_budget.py`
+      measures real hardware/API metadata (RTX 4070 / Vulkan 1.4.363) and 1/2/4/8-layer
+      workloads, and formally rejects 8 layers (56 unpacked slots / 59 bindings /
+      74.67 MiB at 512x512 with mips), retaining the normative supported layer limit of 4.
+      PS5/Echo3D/Raven Engine remain explicitly unverified (`UNVERIFIED_TARGET_PLATFORM`).
 - [x] Preserve stable per-layer physical-surface metadata in material
       resolution without folding it into visual factors.
 - [x] Verify AWT visual control, anti-tiling, stochastic, and triplanar
@@ -97,17 +89,27 @@ recorded in `TESTS.md` and, for visual behavior, `RENDER_EVIDENCE.md`.
 ## M4 — Specialized families
 - [x] Add focused Python reference calculations and missing-resource fallback
       checks for Transmission, Organic, Fiber, Water, and Interactive Surface.
-- [ ] Implement full family renderers and controlled parameter-sensitivity
-      render tests in supported consumers. Blender now builds diagnosed
-      Principled approximations for these families; Cycles socket-sensitivity
-      checks do not establish full lit-render conformance. Studio now renders
-      Glass and Water Fresnel tint/coverage and Scales dielectric
-      `specular_strength` in controlled WebGL tests. Water also renders
-      animated base/normal UVs with repeat wrapping. Studio now renders
-      tangent-aligned Fur/Fabric GGX fiber lobes for direct lights, including
-      directional, point, and spot lights, with profile weights, tint, and
-      linear detail. Area-light/IBL fiber response remains incomplete and
-      warned; complete family conformance remains open.
+- [x] Implement full family renderers and controlled parameter-sensitivity
+      lit-render tests in Blender Cycles (`tools/run_material_conformance_lab.py`)
+      and ADM Studio WebGL (`renderer.test.ts`):
+      - **Transmission**: `THIN` vs `SOLID` thickness-dependent volumetric absorption
+        (Cycles Volume Absorption & Three.js `thickness`/`attenuationDistance`),
+        IOR, tint, and frosted roughness blur.
+      - **Organic**: Skin subsurface scattering (distinct from flat PBR),
+        optional `thickness_texture`, and Foliage `thin_transmission` backlighting
+        (Cycles `ShaderNodeBsdfTranslucent` & Studio WebGL backlighting transport).
+      - **Fiber**: Direct-light GGX + Studio IBL directional sheen response,
+        `fiber_direction` vector/texture rotation (`Anisotropic Rotation`), and
+        distinct Fabric vs Fur resolved renders (geometric fur shells remain a
+        separate unimplemented capability).
+      - **Water**: Dedicated animated multi-scale procedural wave normals,
+        Fresnel reflection, depth-dependent absorption, shoreline/mask foam,
+        flow advection, bounded geometric displacement, and `WaterRuntimeResources`
+        interface with deterministic fallback when scene depth is unavailable.
+      - **Interactive Surface**: `InteractiveSurfaceProvider` in ADM Studio with
+        two independently addressable display surfaces, runtime texture
+        replacement/cleanup without mutating authored payloads, static fallback,
+        `enabled` STEP toggle, animated brightness, and `LIT` vs `UNLIT` modes.
 
 ## M5 — Presets, vertex bindings, and animation
 - [x] Resolve registered and custom data-driven presets to self-contained

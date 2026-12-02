@@ -1,5 +1,45 @@
 # Implementation log
 
+## 2026-12-02 — M3–M5 Completion (Shared Modules, Specialized Families, Conformance Lab, Budgets, Consumer Report)
+- Unified Blender material-system preview (`adm_blender/blender/shader_preview.py`)
+  with `_apply_material_system_shared_features` across all 7 families, adding
+  `detail_maps`, `macro_color`, `macro_normal`, `uv_transform`, `triplanar_projection`,
+  `anti_tiling`, `stochastic_sampling`, `dirt`, `edge_wear`, `weathering`,
+  `surface_overlay`, `tint_palette`, `material_displacement`, `material_distance_lod`,
+  and `fiber_direction` rotation/texture support.
+- Upgraded Blender M4 specialized families: `SOLID` volumetric absorption
+  (`ShaderNodeVolumeAbsorption`), Organic `ShaderNodeBsdfTranslucent` foliage
+  backlighting + `thickness_texture`, Fiber direction rotation, Water multi-scale
+  animated procedural wave normals + depth volume absorption + foam + bounded
+  displacement, and Interactive Surface `LIT`/`UNLIT` + `enabled` state.
+- Upgraded ADM Studio (`adm-studio/src/adm/pbrMaterial.ts`) with custom GLSL
+  hooks for Organic subsurface wrap + foliage backlighting, Fiber IBL sheen +
+  direction rotation, dedicated Water shader + `WaterRuntimeResources` interface,
+  `InteractiveSurfaceProvider` for isolated multi-display dynamic runtime textures,
+  Standard PBR `detail_maps`/`dirt`/`weathering`/`uv_transform`/`alpha_modes`/vertex
+  bindings, and M5 multi-instance override isolation.
+- Added 6-state capability reporting (`FULLY_IMPLEMENTED`, `REFERENCE_ONLY`,
+  `PREVIEW_APPROXIMATION`, `RUNTIME_RESOURCE_UNAVAILABLE`, `UNSUPPORTED_CAPABILITY`,
+  `UNVERIFIED_TARGET_PLATFORM`) in both `adm_blender/core/material_system.py` and
+  `adm-studio/src/adm/materialSystem.ts`.
+- Added Blender Cycles lit-render conformance lab (`tools/run_material_conformance_lab.py`)
+  emitting 14 labeled PNGs in `dist/render-evidence/` and `dist/render-conformance-report.json`
+  (9/9 lit-render assertions PASS).
+- Extended `tools/measure_material_resource_budget.py` with hardware/API probing
+  (RTX 4070 / Vulkan 1.4.363), timed reference evaluations, and formal 8-layer
+  rejection (`supportedLayerLimit = 4`).
+- Authored external consumer integration guide at `adm-standard/MATERIAL_CONSUMER_INTEGRATION.md`.
+
+## 2026-12-02 — Standard PBR wetness binding
+- Added Blender Cycles preview handling for the registered `WETNESS`
+  `COLOR_0`/`COLOR_1` vertex binding. The binding now darkens preview albedo
+  and blends roughness toward a wet roughness floor. The implementation is
+  explicitly diagnosed as a preview approximation rather than normative
+  surface wetting transport.
+- Added a Cycles socket regression to `test_shader_preview.py`; focused
+  Blender execution passes, including the `COLOR_1.R = 1` roughness endpoint.
+- The post-change check-only matrix and normal 1.24.56 release build pass.
+
 ## 2026-12-01 — M3-M4 additional module implementation
 - Added Blender material-system preview support for anisotropy, metallic flakes,
   thin transmission, subsurface approximation, water depth/foam/wave/flow

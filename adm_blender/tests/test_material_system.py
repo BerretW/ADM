@@ -624,6 +624,42 @@ class MaterialSystemTests(unittest.TestCase):
         report = validate_adm(write_container(K.ADM_MAGIC, doc, self.chunks))
         self.assertIn("MATERIAL_SYSTEM_PARAMETER", {issue.code for issue in report.errors})
 
+    def test_six_state_capability_reporting(self):
+        from adm_blender.core.material_system import evaluate_material_system_capabilities
+
+        pbr = {
+            "version": "1.0.0",
+            "family": {"id": "adm.family.standard_pbr", "version": "1.0.0", "parameters": {}},
+            "features": [{
+                "id": "adm.feature.clearcoat", "version": "1.0.0", "instanceId": "cc",
+                "required": False, "parameters": {"factor": 0.5, "roughness": 0.1},
+            }],
+            "vertexBindings": [],
+        }
+        rep = evaluate_material_system_capabilities(pbr)
+        self.assertEqual(rep["overallStatus"], "FULLY_IMPLEMENTED")
+        self.assertIn("PS5", rep["unverifiedTargets"])
+
+        water = {
+            "version": "1.0.0",
+            "family": {
+                "id": "adm.family.water", "version": "1.0.0",
+                "parameters": {"water_tint": [0.1, 0.3, 0.4], "clarity_m": 5.0, "surface_roughness": 0.05},
+            },
+            "features": [],
+            "vertexBindings": [],
+        }
+        wrep = evaluate_material_system_capabilities(water, {"scene_depth": False})
+        self.assertEqual(wrep["overallStatus"], "PREVIEW_APPROXIMATION")
+        self.assertTrue(any(e["status"] == "RUNTIME_RESOURCE_UNAVAILABLE" for e in wrep["entries"]))
+
+        ref_only = copy.deepcopy(pbr)
+        ref_only["features"].append({
+            "id": "adm.feature.parallax_self_shadow", "version": "1.0.0", "instanceId": "pss",
+            "required": False, "parameters": {"strength": 0.5, "max_steps": 16},
+        })
+        self.assertEqual(evaluate_material_system_capabilities(ref_only)["overallStatus"], "REFERENCE_ONLY")
+
 
 if __name__ == "__main__":
     unittest.main()

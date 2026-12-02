@@ -1163,3 +1163,120 @@ def feature_signature(payload, quality_tier="DEFAULT", registry=MATERIAL_REGISTR
     }
     canonical = json.dumps(signature, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+CAPABILITY_STATUSES = (
+    "FULLY_IMPLEMENTED",
+    "REFERENCE_ONLY",
+    "PREVIEW_APPROXIMATION",
+    "RUNTIME_RESOURCE_UNAVAILABLE",
+    "UNSUPPORTED_CAPABILITY",
+    "UNVERIFIED_TARGET_PLATFORM",
+)
+
+_BLENDER_FAMILY_CAPABILITIES = {
+    "adm.family.standard_pbr": ("FULLY_IMPLEMENTED", "Cycles Principled BSDF with shared feature modules and vertex bindings."),
+    "adm.family.layered_surface": ("PREVIEW_APPROXIMATION", "Cycles 1/2/4-layer textures, weights, normals, and height blending; AO multiplies base color."),
+    "adm.family.transmission": ("FULLY_IMPLEMENTED", "Cycles Principled transmission + Volume Absorption for SOLID_VOLUME thickness."),
+    "adm.family.organic": ("FULLY_IMPLEMENTED", "Cycles Principled subsurface with thickness map and Translucent BSDF backlighting."),
+    "adm.family.fiber": ("PREVIEW_APPROXIMATION", "Cycles Principled anisotropy and fiber direction rotation; geometric fur shells are separate."),
+    "adm.family.water": ("PREVIEW_APPROXIMATION", "Cycles multi-scale procedural waves, Fresnel transmission, volume absorption, foam, and displacement."),
+    "adm.family.interactive_surface": ("RUNTIME_RESOURCE_UNAVAILABLE", "Blender preview uses static PBR fallback; live runtime display textures require a runtime consumer."),
+}
+
+_BLENDER_FEATURE_CAPABILITIES = {
+    "adm.feature.detail_maps": "FULLY_IMPLEMENTED",
+    "adm.feature.macro_color": "FULLY_IMPLEMENTED",
+    "adm.feature.macro_normal": "FULLY_IMPLEMENTED",
+    "adm.feature.triplanar_projection": "FULLY_IMPLEMENTED",
+    "adm.feature.uv_transform": "FULLY_IMPLEMENTED",
+    "adm.feature.anti_tiling": "PREVIEW_APPROXIMATION",
+    "adm.feature.stochastic_sampling": "PREVIEW_APPROXIMATION",
+    "adm.feature.height_blending": "FULLY_IMPLEMENTED",
+    "adm.feature.parallax_mapping": "PREVIEW_APPROXIMATION",
+    "adm.feature.parallax_self_shadow": "REFERENCE_ONLY",
+    "adm.feature.material_displacement": "FULLY_IMPLEMENTED",
+    "adm.feature.material_distance_lod": "FULLY_IMPLEMENTED",
+    "adm.feature.clearcoat": "FULLY_IMPLEMENTED",
+    "adm.feature.anisotropy": "FULLY_IMPLEMENTED",
+    "adm.feature.sheen": "FULLY_IMPLEMENTED",
+    "adm.feature.emission": "FULLY_IMPLEMENTED",
+    "adm.feature.alpha_modes": "FULLY_IMPLEMENTED",
+    "adm.feature.dirt": "FULLY_IMPLEMENTED",
+    "adm.feature.edge_wear": "FULLY_IMPLEMENTED",
+    "adm.feature.weathering": "FULLY_IMPLEMENTED",
+    "adm.feature.surface_overlay": "FULLY_IMPLEMENTED",
+    "adm.feature.tint_palette": "FULLY_IMPLEMENTED",
+    "adm.feature.vertex_masks": "FULLY_IMPLEMENTED",
+    "adm.feature.physical_surface_classification": "FULLY_IMPLEMENTED",
+    "adm.feature.thin_transmission": "FULLY_IMPLEMENTED",
+    "adm.feature.subsurface_scattering": "FULLY_IMPLEMENTED",
+    "adm.feature.fiber_direction": "FULLY_IMPLEMENTED",
+    "adm.feature.metallic_flakes": "PREVIEW_APPROXIMATION",
+    "adm.feature.water_waves": "FULLY_IMPLEMENTED",
+    "adm.feature.water_foam": "PREVIEW_APPROXIMATION",
+    "adm.feature.water_depth_absorption": "FULLY_IMPLEMENTED",
+    "adm.feature.water_flow": "FULLY_IMPLEMENTED",
+    "adm.feature.interactive_runtime_surface": "RUNTIME_RESOURCE_UNAVAILABLE",
+}
+
+
+def evaluate_material_system_capabilities(payload, available_resources=None, registry=MATERIAL_REGISTRY):
+    """Evaluate 6-state Blender capability report from resolved family, features, and resources."""
+    resolved = resolve_material_payload(payload, registry)
+    available = dict(available_resources or {})
+    family_id = resolved["family"]["id"]
+    fam_status, fam_reason = _BLENDER_FAMILY_CAPABILITIES.get(
+        family_id, ("UNSUPPORTED_CAPABILITY", f"Family {family_id} is unsupported.")
+    )
+    entries = [{
+        "id": family_id,
+        "kind": "family",
+        "status": fam_status,
+        "reason": fam_reason,
+    }]
+    for feat in resolved["features"]:
+        fid = feat["id"]
+        status = _BLENDER_FEATURE_CAPABILITIES.get(fid, "UNSUPPORTED_CAPABILITY")
+        entries.append({
+            "id": fid,
+            "kind": "feature",
+            "status": status,
+            "reason": f"Blender Cycles capability status for {fid}: {status}.",
+        })
+    if family_id == "adm.family.water":
+        for res_id in ("scene_depth", "scene_reflection", "scene_refraction"):
+            if available.get(res_id) is False:
+                entries.append({
+                    "id": res_id,
+                    "kind": "runtime_resource",
+                    "status": "RUNTIME_RESOURCE_UNAVAILABLE",
+                    "reason": f"Optional runtime resource {res_id} is unavailable; deterministic fallback active.",
+                })
+    entries.append({
+        "id": "external_targets",
+        "kind": "platform",
+        "status": "UNVERIFIED_TARGET_PLATFORM",
+        "reason": "PS5, Echo3D, and Raven Engine targets are not verified by local Blender Cycles tests.",
+    })
+    severity = {
+        "FULLY_IMPLEMENTED": 0,
+        "RUNTIME_RESOURCE_UNAVAILABLE": 1,
+        "PREVIEW_APPROXIMATION": 2,
+        "REFERENCE_ONLY": 3,
+        "UNSUPPORTED_CAPABILITY": 4,
+        "UNVERIFIED_TARGET_PLATFORM": 0,
+    }
+    overall = "FULLY_IMPLEMENTED"
+    for entry in entries:
+        if entry["kind"] == "platform":
+            continue
+        if severity[entry["status"]] > severity[overall]:
+            overall = entry["status"]
+    return {
+        "overallStatus": overall,
+        "familyId": family_id,
+        "entries": entries,
+        "unverifiedTargets": ["PS5", "Echo3D", "RavenEngine"],
+    }
+

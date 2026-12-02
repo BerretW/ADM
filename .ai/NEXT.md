@@ -1,5 +1,21 @@
 # Next mission task
 
+## M3–M5 Complete — Ready for M6–M8 Authoring & Integration
+
+Milestones M3, M4, and M5 are complete for Blender Cycles and ADM Studio WebGL,
+with lit-render conformance evidence (`dist/render-conformance-report.json`,
+`dist/render-evidence/`), 6-state capability reporting, measured resource budgets
+with documented 8-layer rejection (`dist/material-resource-budget.json`), and
+the external consumer integration report (`adm-standard/MATERIAL_CONSUMER_INTEGRATION.md`).
+
+Recommended next mission (M6–M8):
+1. M6: Expand Blender configuration-driven authoring UI for all 33 material-system modules.
+2. M7: Integrate ADM Studio live inspector controls for `WaterRuntimeResources` and `InteractiveSurfaceProvider` in the interactive viewport UI.
+3. M8: Unify World Tile terrain export directly onto `ADM_material_system_v1` Layered Surface while preserving physical-surface and collider independence.
+4. External platform verification: Run Vulkan/console conformance benchmarks on Echo3D, Raven Engine, and PS5 devkit hardware when available.
+
+---
+Previous context:
 ## Continue M3–M5 consumer integration
 
 Blender now previews Layered Surface factors and base-color, metallic,
@@ -63,6 +79,11 @@ Continue in this order:
    eight-layer support or target budgets.
 
 Latest increment:
+
+- 2026-12-02: Blender material-system `WETNESS` vertex bindings now darken
+  preview albedo and reduce preview roughness; the Cycles socket regression
+  passes for `COLOR_1.R = 1`. This is a preview approximation, not a
+  normative multi-layer wet-surface transport implementation.
 
 - Blender Standard PBR previews now preserve registered vertex bindings and
   apply `CLEARCOAT`, `EMISSION`, `TINT`, `NORMAL_STRENGTH`, and

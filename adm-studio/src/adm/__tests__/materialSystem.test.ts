@@ -8,7 +8,7 @@ import {
   parseAdmContainerBytes,
   writeAdmContainerBytes,
 } from '../container';
-import { validateMaterialSystemPayload } from '../materialSystem';
+import { evaluateMaterialSystemCapabilities, validateMaterialSystemPayload } from '../materialSystem';
 import {
   applyMaterialSystemAnimationOverrides,
   decodeMaterialSystemAnimationValue,
@@ -465,5 +465,48 @@ describe('ADM material-system validation', () => {
     });
     assert.ok(Math.abs(uniforms.uLayerRoughness.value.x - 0.5) < 1e-6);
     assert.equal(materialSystem.family.layers?.[0].parameters.roughness_factor, 0.8);
+  });
+
+  it('evaluates 6-state material-system capability reports from resolved family, features, and runtime resources', () => {
+    const pbrReport = evaluateMaterialSystemCapabilities({
+      version: '1.0.0',
+      family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+      features: [
+        { id: 'adm.feature.clearcoat', version: '1.0.0', instanceId: 'cc', required: false, parameters: {} },
+      ],
+      vertexBindings: [],
+    });
+    assert.equal(pbrReport.overallStatus, 'FULLY_IMPLEMENTED');
+    assert.ok(pbrReport.unverifiedTargets.includes('PS5'));
+
+    const waterMissingDepth = evaluateMaterialSystemCapabilities({
+      version: '1.0.0',
+      family: { id: 'adm.family.water', version: '1.0.0', parameters: {} },
+      features: [],
+      vertexBindings: [],
+    }, { scene_depth: false });
+    assert.ok(
+      waterMissingDepth.entries.some((e) => e.status === 'RUNTIME_RESOURCE_UNAVAILABLE'),
+      'missing scene_depth reports RUNTIME_RESOURCE_UNAVAILABLE'
+    );
+    assert.equal(waterMissingDepth.overallStatus, 'PREVIEW_APPROXIMATION');
+
+    const refOnlyReport = evaluateMaterialSystemCapabilities({
+      version: '1.0.0',
+      family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+      features: [
+        { id: 'adm.feature.parallax_self_shadow', version: '1.0.0', instanceId: 'pss', required: false, parameters: {} },
+      ],
+      vertexBindings: [],
+    });
+    assert.equal(refOnlyReport.overallStatus, 'REFERENCE_ONLY');
+
+    const unsupportedReport = evaluateMaterialSystemCapabilities({
+      version: '1.0.0',
+      family: { id: 'adm.family.unknown_experimental', version: '1.0.0', parameters: {} },
+      features: [],
+      vertexBindings: [],
+    });
+    assert.equal(unsupportedReport.overallStatus, 'UNSUPPORTED_CAPABILITY');
   });
 });

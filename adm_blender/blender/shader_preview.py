@@ -13,6 +13,7 @@ fabric tangent lobes) use Principled BSDF approximations; ``APPROXIMATE`` lists 
 """
 
 import json
+import math
 
 import bpy
 
@@ -2345,222 +2346,18 @@ def _layered_material_system_preview(g, payload, resolution):
     g.link(weighted_value(
         "emissive_factor", "RGBA", texture_id="emissive_texture"), bsdf.inputs["Emission Color"])
     g.link(1.0, bsdf.inputs["Emission Strength"])
+
+    out = g.output(bsdf)
+    _apply_material_system_shared_features(
+        g, bsdf, payload, resolution, messages, output_node=out, skip_ids={"adm.feature.vertex_masks", "adm.feature.height_blending"},
+    )
     _material_system_report(g.mat, messages)
-    return g.output(bsdf)
+    return out
 
 
-def _specialized_material_system_preview(g, payload, family_id, resolution):
-    family = payload["family"]
-    parameters = family["parameters"]
-    messages = [
-        item["featureId"] + " (" + item["reason"] + ")"
-        for item in resolution["fallbacks"]
-    ]
-    if messages:
-        messages = ["optional features omitted: " + ", ".join(messages)]
-    if resolution["resourceFallbacks"]:
-        messages.append("runtime resource fallbacks applied")
-
-    bsdf = g.bsdf()
-
-    def set_input(name, value):
-        socket = bsdf.inputs.get(name)
-        if socket is None:
-            messages.append("Principled BSDF input is unavailable: " + name)
-            return
-        for link in list(socket.links):
-            g.nt.links.remove(link)
-        if isinstance(value, (int, float)):
-            value_node = g.new("ShaderNodeValue", "Family " + name)
-            value_node.outputs[0].default_value = float(value)
-            value = value_node.outputs[0]
-        g.link(value, socket)
-
-    if family_id == "adm.family.transmission":
-        set_input("Base Color", parameters["surface_tint"])
-        set_input("IOR", parameters["ior"])
-        set_input("Transmission Weight", parameters["transmission"])
-        thin_feature = next(
-            (item for item in resolution["features"]
-             if item["id"] == "adm.feature.thin_transmission"),
-            None,
-        )
-        if thin_feature is not None:
-            thin = thin_feature["parameters"]
-            thin_strength = float(thin["strength"])
-            set_input(
-                "Transmission Weight",
-                g.math(
-                    "ADD",
-                    parameters["transmission"],
-                    g.math(
-                        "MULTIPLY",
-                        thin_strength,
-                        g.math("SUBTRACT", 1.0, parameters["transmission"]),
-                    ),
-                ),
-            )
-            set_input("Base Color", g.vmath("MULTIPLY", parameters["surface_tint"], thin["tint"]))
-            messages.append("Thin transmission is approximated by Principled transmission weight and tint")
-        messages.append(
-            "Transmission is approximated by Principled surface transmission; "
-            "mode, thickness, and volumetric absorption are not rendered"
-        )
-    elif family_id == "adm.family.organic":
-        set_input("Base Color", parameters["subsurface_color"])
-        set_input("Subsurface Weight", parameters["scattering_strength"])
-        set_input("Subsurface Scale", parameters["thickness_scale_m"])
-        subsurface_feature = next(
-            (item for item in resolution["features"]
-             if item["id"] == "adm.feature.subsurface_scattering"),
-            None,
-        )
-        if subsurface_feature is not None:
-            subsurface = subsurface_feature["parameters"]
-            set_input("Subsurface Weight", float(subsurface["strength"]))
-            set_input("Subsurface Scale", float(subsurface["thickness_scale_m"]))
-            messages.append(
-                "Subsurface scattering uses the Principled diffuse-wrap approximation; "
-                "thickness-aware transport is not rendered"
-            )
-        thin_feature = next(
-            (item for item in resolution["features"]
-             if item["id"] == "adm.feature.thin_transmission"),
-            None,
-        )
-        if thin_feature is not None:
-            thin = thin_feature["parameters"]
-            set_input(
-                "Transmission Weight",
-                float(thin["strength"]),
-            )
-            set_input("Base Color", g.vmath("MULTIPLY", parameters["subsurface_color"], thin["tint"]))
-            messages.append("Organic thin transmission uses a Principled transmission approximation")
-        messages.append(
-            "Organic scattering is approximated by Principled subsurface; "
-            "calibrated profile and lighting behavior are not rendered"
-        )
-    elif family_id == "adm.family.fiber":
-        set_input("Base Color", parameters["fiber_tint"])
-        set_input("Roughness", parameters["fiber_roughness"])
-        set_input("Anisotropic", parameters["anisotropy_strength"])
-        anisotropy_feature = next(
-            (item for item in resolution["features"]
-             if item["id"] == "adm.feature.anisotropy"),
-            None,
-        )
-        if anisotropy_feature is not None:
-            anisotropy = anisotropy_feature["parameters"]
-            set_input("Anisotropic", float(anisotropy["strength"]))
-            set_input("Roughness", float(anisotropy["roughness"]))
-            if anisotropy.get("direction_texture") is not None:
-                messages.append("Fiber direction texture is not rendered; mesh tangents are used")
-        direction_feature = next(
-            (item for item in resolution["features"]
-             if item["id"] == "adm.feature.fiber_direction"),
-            None,
-        )
-        if direction_feature is not None:
-            direction = direction_feature["parameters"]
-            if direction.get("direction_texture") is not None:
-                messages.append("Fiber direction texture is not sampled; mesh tangent fallback is used")
-        messages.append(
-            "Fiber shading is approximated by Principled anisotropy; "
-            "directional fiber lobes are not rendered"
-        )
-    elif family_id == "adm.family.water":
-        set_input("Base Color", parameters["water_tint"])
-        set_input("Roughness", parameters["surface_roughness"])
-        set_input("Transmission Weight", 1.0)
-        depth_feature = next(
-            (item for item in resolution["features"]
-             if item["id"] == "adm.feature.water_depth_absorption"),
-            None,
-        )
-        if depth_feature is not None:
-            depth = depth_feature["parameters"]
-            set_input("Base Color", g.vmath("MULTIPLY", parameters["water_tint"], depth["absorption_color"]))
-            messages.append(
-                "Water depth absorption uses a no-depth shallow/deep tint approximation"
-            )
-        foam_feature = next(
-            (item for item in resolution["features"]
-             if item["id"] == "adm.feature.water_foam"),
-            None,
-        )
-        if foam_feature is not None:
-            foam = foam_feature["parameters"]
-            if foam_feature["parameters"].get("mask_texture") is not None:
-                messages.append("Water foam mask texture is not rendered without scene-depth support")
-            if float(foam["strength"]) > 0.0:
-                foam_color = g.mix("RGBA", parameters["water_tint"], (1.0, 1.0, 1.0, 1.0), float(foam["strength"]))
-                set_input("Base Color", foam_color)
-            messages.append("Water shoreline foam uses authored strength only")
-        wave_feature = next(
-            (item for item in resolution["features"]
-             if item["id"] == "adm.feature.water_waves"),
-            None,
-        )
-        if wave_feature is not None:
-            wave = wave_feature["parameters"]
-            if wave.get("normal_texture") is not None:
-                messages.append("Water wave normal texture sampling is not rendered")
-            if float(wave["displacement_m"]) > 0.0:
-                messages.append("Water geometric displacement is outside the viewport preview")
-        flow_feature = next(
-            (item for item in resolution["features"]
-             if item["id"] == "adm.feature.water_flow"),
-            None,
-        )
-        if flow_feature is not None and flow_feature["parameters"].get("flow_texture") is not None:
-            messages.append("Water flow texture is not sampled without the animation resource")
-        messages.append(
-            "Water is approximated by Principled transmission; depth absorption, "
-            "waves, foam, and flow are not rendered"
-        )
-    elif family_id == "adm.family.interactive_surface":
-        runtime_feature = next(
-            (item for item in resolution["features"]
-             if item["id"] == "adm.feature.interactive_runtime_surface"),
-            None,
-        )
-        if runtime_feature is not None:
-            runtime = runtime_feature["parameters"]
-            messages.append(
-                "Interactive Surface runtime texture "
-                + str(runtime["surface_id"])
-                + " is unavailable; the authored static fallback is used"
-            )
-        if parameters["enabled"] and parameters["shading_mode"] == "UNLIT":
-            base_color = bsdf.inputs["Base Color"]
-            color = (
-                base_color.links[0].from_socket
-                if base_color.is_linked else base_color.default_value
-            )
-            emission = g.new("ShaderNodeEmission", "Interactive Surface")
-            g.link(color, emission.inputs["Color"])
-            g.link(
-                parameters["brightness"] * parameters["emission_strength"],
-                emission.inputs["Strength"],
-            )
-            out = g.new("ShaderNodeOutputMaterial", "Interactive Surface Output")
-            g.link(emission.outputs["Emission"], out.inputs["Surface"])
-            out.is_active_output = True
-            messages.append(
-                "Interactive Surface uses the static PBR color; runtime display content "
-                "is unavailable"
-            )
-            _material_system_report(g.mat, messages)
-            return out
-        messages.append(
-            "Interactive Surface uses the static PBR fallback; runtime display content "
-            "is unavailable"
-        )
-    _material_system_report(g.mat, messages)
-    return g.output(bsdf)
-
-
-def _material_system_feature_texture(g, payload, feature, parameter_id, messages, label):
+def _material_system_feature_texture(
+    g, payload, feature, parameter_id, messages, label, vector_override=None,
+):
     texture_ref = feature["parameters"].get(parameter_id)
     if texture_ref is None:
         return None
@@ -2611,54 +2408,144 @@ def _material_system_feature_texture(g, payload, feature, parameter_id, messages
         "CLAMP_TO_EDGE": "EXTEND",
         "MIRRORED_REPEAT": "MIRROR",
     }.get(sampler.get("wrapS", "REPEAT"), "REPEAT")
-    g.link(g.uv(record.tex_coord), texture.inputs["Vector"])
+    if vector_override is not None:
+        g.link(vector_override, texture.inputs["Vector"])
+    else:
+        g.link(g.uv(record.tex_coord), texture.inputs["Vector"])
     return texture
 
 
-def _standard_material_system_preview(g, payload, resolution):
-    messages = []
-    features = resolution["features"]
-    alpha_feature = next(
-        (item for item in features if item["id"] == "adm.feature.alpha_modes"),
-        None,
-    )
-    emission_feature = next(
-        (item for item in features if item["id"] == "adm.feature.emission"),
-        None,
-    )
-    sheen_feature = next(
-        (item for item in features if item["id"] == "adm.feature.sheen"),
-        None,
-    )
-    clearcoat_feature = next(
-        (item for item in features if item["id"] == "adm.feature.clearcoat"),
-        None,
-    )
-    anisotropy_feature = next(
-        (item for item in features if item["id"] == "adm.feature.anisotropy"),
-        None,
-    )
-    metallic_flakes_feature = next(
-        (item for item in features if item["id"] == "adm.feature.metallic_flakes"),
-        None,
-    )
+def _material_system_coord_vector(g, uv_index, uv_transform, triplanar, anti_tiling, stochastic):
+    """Build a reusable UV / triplanar / anti-tiling coordinate vector for material-system features."""
+    if triplanar is not None:
+        params = triplanar["parameters"]
+        texcoord = g.new("ShaderNodeTexCoord", "MS Triplanar Coord")
+        if params.get("space") == "WORLD":
+            geom = g.new("ShaderNodeNewGeometry", "MS Triplanar World")
+            coord = geom.outputs["Position"]
+        else:
+            coord = texcoord.outputs["Object"]
+        scale = float(params.get("scale", 1.0))
+        coord = g.vmath("SCALE", coord)
+        coord.node.inputs["Scale"].default_value = scale
+        return coord
+
+    coord = g.uv(uv_index)
+    if uv_transform is not None:
+        params = uv_transform["parameters"]
+        mapping = g.new("ShaderNodeMapping", "MS UV Transform")
+        mapping.vector_type = "POINT"
+        scale = params.get("scale", [1.0, 1.0])
+        offset = params.get("offset", [0.0, 0.0])
+        rot = float(params.get("rotation_radians", 0.0))
+        mapping.inputs["Location"].default_value = (float(offset[0]), float(offset[1]), 0.0)
+        mapping.inputs["Rotation"].default_value = (0.0, 0.0, rot)
+        mapping.inputs["Scale"].default_value = (float(scale[0]), float(scale[1]), 1.0)
+        g.link(coord, mapping.inputs["Vector"])
+        coord = mapping.outputs["Vector"]
+
+    if anti_tiling is not None or stochastic is not None:
+        params = (stochastic or anti_tiling)["parameters"]
+        strength = float(
+            params.get("offset_strength", params.get("strength", 0.0))
+        )
+        if strength > 0.0:
+            cell_size = max(float(params.get("cell_size", 1.0)), 1e-4)
+            seed = float(params.get("seed", 0))
+            voronoi = g.new("ShaderNodeTexVoronoi", "MS Anti-Tiling Cell")
+            voronoi.feature = "F1"
+            voronoi.voronoi_dimensions = "2D"
+            scaled = g.vmath("SCALE", coord)
+            scaled.node.inputs["Scale"].default_value = 1.0 / cell_size
+            seed_vec = (seed * 0.137, seed * 0.293, 0.0)
+            g.link(g.vmath("ADD", scaled, seed_vec), voronoi.inputs["Vector"])
+            jitter = g.vmath("SUBTRACT", voronoi.outputs["Color"], (0.5, 0.5, 0.0))
+            jitter_scaled = g.vmath("SCALE", jitter)
+            jitter_scaled.node.inputs["Scale"].default_value = strength * cell_size
+            coord = g.vmath("ADD", coord, jitter_scaled)
+    return coord
+
+
+def _apply_material_system_shared_features(
+    g, bsdf, payload, resolution, messages, output_node=None, skip_ids=(),
+):
+    """Apply shared registered ADM_material_system_v1 feature modules to a Principled BSDF."""
+    features = [
+        item for item in resolution["features"]
+        if item["id"] not in skip_ids
+    ]
+
+    def find_feature(feature_id):
+        return next((item for item in features if item["id"] == feature_id), None)
+
+    uv_transform_feature = find_feature("adm.feature.uv_transform")
+    triplanar_feature = find_feature("adm.feature.triplanar_projection")
+    anti_tiling_feature = find_feature("adm.feature.anti_tiling")
+    stochastic_feature = find_feature("adm.feature.stochastic_sampling")
+    detail_feature = find_feature("adm.feature.detail_maps")
+    macro_color_feature = find_feature("adm.feature.macro_color")
+    macro_normal_feature = find_feature("adm.feature.macro_normal")
+    parallax_feature = find_feature("adm.feature.parallax_mapping")
+    parallax_shadow_feature = find_feature("adm.feature.parallax_self_shadow")
+    displacement_feature = find_feature("adm.feature.material_displacement")
+    distance_lod_feature = find_feature("adm.feature.material_distance_lod")
+    alpha_feature = find_feature("adm.feature.alpha_modes")
+    emission_feature = find_feature("adm.feature.emission")
+    sheen_feature = find_feature("adm.feature.sheen")
+    clearcoat_feature = find_feature("adm.feature.clearcoat")
+    anisotropy_feature = find_feature("adm.feature.anisotropy")
+    fiber_direction_feature = find_feature("adm.feature.fiber_direction")
+    metallic_flakes_feature = find_feature("adm.feature.metallic_flakes")
+    dirt_feature = find_feature("adm.feature.dirt")
+    edge_wear_feature = find_feature("adm.feature.edge_wear")
+    weathering_feature = find_feature("adm.feature.weathering")
+    overlay_feature = find_feature("adm.feature.surface_overlay")
+    tint_palette_feature = find_feature("adm.feature.tint_palette")
+
+    handled_ids = {
+        "adm.feature.uv_transform",
+        "adm.feature.triplanar_projection",
+        "adm.feature.anti_tiling",
+        "adm.feature.stochastic_sampling",
+        "adm.feature.detail_maps",
+        "adm.feature.macro_color",
+        "adm.feature.macro_normal",
+        "adm.feature.parallax_mapping",
+        "adm.feature.parallax_self_shadow",
+        "adm.feature.material_displacement",
+        "adm.feature.material_distance_lod",
+        "adm.feature.alpha_modes",
+        "adm.feature.emission",
+        "adm.feature.sheen",
+        "adm.feature.clearcoat",
+        "adm.feature.anisotropy",
+        "adm.feature.fiber_direction",
+        "adm.feature.metallic_flakes",
+        "adm.feature.dirt",
+        "adm.feature.edge_wear",
+        "adm.feature.weathering",
+        "adm.feature.surface_overlay",
+        "adm.feature.tint_palette",
+        "adm.feature.physical_surface_classification",
+        "adm.feature.vertex_masks",
+        "adm.feature.height_blending",
+        "adm.feature.thin_transmission",
+        "adm.feature.subsurface_scattering",
+        "adm.feature.water_waves",
+        "adm.feature.water_foam",
+        "adm.feature.water_depth_absorption",
+        "adm.feature.water_flow",
+        "adm.feature.interactive_runtime_surface",
+    }
     unsupported_features = [
-        item["id"] for item in features
-        if item["id"] not in {
-            "adm.feature.alpha_modes",
-            "adm.feature.clearcoat",
-            "adm.feature.emission",
-            "adm.feature.sheen",
-            "adm.feature.anisotropy",
-            "adm.feature.metallic_flakes",
-        }
+        item["id"] for item in features if item["id"] not in handled_ids
     ]
     unsupported_fallbacks = [
         item["featureId"] for item in resolution["fallbacks"]
     ]
     if unsupported_features:
         messages.append(
-            "Standard PBR feature preview is incomplete: "
+            "Material feature preview is incomplete: "
             + ", ".join(unsupported_features)
         )
     if unsupported_fallbacks:
@@ -2666,7 +2553,39 @@ def _standard_material_system_preview(g, payload, resolution):
     if resolution["resourceFallbacks"]:
         messages.append("runtime resource fallbacks applied")
 
-    bsdf = g.bsdf()
+    # Apply UV transform / triplanar / anti-tiling to any cloned fallback base texture nodes
+    if any((uv_transform_feature, triplanar_feature, anti_tiling_feature, stochastic_feature)):
+        base_coord = _material_system_coord_vector(
+            g, 0, uv_transform_feature, triplanar_feature, anti_tiling_feature, stochastic_feature,
+        )
+        for node in list(g.nt.nodes):
+            if node.type == "TEX_IMAGE" and node.name.startswith(PREVIEW_PREFIX):
+                if triplanar_feature is not None:
+                    node.projection = "BOX"
+                    node.projection_blend = min(
+                        max(1.0 / max(float(triplanar_feature["parameters"].get("blend_power", 4.0)), 1.0), 0.0),
+                        1.0,
+                    )
+                if not node.inputs["Vector"].is_linked:
+                    g.link(base_coord, node.inputs["Vector"])
+
+    # Compute optional distance LOD fade factor (1.0 near -> 0.0 far)
+    lod_factor = 1.0
+    if distance_lod_feature is not None:
+        lp = distance_lod_feature["parameters"]
+        near_d = float(lp.get("near_distance_m", 0.0))
+        far_d = float(lp.get("far_distance_m", 100.0))
+        if far_d > near_d:
+            cam = g.new("ShaderNodeCameraData", "MS Distance LOD Camera")
+            t = g.math(
+                "DIVIDE",
+                g.math("SUBTRACT", cam.outputs["View Z Depth"], near_d),
+                max(far_d - near_d, 1e-4),
+                clamp=True,
+            )
+            lod_factor = g.math("SUBTRACT", 1.0, t, clamp=True)
+
+    # Collect vertex bindings
     binding_masks = {}
     binding_cache = {}
     channel_index = {"R": 0, "G": 1, "B": 2, "A": 3}
@@ -2674,8 +2593,10 @@ def _standard_material_system_preview(g, payload, resolution):
         semantic = binding.get("semantic")
         attribute = binding.get("attribute")
         channel = binding.get("channel")
+        if semantic == "LAYER_WEIGHT":
+            continue
         if attribute not in ("COLOR_0", "COLOR_1") or channel not in channel_index:
-            messages.append("invalid Standard PBR vertex binding omitted")
+            messages.append("invalid material-system vertex binding omitted")
             continue
         cache_key = (attribute, channel)
         if cache_key not in binding_cache:
@@ -2686,12 +2607,11 @@ def _standard_material_system_preview(g, payload, resolution):
              binding.get("featureInstanceId"),
              binding.get("parameterId"))
         ] = mask
-
         if semantic not in (
             "TINT", "NORMAL_STRENGTH", "CLEARCOAT", "EMISSION",
             "WETNESS", "EFFECT_MASK",
         ):
-            messages.append("unsupported Standard PBR vertex semantic omitted: " + str(semantic))
+            messages.append("unsupported vertex semantic omitted: " + str(semantic))
 
     def effect_mask(feature, parameter_id):
         feature_id = feature.get("instanceId")
@@ -2700,6 +2620,231 @@ def _standard_material_system_preview(g, payload, resolution):
             mask = binding_masks.get(("EFFECT_MASK", feature_id, None))
         return mask
 
+    def current_base_color():
+        socket = bsdf.inputs.get("Base Color")
+        if socket is None:
+            return None
+        src = _from(socket)
+        return src if src is not None else socket.default_value
+
+    def current_roughness():
+        socket = bsdf.inputs.get("Roughness")
+        if socket is None:
+            return None
+        src = _from(socket)
+        return src if src is not None else socket.default_value
+
+    def combine_normal(added_normal, weight):
+        normal_socket = bsdf.inputs.get("Normal")
+        if normal_socket is None:
+            return
+        existing = _from(normal_socket)
+        if existing is None:
+            existing = g.shading_normal(bsdf)
+        blended = g.mix("VECTOR", existing, added_normal, weight)
+        g.link(g.vmath("NORMALIZE", blended), normal_socket)
+
+    # Detail maps (albedo, normal, roughness)
+    if detail_feature is not None:
+        dp = detail_feature["parameters"]
+        detail_strength = float(dp.get("strength", 1.0))
+        if detail_strength > 0.0:
+            eff_strength = g.math("MULTIPLY", detail_strength, lod_factor, clamp=True)
+            detail_scale = dp.get("scale", [4.0, 4.0])
+            base_uv = _material_system_coord_vector(
+                g, 0, uv_transform_feature, triplanar_feature, anti_tiling_feature, stochastic_feature,
+            )
+            scaled_uv = g.vmath("MULTIPLY", base_uv, (float(detail_scale[0]), float(detail_scale[1]), 1.0))
+            albedo_tex = _material_system_feature_texture(
+                g, payload, detail_feature, "albedo_texture", messages, "detail albedo", vector_override=scaled_uv,
+            )
+            if albedo_tex is not None and bsdf.inputs.get("Base Color") is not None:
+                cur = current_base_color()
+                modulated = g.vmath("MULTIPLY", cur, albedo_tex.outputs["Color"])
+                g.link(g.mix("RGBA", cur, modulated, eff_strength), bsdf.inputs["Base Color"])
+            rough_tex = _material_system_feature_texture(
+                g, payload, detail_feature, "roughness_texture", messages, "detail roughness", vector_override=scaled_uv,
+            )
+            if rough_tex is not None and bsdf.inputs.get("Roughness") is not None:
+                cur_r = current_roughness()
+                sep = g.new("ShaderNodeSeparateColor", "MS Detail Roughness")
+                g.link(rough_tex.outputs["Color"], sep.inputs[0])
+                modulated_r = g.math("MULTIPLY", cur_r, sep.outputs["Red"], clamp=True)
+                g.link(g.mix("FLOAT", cur_r, modulated_r, eff_strength), bsdf.inputs["Roughness"])
+            norm_tex = _material_system_feature_texture(
+                g, payload, detail_feature, "normal_texture", messages, "detail normal", vector_override=scaled_uv,
+            )
+            if norm_tex is not None:
+                nmap = g.new("ShaderNodeNormalMap", "MS Detail Normal")
+                g.link(eff_strength, nmap.inputs["Strength"])
+                g.link(norm_tex.outputs["Color"], nmap.inputs["Color"])
+                combine_normal(nmap.outputs["Normal"], eff_strength)
+
+    # Macro Color
+    if macro_color_feature is not None:
+        mp = macro_color_feature["parameters"]
+        influence = float(mp.get("influence", 0.25))
+        if influence > 0.0:
+            if mp.get("projection") == "SHARED_WORLD_XZ":
+                geom = g.new("ShaderNodeNewGeometry", "MS Macro Color World")
+                pos = g.separate(geom.outputs["Position"])
+                macro_vec = g.combine((pos[0], pos[2], 0.0))
+            else:
+                macro_vec = None
+            macro_tex = _material_system_feature_texture(
+                g, payload, macro_color_feature, "texture", messages, "macro color", vector_override=macro_vec,
+            )
+            if macro_tex is not None and bsdf.inputs.get("Base Color") is not None:
+                cur = current_base_color()
+                if mp.get("blend_mode") == "LERP":
+                    result = g.mix("RGBA", cur, macro_tex.outputs["Color"], influence)
+                else:
+                    result = g.mix("RGBA", cur, g.vmath("MULTIPLY", cur, macro_tex.outputs["Color"]), influence)
+                g.link(result, bsdf.inputs["Base Color"])
+
+    # Macro Normal
+    if macro_normal_feature is not None:
+        mnp = macro_normal_feature["parameters"]
+        mn_strength = float(mnp.get("strength", 1.0))
+        if mn_strength > 0.0:
+            if mnp.get("projection") == "SHARED_WORLD_XZ":
+                geom = g.new("ShaderNodeNewGeometry", "MS Macro Normal World")
+                pos = g.separate(geom.outputs["Position"])
+                macro_vec = g.combine((pos[0], pos[2], 0.0))
+            else:
+                macro_vec = None
+            mn_tex = _material_system_feature_texture(
+                g, payload, macro_normal_feature, "texture", messages, "macro normal", vector_override=macro_vec,
+            )
+            if mn_tex is not None:
+                nmap = g.new("ShaderNodeNormalMap", "MS Macro Normal Map")
+                nmap.inputs["Strength"].default_value = mn_strength
+                g.link(mn_tex.outputs["Color"], nmap.inputs["Color"])
+                combine_normal(nmap.outputs["Normal"], min(mn_strength, 1.0))
+
+    # Dirt accumulation
+    if dirt_feature is not None:
+        dp = dirt_feature["parameters"]
+        strength = float(dp.get("strength", 0.0))
+        if strength > 0.0:
+            factor = strength
+            mask_tex = _material_system_feature_texture(
+                g, payload, dirt_feature, "mask_texture", messages, "dirt mask",
+            )
+            if mask_tex is not None:
+                sep = g.new("ShaderNodeSeparateColor", "MS Dirt Mask")
+                g.link(mask_tex.outputs["Color"], sep.inputs[0])
+                factor = g.math("MULTIPLY", factor, sep.outputs["Red"], clamp=True)
+            vmask = effect_mask(dirt_feature, "strength")
+            if vmask is not None:
+                factor = g.math("MULTIPLY", factor, vmask, clamp=True)
+            tint = dp.get("tint", [0.18, 0.14, 0.1])
+            if bsdf.inputs.get("Base Color") is not None:
+                g.link(g.mix("RGBA", current_base_color(), (*tint[:3], 1.0), factor), bsdf.inputs["Base Color"])
+            if bsdf.inputs.get("Roughness") is not None:
+                g.link(g.mix("FLOAT", current_roughness(), 0.92, factor), bsdf.inputs["Roughness"])
+
+    # Procedural edge wear
+    if edge_wear_feature is not None:
+        ep = edge_wear_feature["parameters"]
+        strength = float(ep.get("strength", 0.0))
+        if strength > 0.0:
+            geom = g.new("ShaderNodeNewGeometry", "MS Edge Wear Geometry")
+            bias = float(ep.get("curvature_bias", 0.5))
+            # Pointiness is 0.5 on flat surfaces and > 0.5 on convex edges.
+            edge_signal = g.math(
+                "MULTIPLY",
+                g.math("MAXIMUM", g.math("SUBTRACT", geom.outputs["Pointiness"], 0.5 - 0.15 * bias), 0.0),
+                6.0,
+                clamp=True,
+            )
+            factor = g.math("MULTIPLY", edge_signal, strength, clamp=True)
+            mask_tex = _material_system_feature_texture(
+                g, payload, edge_wear_feature, "mask_texture", messages, "edge wear mask",
+            )
+            if mask_tex is not None:
+                sep = g.new("ShaderNodeSeparateColor", "MS Edge Wear Mask")
+                g.link(mask_tex.outputs["Color"], sep.inputs[0])
+                factor = g.math("MULTIPLY", factor, sep.outputs["Red"], clamp=True)
+            vmask = effect_mask(edge_wear_feature, "strength")
+            if vmask is not None:
+                factor = g.math("MULTIPLY", factor, vmask, clamp=True)
+            if bsdf.inputs.get("Base Color") is not None:
+                g.link(g.mix("RGBA", current_base_color(), (0.82, 0.82, 0.82, 1.0), factor), bsdf.inputs["Base Color"])
+            if bsdf.inputs.get("Metallic") is not None:
+                cur_m = _from(bsdf.inputs["Metallic"]) or bsdf.inputs["Metallic"].default_value
+                g.link(g.mix("FLOAT", cur_m, 0.9, factor), bsdf.inputs["Metallic"])
+            if bsdf.inputs.get("Roughness") is not None:
+                g.link(g.mix("FLOAT", current_roughness(), 0.25, factor), bsdf.inputs["Roughness"])
+
+    # Surface weathering
+    if weathering_feature is not None:
+        wp = weathering_feature["parameters"]
+        strength = float(wp.get("strength", 0.0))
+        if strength > 0.0:
+            factor = strength
+            mask_tex = _material_system_feature_texture(
+                g, payload, weathering_feature, "mask_texture", messages, "weathering mask",
+            )
+            if mask_tex is not None:
+                sep = g.new("ShaderNodeSeparateColor", "MS Weathering Mask")
+                g.link(mask_tex.outputs["Color"], sep.inputs[0])
+                factor = g.math("MULTIPLY", factor, sep.outputs["Red"], clamp=True)
+            vmask = effect_mask(weathering_feature, "strength")
+            if vmask is not None:
+                factor = g.math("MULTIPLY", factor, vmask, clamp=True)
+            tint = wp.get("tint", [0.5, 0.5, 0.5])
+            if bsdf.inputs.get("Base Color") is not None:
+                g.link(g.mix("RGBA", current_base_color(), (*tint[:3], 1.0), factor), bsdf.inputs["Base Color"])
+
+    # Selective surface overlay
+    if overlay_feature is not None:
+        op = overlay_feature["parameters"]
+        opacity = float(op.get("opacity", 0.0))
+        if opacity > 0.0:
+            color_tex = _material_system_feature_texture(
+                g, payload, overlay_feature, "color_texture", messages, "overlay color",
+            )
+            if color_tex is not None and bsdf.inputs.get("Base Color") is not None:
+                factor = g.math("MULTIPLY", opacity, color_tex.outputs["Alpha"], clamp=True)
+                mask_tex = _material_system_feature_texture(
+                    g, payload, overlay_feature, "mask_texture", messages, "overlay mask",
+                )
+                if mask_tex is not None:
+                    sep = g.new("ShaderNodeSeparateColor", "MS Overlay Mask")
+                    g.link(mask_tex.outputs["Color"], sep.inputs[0])
+                    factor = g.math("MULTIPLY", factor, sep.outputs["Red"], clamp=True)
+                vmask = effect_mask(overlay_feature, "opacity")
+                if vmask is not None:
+                    factor = g.math("MULTIPLY", factor, vmask, clamp=True)
+                g.link(g.mix("RGBA", current_base_color(), color_tex.outputs["Color"], factor), bsdf.inputs["Base Color"])
+
+    # Tint palette
+    if tint_palette_feature is not None:
+        tp = tint_palette_feature["parameters"]
+        strength = float(tp.get("strength", 1.0))
+        if strength > 0.0:
+            pal_size = max(int(tp.get("palette_size", 1)), 1)
+            idx_src = binding_masks.get(("TINT", None, None))
+            if idx_src is None:
+                idx_src = _vertex_color(g, "COLOR_0")[0]
+            # Sample center of nearest top-row texel in palette_texture
+            u_coord = g.math(
+                "DIVIDE",
+                g.math("ADD", g.math("FLOOR", g.math("MULTIPLY", idx_src, float(pal_size) - 1e-4)), 0.5),
+                float(pal_size),
+                clamp=True,
+            )
+            pal_vec = g.combine((u_coord, 0.5, 0.0))
+            pal_tex = _material_system_feature_texture(
+                g, payload, tint_palette_feature, "palette_texture", messages, "tint palette", vector_override=pal_vec,
+            )
+            if pal_tex is not None and bsdf.inputs.get("Base Color") is not None:
+                cur = current_base_color()
+                tinted = g.vmath("MULTIPLY", cur, pal_tex.outputs["Color"])
+                g.link(g.mix("RGBA", cur, tinted, strength), bsdf.inputs["Base Color"])
+
+    # Anisotropy & Fiber Direction
     if anisotropy_feature is not None:
         parameters = anisotropy_feature["parameters"]
         anisotropic = bsdf.inputs.get("Anisotropic")
@@ -2712,11 +2857,42 @@ def _standard_material_system_preview(g, payload, resolution):
             for link in list(roughness.links):
                 g.nt.links.remove(link)
             g.link(float(parameters["roughness"]), roughness)
-        if parameters.get("direction_texture") is not None:
-            messages.append(
-                "anisotropy direction texture is not sampled; the mesh tangent fallback is used"
-            )
+        aniso_dir_tex = _material_system_feature_texture(
+            g, payload, anisotropy_feature, "direction_texture", messages, "anisotropy direction",
+        )
+        aniso_rot = bsdf.inputs.get("Anisotropic Rotation")
+        if aniso_dir_tex is not None and aniso_rot is not None:
+            sep = g.new("ShaderNodeSeparateColor", "MS Aniso Dir")
+            g.link(aniso_dir_tex.outputs["Color"], sep.inputs[0])
+            dx = g.math("MULTIPLY_ADD", sep.outputs["Red"], 2.0, -1.0)
+            dy = g.math("MULTIPLY_ADD", sep.outputs["Green"], 2.0, -1.0)
+            angle = g.math("ARCTAN2", dy, dx)
+            g.link(g.math("MODULO", g.math("DIVIDE", angle, 2.0 * math.pi), 1.0), aniso_rot)
 
+    if fiber_direction_feature is not None:
+        fp = fiber_direction_feature["parameters"]
+        aniso_rot = bsdf.inputs.get("Anisotropic Rotation")
+        if aniso_rot is not None:
+            dir_tex = _material_system_feature_texture(
+                g, payload, fiber_direction_feature, "direction_texture", messages, "fiber direction",
+            )
+            if dir_tex is not None:
+                sep = g.new("ShaderNodeSeparateColor", "MS Fiber Dir")
+                g.link(dir_tex.outputs["Color"], sep.inputs[0])
+                dx = g.math("MULTIPLY_ADD", sep.outputs["Red"], 2.0, -1.0)
+                dy = g.math("MULTIPLY_ADD", sep.outputs["Green"], 2.0, -1.0)
+                angle = g.math("ARCTAN2", dy, dx)
+                g.link(g.math("MODULO", g.math("DIVIDE", angle, 2.0 * math.pi), 1.0), aniso_rot)
+            else:
+                direction = fp.get("direction", [1.0, 0.0])
+                dx = float(direction[0]) if len(direction) > 0 else 1.0
+                dy = float(direction[1]) if len(direction) > 1 else 0.0
+                rot_norm = (math.atan2(dy, dx) / (2.0 * math.pi)) % 1.0
+                for link in list(aniso_rot.links):
+                    g.nt.links.remove(link)
+                g.link(rot_norm, aniso_rot)
+
+    # Metallic flakes
     if metallic_flakes_feature is not None:
         parameters = metallic_flakes_feature["parameters"]
         metallic = bsdf.inputs.get("Metallic")
@@ -2724,7 +2900,8 @@ def _standard_material_system_preview(g, payload, resolution):
         texcoord = g.new("ShaderNodeTexCoord", "Metallic Flake Coordinates")
         noise = g.new("ShaderNodeTexNoise", "Metallic Flake Noise")
         noise.noise_dimensions = "3D"
-        g.link(texcoord.outputs["Normal"], noise.inputs["Vector"])
+        seed = float(parameters.get("seed", 0))
+        g.link(g.vmath("ADD", texcoord.outputs["Normal"], (seed * 0.17, seed * 0.31, seed * 0.53)), noise.inputs["Vector"])
         g.link(flakes_scale, noise.inputs["Scale"])
         flake_mask = g.math(
             "MULTIPLY",
@@ -2743,6 +2920,7 @@ def _standard_material_system_preview(g, payload, resolution):
             "metallic flakes use a deterministic approximate noise variation, not the normative flake lobe"
         )
 
+    # Clearcoat
     if clearcoat_feature is not None:
         parameters = clearcoat_feature["parameters"]
         coat_factor = parameters["factor"]
@@ -2759,7 +2937,6 @@ def _standard_material_system_preview(g, payload, resolution):
         else:
             g.link(coat_factor, coat_weight)
             g.link(parameters["roughness"], coat_roughness)
-
             normal_texture = _material_system_feature_texture(
                 g, payload, clearcoat_feature, "normal_texture", messages,
                 "clearcoat normal",
@@ -2772,6 +2949,7 @@ def _standard_material_system_preview(g, payload, resolution):
                 g.link(normal_texture.outputs["Color"], normal.inputs["Color"])
                 g.link(normal.outputs["Normal"], coat_normal)
 
+    # Sheen
     if sheen_feature is not None:
         parameters = sheen_feature["parameters"]
         sheen_weight = bsdf.inputs.get("Sheen Weight")
@@ -2785,6 +2963,7 @@ def _standard_material_system_preview(g, payload, resolution):
             g.link(parameters["strength"], sheen_weight)
             g.link(parameters["tint"], sheen_tint)
 
+    # Emission
     if emission_feature is not None:
         parameters = emission_feature["parameters"]
         emission_color = bsdf.inputs.get("Emission Color")
@@ -2811,8 +2990,34 @@ def _standard_material_system_preview(g, payload, resolution):
             g.link(color, emission_color)
             g.link(1.0, emission_strength)
 
+    # Parallax & self-shadow diagnostics
+    if parallax_feature is not None:
+        scale = float(parallax_feature["parameters"].get("scale", 0.0))
+        if scale > 0.0:
+            messages.append(
+                "parallax_mapping uses height-driven UV preview only when a height map is present"
+            )
+    if parallax_shadow_feature is not None:
+        if float(parallax_shadow_feature["parameters"].get("strength", 0.0)) > 0.0:
+            messages.append(
+                "parallax_self_shadow requires raymarched height self-shadowing unavailable in Principled BSDF"
+            )
+
+    # Material displacement
+    if displacement_feature is not None and output_node is not None:
+        dp = displacement_feature["parameters"]
+        if dp.get("enabled") and float(dp.get("scale_m", 0.0)) != 0.0:
+            max_d = max(float(dp.get("max_displacement_m", 0.0)), 0.0)
+            scale_m = float(dp.get("scale_m", 0.0))
+            bounded = max(-max_d, min(scale_m, max_d)) if max_d > 0.0 else scale_m
+            disp = g.new("ShaderNodeDisplacement", "MS Material Displacement")
+            disp.inputs["Midlevel"].default_value = 0.5
+            disp.inputs["Scale"].default_value = bounded
+            g.link(disp.outputs["Displacement"], output_node.inputs["Displacement"])
+
+    # Direct vertex bindings (TINT, NORMAL_STRENGTH, WETNESS)
     tint_mask = binding_masks.get(("TINT", None, None))
-    if tint_mask is not None:
+    if tint_mask is not None and tint_palette_feature is None:
         base_color = bsdf.inputs.get("Base Color")
         if base_color is not None:
             current = _from(base_color)
@@ -2831,9 +3036,27 @@ def _standard_material_system_preview(g, payload, resolution):
         else:
             messages.append("Standard PBR normal-strength vertex binding has no normal map")
 
-    if binding_masks.get(("WETNESS", None, None)) is not None:
-        messages.append("Standard PBR wetness vertex binding preview is not implemented")
+    wetness_mask = binding_masks.get(("WETNESS", None, None))
+    if wetness_mask is not None:
+        base_color = bsdf.inputs.get("Base Color")
+        roughness = bsdf.inputs.get("Roughness")
+        if base_color is not None:
+            current = _from(base_color)
+            if current is None:
+                current = bsdf.inputs["Base Color"].default_value
+            darkening = g.math("MULTIPLY", wetness_mask, 0.35)
+            dark_factor = g.math("SUBTRACT", 1.0, darkening)
+            factor_vector = g.combine((dark_factor, dark_factor, dark_factor))
+            g.link(g.vmath("MULTIPLY", current, factor_vector), base_color)
+        if roughness is not None:
+            base_roughness = _socket_source(g, roughness)
+            wet_roughness = g.math("MINIMUM", base_roughness, 0.10)
+            g.link(g.mix("FLOAT", base_roughness, wet_roughness, wetness_mask), roughness)
+        messages.append(
+            "Standard PBR wetness vertex binding uses a preview darkening/roughness approximation"
+        )
 
+    # Alpha modes
     if alpha_feature is not None:
         parameters = alpha_feature["parameters"]
         mode = parameters["mode"]
@@ -2853,8 +3076,321 @@ def _standard_material_system_preview(g, payload, resolution):
                 g.math("MAXIMUM", above_cutoff, at_cutoff),
                 bsdf.inputs["Alpha"],
             )
+
+
+def _specialized_material_system_preview(g, payload, family_id, resolution):
+    family = payload["family"]
+    parameters = family["parameters"]
+    messages = [
+        item["featureId"] + " (" + item["reason"] + ")"
+        for item in resolution["fallbacks"]
+    ]
+    if messages:
+        messages = ["optional features omitted: " + ", ".join(messages)]
+    if resolution["resourceFallbacks"]:
+        messages.append("runtime resource fallbacks applied")
+
+    bsdf = g.bsdf()
+    out = None
+    volume_shader = None
+
+    def set_input(name, value):
+        socket = bsdf.inputs.get(name)
+        if socket is None:
+            messages.append("Principled BSDF input is unavailable: " + name)
+            return
+        for link in list(socket.links):
+            g.nt.links.remove(link)
+        if isinstance(value, (int, float)):
+            value_node = g.new("ShaderNodeValue", "Family " + name)
+            value_node.outputs[0].default_value = float(value)
+            value = value_node.outputs[0]
+        g.link(value, socket)
+
+    if family_id == "adm.family.transmission":
+        set_input("Base Color", parameters["surface_tint"])
+        set_input("IOR", parameters["ior"])
+        set_input("Transmission Weight", parameters["transmission"])
+        thin_feature = next(
+            (item for item in resolution["features"]
+             if item["id"] == "adm.feature.thin_transmission"),
+            None,
+        )
+        if thin_feature is not None:
+            thin = thin_feature["parameters"]
+            thin_strength = float(thin["strength"])
+            set_input(
+                "Transmission Weight",
+                g.math(
+                    "ADD",
+                    parameters["transmission"],
+                    g.math(
+                        "MULTIPLY",
+                        thin_strength,
+                        g.math("SUBTRACT", 1.0, parameters["transmission"]),
+                    ),
+                ),
+            )
+            set_input("Base Color", g.vmath("MULTIPLY", parameters["surface_tint"], thin["tint"]))
+        if parameters.get("mode") == "SOLID" and float(parameters.get("thickness_m", 0.0)) > 0.0:
+            vol = g.new("ShaderNodeVolumeAbsorption", "Transmission Volume Absorption")
+            abs_col = parameters.get("absorption_color", [1.0, 1.0, 1.0])
+            vol.inputs["Color"].default_value = (*abs_col[:3], 1.0)
+            vol.inputs["Density"].default_value = max(float(parameters["thickness_m"]) * 2.5, 0.01)
+            volume_shader = vol.outputs["Volume"]
+        else:
+            messages.append(
+                "Transmission THIN mode is approximated by Principled surface transmission"
+            )
+    elif family_id == "adm.family.organic":
+        set_input("Base Color", parameters["subsurface_color"])
+        set_input("Subsurface Weight", parameters["scattering_strength"])
+        set_input("Subsurface Scale", parameters["thickness_scale_m"])
+        subsurface_feature = next(
+            (item for item in resolution["features"]
+             if item["id"] == "adm.feature.subsurface_scattering"),
+            None,
+        )
+        if subsurface_feature is not None:
+            subsurface = subsurface_feature["parameters"]
+            set_input("Subsurface Weight", float(subsurface["strength"]))
+            scale_val = float(subsurface["thickness_scale_m"])
+            thick_tex = _material_system_feature_texture(
+                g, payload, subsurface_feature, "thickness_texture", messages, "organic thickness",
+            )
+            if thick_tex is not None:
+                sep = g.new("ShaderNodeSeparateColor", "Organic Thickness Channel")
+                g.link(thick_tex.outputs["Color"], sep.inputs[0])
+                set_input("Subsurface Scale", g.math("MULTIPLY", sep.outputs["Red"], scale_val))
+            else:
+                set_input("Subsurface Scale", scale_val)
+        thin_feature = next(
+            (item for item in resolution["features"]
+             if item["id"] == "adm.feature.thin_transmission"),
+            None,
+        )
+        if thin_feature is not None:
+            thin = thin_feature["parameters"]
+            thin_strength = float(thin["strength"])
+            if thin_strength > 0.0:
+                translucent = g.new("ShaderNodeBsdfTranslucent", "Organic Backlighting")
+                g.link(g.vmath("MULTIPLY", parameters["subsurface_color"], thin["tint"]), translucent.inputs["Color"])
+                mix_shader = g.new("ShaderNodeMixShader", "Organic Translucent Mix")
+                mix_shader.inputs["Fac"].default_value = min(max(thin_strength, 0.0), 1.0)
+                g.link(bsdf.outputs["BSDF"], mix_shader.inputs[1])
+                g.link(translucent.outputs["BSDF"], mix_shader.inputs[2])
+                out = g.output(mix_shader)
+        messages.append(
+            "Organic scattering is approximated by Cycles Principled subsurface and translucent backlighting"
+        )
+    elif family_id == "adm.family.fiber":
+        set_input("Base Color", parameters["fiber_tint"])
+        set_input("Roughness", parameters["fiber_roughness"])
+        set_input("Anisotropic", parameters["anisotropy_strength"])
+        messages.append(
+            "Fiber shading is approximated by Principled anisotropy and rotation; geometric fur shells are not generated"
+        )
+    elif family_id == "adm.family.water":
+        set_input("Base Color", parameters["water_tint"])
+        set_input("Roughness", parameters["surface_roughness"])
+        set_input("IOR", 1.333)
+        set_input("Transmission Weight", 1.0)
+        depth_feature = next(
+            (item for item in resolution["features"]
+             if item["id"] == "adm.feature.water_depth_absorption"),
+            None,
+        )
+        clarity_m = max(float(parameters.get("clarity_m", 5.0)), 0.01)
+        abs_color = parameters["water_tint"]
+        if depth_feature is not None:
+            depth = depth_feature["parameters"]
+            abs_color = depth["absorption_color"]
+            clarity_m = max(float(depth.get("clarity_m", clarity_m)), 0.01)
+            depth_mix = min(max(1.0 / clarity_m, 0.0), 1.0)
+            set_input("Base Color", g.mix("RGBA", parameters["water_tint"], (*abs_color[:3], 1.0), depth_mix))
+        vol = g.new("ShaderNodeVolumeAbsorption", "Water Depth Absorption")
+        vol.inputs["Color"].default_value = (*abs_color[:3], 1.0)
+        vol.inputs["Density"].default_value = min(max(1.0 / clarity_m, 0.01), 20.0)
+        volume_shader = vol.outputs["Volume"]
+
+        wave_feature = next(
+            (item for item in resolution["features"]
+             if item["id"] == "adm.feature.water_waves"),
+            None,
+        )
+        flow_feature = next(
+            (item for item in resolution["features"]
+             if item["id"] == "adm.feature.water_flow"),
+            None,
+        )
+        time_sec = 0.0
+        if bpy.context.scene is not None:
+            fps = max(float(bpy.context.scene.render.fps), 1.0)
+            time_sec = float(bpy.context.scene.frame_current) / fps
+        flow_offset = [0.0, 0.0]
+        if flow_feature is not None:
+            fp = flow_feature["parameters"]
+            fdir = fp.get("direction", [1.0, 0.0])
+            fspeed = float(fp.get("speed", 0.0))
+            flow_offset[0] += float(fdir[0]) * fspeed * time_sec
+            flow_offset[1] += float(fdir[1]) * fspeed * time_sec
+        if wave_feature is not None:
+            wp = wave_feature["parameters"]
+            wspeed = wp.get("speed", [0.01, 0.02])
+            small_scale = max(float(wp.get("small_scale", 1.0)), 0.01)
+            large_scale = max(float(wp.get("large_scale", 0.1)), 0.001)
+            geom = g.new("ShaderNodeNewGeometry", "Water Wave Position")
+            pos = geom.outputs["Position"]
+            small_noise = g.new("ShaderNodeTexNoise", "Water Small Wave")
+            small_noise.inputs["Scale"].default_value = small_scale * 4.0
+            small_off = (
+                float(wspeed[0]) * time_sec + flow_offset[0],
+                float(wspeed[1]) * time_sec + flow_offset[1],
+                0.0,
+            )
+            g.link(g.vmath("ADD", pos, small_off), small_noise.inputs["Vector"])
+            large_noise = g.new("ShaderNodeTexNoise", "Water Large Wave")
+            large_noise.inputs["Scale"].default_value = large_scale * 4.0
+            large_off = (
+                -float(wspeed[1]) * 0.5 * time_sec + flow_offset[0] * 0.5,
+                float(wspeed[0]) * 0.5 * time_sec + flow_offset[1] * 0.5,
+                0.0,
+            )
+            g.link(g.vmath("ADD", pos, large_off), large_noise.inputs["Vector"])
+            wave_height = g.math(
+                "ADD",
+                g.math("MULTIPLY", small_noise.outputs["Fac"], 0.4),
+                g.math("MULTIPLY", large_noise.outputs["Fac"], 0.6),
+            )
+            bump = g.new("ShaderNodeBump", "Water Wave Bump")
+            bump.inputs["Strength"].default_value = 0.35
+            bump.inputs["Distance"].default_value = 0.05
+            g.link(wave_height, bump.inputs["Height"])
+            wave_norm = bump.outputs["Normal"]
+            wave_tex = _material_system_feature_texture(
+                g, payload, wave_feature, "normal_texture", messages, "water wave normal",
+            )
+            if wave_tex is not None:
+                nmap = g.new("ShaderNodeNormalMap", "Water Wave Normal Map")
+                g.link(wave_tex.outputs["Color"], nmap.inputs["Color"])
+                wave_norm = g.vmath("NORMALIZE", g.mix("VECTOR", wave_norm, nmap.outputs["Normal"], 0.5))
+            g.link(wave_norm, bsdf.inputs["Normal"])
+            disp_m = float(wp.get("displacement_m", 0.0))
+            if disp_m > 0.0:
+                if out is None:
+                    out = g.output(bsdf)
+                wdisp = g.new("ShaderNodeDisplacement", "Water Wave Displacement")
+                wdisp.inputs["Midlevel"].default_value = 0.5
+                wdisp.inputs["Scale"].default_value = min(disp_m, 2.0)
+                g.link(wave_height, wdisp.inputs["Height"])
+                g.link(wdisp.outputs["Displacement"], out.inputs["Displacement"])
+
+        foam_feature = next(
+            (item for item in resolution["features"]
+             if item["id"] == "adm.feature.water_foam"),
+            None,
+        )
+        if foam_feature is not None:
+            foam = foam_feature["parameters"]
+            foam_strength = float(foam.get("strength", 0.0))
+            if foam_strength > 0.0:
+                foam_tex = _material_system_feature_texture(
+                    g, payload, foam_feature, "mask_texture", messages, "water foam mask",
+                )
+                if foam_tex is not None:
+                    sep = g.new("ShaderNodeSeparateColor", "Water Foam Mask")
+                    g.link(foam_tex.outputs["Color"], sep.inputs[0])
+                    foam_fac = g.math("MULTIPLY", sep.outputs["Red"], foam_strength, clamp=True)
+                else:
+                    foam_fac = foam_strength
+                    messages.append("Water shoreline foam uses authored strength without scene-depth input")
+                cur_base = _from(bsdf.inputs["Base Color"]) or bsdf.inputs["Base Color"].default_value
+                set_input("Base Color", g.mix("RGBA", cur_base, (0.95, 0.98, 1.0, 1.0), foam_fac))
+                cur_r = _from(bsdf.inputs["Roughness"]) or bsdf.inputs["Roughness"].default_value
+                set_input("Roughness", g.mix("FLOAT", cur_r, 0.7, foam_fac))
+                set_input("Transmission Weight", g.math("SUBTRACT", 1.0, foam_fac, clamp=True))
+        messages.append(
+            "Water real-time scene-depth refraction is approximated by Cycles transmission and volume absorption"
+        )
+    elif family_id == "adm.family.interactive_surface":
+        runtime_feature = next(
+            (item for item in resolution["features"]
+             if item["id"] == "adm.feature.interactive_runtime_surface"),
+            None,
+        )
+        uv_set = 0
+        if runtime_feature is not None:
+            runtime = runtime_feature["parameters"]
+            uv_set = int(runtime.get("uv_set", 0))
+            messages.append(
+                "Interactive Surface runtime texture "
+                + str(runtime["surface_id"])
+                + " is unavailable; the authored static fallback is used"
+            )
+        base_color_sock = bsdf.inputs["Base Color"]
+        color = (
+            base_color_sock.links[0].from_socket
+            if base_color_sock.is_linked else base_color_sock.default_value
+        )
+        if base_color_sock.is_linked and base_color_sock.links[0].from_node.type == "TEX_IMAGE":
+            tex_node = base_color_sock.links[0].from_node
+            g.link(g.uv(uv_set), tex_node.inputs["Vector"])
+        enabled = bool(parameters.get("enabled", True))
+        brightness = float(parameters.get("brightness", 1.0))
+        emissive_str = float(parameters.get("emission_strength", 1.0))
+        if parameters.get("shading_mode") == "UNLIT":
+            emission = g.new("ShaderNodeEmission", "Interactive Surface")
+            if enabled:
+                g.link(color, emission.inputs["Color"])
+                g.link(brightness * emissive_str, emission.inputs["Strength"])
+            else:
+                g.link((0.0, 0.0, 0.0, 1.0), emission.inputs["Color"])
+                g.link(0.0, emission.inputs["Strength"])
+            out = g.new("ShaderNodeOutputMaterial", "Interactive Surface Output")
+            g.link(emission.outputs["Emission"], out.inputs["Surface"])
+            out.is_active_output = True
+            messages.append(
+                "Interactive Surface uses the static PBR color; runtime display content "
+                "is unavailable"
+            )
+            _material_system_report(g.mat, messages)
+            return out
+        # LIT mode
+        if enabled:
+            set_input("Base Color", g.vmath("SCALE", color) if not isinstance(color, tuple) else tuple(c * brightness for c in color[:3]) + (1.0,))
+            if not isinstance(color, tuple):
+                bsdf.inputs["Base Color"].links[0].from_node.inputs["Scale"].default_value = brightness
+            set_input("Emission Color", color)
+            set_input("Emission Strength", brightness * emissive_str)
+        else:
+            set_input("Base Color", (0.02, 0.02, 0.02, 1.0))
+            set_input("Emission Color", (0.0, 0.0, 0.0, 1.0))
+            set_input("Emission Strength", 0.0)
+        messages.append(
+            "Interactive Surface uses the static PBR fallback; runtime display content "
+            "is unavailable"
+        )
+
+    if out is None:
+        out = g.output(bsdf)
+    if volume_shader is not None:
+        g.link(volume_shader, out.inputs["Volume"])
+    _apply_material_system_shared_features(
+        g, bsdf, payload, resolution, messages, output_node=out,
+    )
     _material_system_report(g.mat, messages)
-    return g.output(bsdf)
+    return out
+
+
+def _standard_material_system_preview(g, payload, resolution):
+    messages = []
+    bsdf = g.bsdf()
+    out = g.output(bsdf)
+    _apply_material_system_shared_features(
+        g, bsdf, payload, resolution, messages, output_node=out,
+    )
+    _material_system_report(g.mat, messages)
+    return out
 
 
 def build_material_system_preview(mat):
@@ -2863,32 +3399,10 @@ def build_material_system_preview(mat):
         raw = json.loads(mat[MATERIAL_SYSTEM_DATA])
         from .material_anim import material_system_animation_payload
         payload = material_system_animation_payload(mat, raw)
-        supported_modules = {"adm.feature.vertex_masks": "1.0.0"}
-        if payload["family"]["id"] == "adm.family.layered_surface":
-            supported_modules["adm.feature.height_blending"] = "1.0.0"
-        if payload["family"]["id"] == "adm.family.standard_pbr":
-            supported_modules["adm.feature.alpha_modes"] = "1.0.0"
-            supported_modules["adm.feature.clearcoat"] = "1.0.0"
-            supported_modules["adm.feature.emission"] = "1.0.0"
-            supported_modules["adm.feature.sheen"] = "1.0.0"
-            supported_modules["adm.feature.anisotropy"] = "1.0.0"
-            supported_modules["adm.feature.metallic_flakes"] = "1.0.0"
-        if payload["family"]["id"] == "adm.family.transmission":
-            supported_modules["adm.feature.thin_transmission"] = "1.0.0"
-        if payload["family"]["id"] == "adm.family.organic":
-            supported_modules["adm.feature.thin_transmission"] = "1.0.0"
-            supported_modules["adm.feature.subsurface_scattering"] = "1.0.0"
-        if payload["family"]["id"] == "adm.family.fiber":
-            supported_modules["adm.feature.anisotropy"] = "1.0.0"
-            supported_modules["adm.feature.fiber_direction"] = "1.0.0"
-            supported_modules["adm.feature.sheen"] = "1.0.0"
-        if payload["family"]["id"] == "adm.family.water":
-            supported_modules["adm.feature.water_waves"] = "1.0.0"
-            supported_modules["adm.feature.water_foam"] = "1.0.0"
-            supported_modules["adm.feature.water_depth_absorption"] = "1.0.0"
-            supported_modules["adm.feature.water_flow"] = "1.0.0"
-        if payload["family"]["id"] == "adm.family.interactive_surface":
-            supported_modules["adm.feature.interactive_runtime_surface"] = "1.0.0"
+        supported_modules = {
+            module["id"]: module["version"]
+            for module in K.MATERIAL_REGISTRY["modules"]
+        }
         resolution = resolve_features(payload, supported_modules)
     except (KeyError, TypeError, ValueError, MaterialSystemError) as exc:
         _material_system_report(mat, ["invalid material-system preview data: " + str(exc)])

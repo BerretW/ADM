@@ -1343,6 +1343,37 @@ def main():
         "Standard PBR metallic flakes report their normative-lobe approximation",
     )
 
+    wetness_payload = json.loads(system_mat[M.MATERIAL_SYSTEM_DATA])
+    wetness_payload["features"] = []
+    wetness_payload["vertexBindings"] = [{
+        "attribute": "COLOR_1",
+        "channel": "R",
+        "semantic": "WETNESS",
+    }]
+    system_mat[M.MATERIAL_SYSTEM_DATA] = json.dumps(wetness_payload)
+    set_color1(system_plane, (1.0, 0.0, 0.0, 0.0))
+    system_plane.data.update()
+    bpy.context.view_layer.update()
+    M.refresh_shader_preview(system_mat)
+    wetness_bsdf = preview_bsdf(system_mat, M)
+    wetness_roughness = (
+        baked_bsdf_input(wetness_bsdf, "Roughness")
+        if wetness_bsdf is not None else None
+    )
+    check(
+        wetness_bsdf is not None
+        and wetness_roughness is not None
+        and close(wetness_roughness, (0.100,)),
+        "Standard PBR WETNESS binding changes roughness in the Cycles preview "
+        f"(roughness={wetness_roughness})",
+    )
+    check(
+        "wetness" in system_mat.get(
+            "_adm_material_system_preview_diagnostic", ""
+        ).lower(),
+        "Standard PBR WETNESS binding reports its preview approximation",
+    )
+
     fallback_bsdf = M.principled_of(system_mat)
     fallback_bsdf.inputs["Base Color"].default_value = (0.2, 0.3, 0.4, 1.0)
     configure_family_preview(

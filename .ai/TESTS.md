@@ -701,3 +701,31 @@ skipped test does not verify a requirement.
   `npm test` (**48 passed**), `npm run test:renderer` (**16 passed**),
   `npm run test:interop` (**15 passed**), and `npm run build`: **PASS**.
   Vite reports its existing native-config and large-chunk warnings.
+
+## 2026-12-02 — Standard PBR WETNESS binding
+- `python -m py_compile adm_blender\blender\shader_preview.py adm_blender\tests\test_shader_preview.py`:
+  **PASS**.
+- `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\adm_blender\tests\test_shader_preview.py' 600`:
+  **PASS**. The Blender 5.2.3 Cycles socket suite passes after the
+  `WETNESS` binding is mapped to preview albedo darkening and roughness
+  reduction, with its approximation recorded explicitly.
+- `.\build.bat -CheckOnly` for baseline version 1.24.54: **PASS**, all 46
+  configured steps and 2,514 test cases, 0 failures, 10 skips.
+
+## 1.24.57 M3–M5 completion release build (2026-12-02)
+- `python -m unittest adm_blender.tests.test_material_system -q`: **PASS** (19 tests, including 6-state capability reporting).
+- `python .\tools\run_blender_test.py 'C:\Program Files\Blender Foundation\Blender 5.2\blender.exe' '.\tools\run_material_conformance_lab.py' 600`: **PASS** (9/9 lit-render Cycles assertions, 14 PNGs in `dist/render-evidence/`, report `dist/render-conformance-report.json`).
+- `python .\tools\measure_material_resource_budget.py`: **PASS** (RTX 4070 / Vulkan 1.4.363, 1/2/4-layer workloads measured, 8-layer formally rejected; `dist/material-resource-budget.json`).
+- ADM Studio: `npm run lint` (**PASS**), `npm test` (**49 passed, 0 failed**), `npm run test:renderer` (**18 passed, 0 failed**), `npm run test:interop` (**15 passed, 0 failed**), `npm run build` (**PASS**).
+- World Tile (`appartus_world_tile`): `python -m pytest tests -q` with absolute `PYTHONPATH`: **266 passed, 0 failed** (5 existing PyVista future warnings).
+- `.\build.bat -CheckOnly`: **PASS** (exit 0).
+- Normal `.\build.bat`: **PASS** (exit 0); bumped add-on from `1.24.56` to `1.24.57` and packaged `dist/adm_tools-1.24.57.zip` with `dist/build-report-1.24.57.txt`, `dist/qa-report-1.24.57.json`, and `dist/qa-report-1.24.57.md`.
+
+## 1.24.56 release build
+- Post-change `.\build.bat -CheckOnly`: **PASS**.
+- Normal `.\build.bat`: **PASS**; build policy bumped the add-on from 1.24.55
+  to 1.24.56 and packaged `dist/adm_tools-1.24.56.zip`.
+- Reports:
+  `dist/build-report-1.24.56.txt`,
+  `dist/qa-report-1.24.56.json`,
+  `dist/qa-report-1.24.56.md`.
