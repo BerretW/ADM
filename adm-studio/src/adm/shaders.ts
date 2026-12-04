@@ -1259,6 +1259,33 @@ export interface BlendedLayerSurface {
   emissive: number[];
 }
 
+export function triplanarCoordinates(
+  position: readonly [number, number, number],
+  normal: readonly [number, number, number],
+  scale = 1,
+  blendPower = 4,
+): {
+  uv: [[number, number], [number, number], [number, number]];
+  weights: [number, number, number];
+} {
+  if ([...position, ...normal].some((value) => !Number.isFinite(value))
+    || !Number.isFinite(scale) || scale < 0.001 || scale > 1000
+    || !Number.isFinite(blendPower) || blendPower < 1 || blendPower > 16) {
+    throw new Error('Invalid triplanar projection inputs');
+  }
+  const maximum = Math.max(...normal.map(Math.abs));
+  const n = maximum > 0 ? normal.map((value) => value / maximum) : [0, 1, 0];
+  const signs = n.map((value) => value < 0 ? -1 : 1);
+  const weighted = n.map((value) => Math.abs(value) ** blendPower);
+  const sum = weighted[0] + weighted[1] + weighted[2];
+  const [x, y, z] = position.map((value) => value * scale);
+  if (![x, y, z].every(Number.isFinite)) throw new Error('Triplanar coordinates exceed the numeric range');
+  return {
+    uv: [[-signs[0] * z, y], [x, -signs[1] * z], [signs[2] * x, y]],
+    weights: [weighted[0] / sum, weighted[1] / sum, weighted[2] / sum],
+  };
+}
+
 /**
  * Returns linearly weighted PBR factors for layers in the same order as their weights.
  */

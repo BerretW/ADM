@@ -40,7 +40,7 @@ Evaluate every `ADM_material_system_v1` payload strictly from its resolved `fami
 
 | Family | Runtime Resources | Deterministic Fallback When Unavailable |
 |---|---|---|
-| `adm.family.water` | `time`, `scene_depth`, `scene_reflection`, `scene_refraction` | Use authored `clarity_m` with deterministic depth fallback for absorption, sky/env Fresnel reflection, authored `foam.strength` without depth shoreline fade, and `time = 0` for static pose. |
+| `adm.family.water` | `time`, `scene_depth`, `scene_reflection`, `scene_refraction` | Use authored `clarity_m` with deterministic depth fallback for absorption, sky/env Fresnel reflection, authored-mask foam without depth-based shoreline foam, and `time = 0` for static pose. Without an authored foam mask, omit foam when depth is unavailable. |
 | `adm.family.interactive_surface` | Dynamic GPU texture keyed by `surface_id` | Bind authored static `baseColorTexture` (or `baseColorFactor`) and report `RUNTIME_RESOURCE_UNAVAILABLE`. |
 | `adm.family.transmission` | Optional screen-space refraction buffer (for `SOLID` refraction) | Fall back to alpha-blended Fresnel + Beer-Lambert tint attenuation. |
 
@@ -94,6 +94,7 @@ Measured via `python tools/measure_material_resource_budget.py` (output: `dist/m
 
 Consumers should classify every resolved material using the 6-state capability model (`FULLY_IMPLEMENTED`, `REFERENCE_ONLY`, `PREVIEW_APPROXIMATION`, `RUNTIME_RESOURCE_UNAVAILABLE`, `UNSUPPORTED_CAPABILITY`, `UNVERIFIED_TARGET_PLATFORM`):
 
+- The generated `materials/compatibility_matrix.json` reports ADM Studio WebGL and WebGPU separately. WebGPU reports `PREVIEW_APPROXIMATION` for `standard_pbr` and the feature modules implemented by its preview path; other families and modules report `UNSUPPORTED_CAPABILITY`. The preview renders the core PBR portion of `adm.pbr.metallic_roughness@1.0.0` and parameter-free `@2.1.0` materials. For `@2.1.0`, runtime edge-wear and dirt intensities must remain zero because the preview does not implement its vertex-mask and curvature effects; the Studio viewport rejects WebGPU when either effect is active. Legacy shader parameters, including the default arena character's COLOR_1 texture maps, remain unsupported. Other profile versions and unsupported material families are rejected. In the arena, an unsupported material keeps WebGL active. Do not infer WebGPU support from the WebGL column.
 - **Known unsupported / approximate items:**
   - Blender Cycles cannot isolate indirect-only AO in Layered Surface (base-color multiply approximation).
   - Geometric shell-based fur is not part of `adm.family.fiber` (surface anisotropy only).

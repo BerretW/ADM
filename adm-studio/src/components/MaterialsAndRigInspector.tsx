@@ -184,10 +184,14 @@ export const MaterialsAndRigInspector: React.FC<MaterialsAndRigInspectorProps> =
       setDecodedImages([]);
       return;
     }
-    const list = decodeAllAdmModelImages(doc, modelContainer.chunks);
+    let disposed = false;
+    const list = decodeAllAdmModelImages(doc, modelContainer.chunks, () => {
+      if (!disposed) setDecodedImages([...list]);
+    });
     setDecodedImages(list);
     setSelectedMipByImage({});
     return () => {
+      disposed = true;
       for (const item of list) {
         if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
         for (const mip of item.mipPreviews || []) {
@@ -1123,7 +1127,8 @@ export const MaterialsAndRigInspector: React.FC<MaterialsAndRigInspectorProps> =
                             {msExt.features.length > 0 && (
                               <div className="flex flex-wrap gap-1.5">
                                 {msExt.features.map((feat) => {
-                                  const fCap = cap.entries.find((e) => e.kind === 'feature' && e.id === feat.id);
+                                  const fCap = cap.entries.find((e) =>
+                                    e.kind === 'feature' && e.id === feat.id && e.instanceId === feat.instanceId);
                                   return (
                                     <span
                                       key={feat.instanceId}
@@ -2599,6 +2604,14 @@ export const MaterialsAndRigInspector: React.FC<MaterialsAndRigInspectorProps> =
                             </span>
                           </div>
                           <div className="text-sky-300 truncate">{imgInfo.codecDetails}</div>
+                          {imgInfo.previewState === 'pending' && (
+                            <div className="text-slate-400">Probíhá dekódování obrázku.</div>
+                          )}
+                          {imgInfo.previewState === 'unavailable' && (
+                            <div className="text-amber-300">
+                              Zdroj obrázku není dostupný pro náhled: {imgInfo.previewError}
+                            </div>
+                          )}
                           <div className="text-slate-400 tabular-nums">
                             Rozlišení: {imgInfo.width}×{imgInfo.height} px · Mip úrovní:{' '}
                             {imgInfo.mipLevels} · {imgInfo.byteLength} B (IMAG Chunk #{imgInfo.chunkId})

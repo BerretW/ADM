@@ -4,6 +4,7 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
   IDENTITY_MAT4_COLUMN_MAJOR,
+  AdmBinBuilder,
   bytesToHex,
   composeTrsColumnMajor,
   computeNodeWorldMatricesColumnMajor,
@@ -11,6 +12,7 @@ import {
   invertMat4ColumnMajor,
   mulMat4ColumnMajor,
   encodePngRgba,
+  parseAdmContainerBytes,
   readBufferViewBytes,
   sha256Bytes,
   writeAdmContainerBytes,
@@ -84,7 +86,10 @@ import {
   resolveExternalImagesIntoContainer,
 } from '../worldLoader';
 import { computeMeshCurvatureAttribute } from '../viewportShader';
-import { disposeArenaAdmInstance, instantiateArenaAdmModel } from '../arenaModelRuntime';
+import {
+  disposeArenaAdmInstance, instantiateArenaAdmModel, predecodeAdmAnimClips,
+  refreshArenaAdmMaterials, updateArenaAdmInstanceFrame,
+} from '../arenaModelRuntime';
 import type { AdmModelDocument, ParsedAdmContainer } from '../types';
 import { analyzeBvhSkeleton, convertBvhToAdmAnim, parseBvhText } from '../bvhConverter';
 import { discoverAdmCharacterRig, solveTwoBoneIkWorld } from '../ikTestRoom';
@@ -100,6 +105,369 @@ import {
 } from '../arenaCollision';
 
 describe('ADM 1.0 Normative Humanoid Generator & Skinning Test Suite (§2, §10, §11)', () => {
+  it('plays and resets material-system animation in the arena without losing it on texture refresh', async () => {
+    const generated = generateHumanoidAdm({ mode: 'skinned', includeLods: false });
+    const parsed = parseAndValidateAdm(generated.admBytes, 'arena-animation.adm') as ParsedAdmContainer<AdmModelDocument>;
+    parsed.doc!.textures = [{ source: 0 }];
+    const material = parsed.doc!.materials![0];
+    material.animationId = 'body';
+    material.baseColorTexture = { index: 0 };
+    material.extensions ??= {};
+    material.extensions.ADM_material_system_v1 = {
+      version: '1.0.0',
+      family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+      features: [{
+        id: 'adm.feature.emission', version: '1.0.0', instanceId: 'emission', required: false,
+        parameters: { factor: [0.2, 0.1, 0] },
+      }, {
+        id: 'adm.feature.uv_transform', version: '1.0.0', instanceId: 'uv', required: false,
+        parameters: { offset: [0.2, 0] },
+      }],
+      vertexBindings: [],
+    };
+    const builder = new AdmBinBuilder();
+    const timeView = builder.addFloat32View([0, 1], 1, 'ANIM');
+    const valueView = builder.addFloat32View([1, 0, 0, 0, 0, 1], 3, 'ANIM');
+    const offsetView = builder.addFloat32View([0, 0, 1, 0], 2, 'ANIM');
+    const animationDoc = {
+      asset: { version: '1.0' },
+      library: { id: 'arena-material', targetProfile: 'generic.v1', binding: 'EXACT' },
+      clips: [{
+        id: 'color', duration: 1, loop: 'ONCE', rootMotion: 'IN_PLACE',
+        samplers: [
+          { input: 0, output: 1, interpolation: 'LINEAR' },
+          { input: 0, output: 2, interpolation: 'LINEAR' },
+        ],
+        channels: [{ sampler: 0, path: 'value', target: {
+          kind: 'materialSystemParameter', materialId: 'body', scope: 'feature',
+          familyId: 'adm.family.standard_pbr', familyVersion: '1.0.0',
+          featureId: 'adm.feature.emission', featureVersion: '1.0.0',
+          instanceId: 'emission', parameterId: 'factor',
+        } }, { sampler: 1, path: 'value', target: {
+          kind: 'materialSystemParameter', materialId: 'body', scope: 'feature',
+          familyId: 'adm.family.standard_pbr', familyVersion: '1.0.0',
+          featureId: 'adm.feature.uv_transform', featureVersion: '1.0.0',
+          instanceId: 'uv', parameterId: 'offset',
+        } }],
+      }],
+      bufferViews: builder.bufferViews,
+      accessors: [
+        { bufferView: timeView, componentType: 'F32', type: 'SCALAR', count: 2 },
+        { bufferView: valueView, componentType: 'F32', type: 'VEC3', count: 2 },
+        { bufferView: offsetView, componentType: 'F32', type: 'VEC2', count: 2 },
+      ],
+    };
+    const animation = parseAdmContainerBytes(writeAdmContainerBytes('AMA0', animationDoc, builder.buildChunks()), 'arena.adm_anim');
+    assert.equal(animation.kind, 'adm_anim');
+    const [clip] = predecodeAdmAnimClips(animation as ParsedAdmContainer<import('../types').AdmAnimDocument>);
+    const texture = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
+    const image = {
+      imageIndex: 0, name: 'base', mimeType: 'image/png', containerFormat: 'PNG' as const,
+      codecDetails: '', width: 1, height: 1, mipLevels: 1, byteLength: 4, chunkId: 0,
+      rawBytes: new Uint8Array(), rgbaPixels: null, previewUrl: 'base', mipPreviews: [],
+      threeTexture: texture, isCompressedGpuFormat: false, strictValid: true, clonedTextures: [] as THREE.Texture[],
+    };
+    const options = {
+      buildHitboxes: false, buildSockets: false,
+      sharedImagePool: { decodedImages: [image], subscribe: () => () => {}, dispose: () => {} },
+    };
+    const instance = await instantiateArenaAdmModel(parsed, options);
+    const other = await instantiateArenaAdmModel(parsed, options);
+    const update = (active: typeof clip | null, time: number) =>
+      updateArenaAdmInstanceFrame(instance, active, time, null, 0, 0, 0, false, false);
+    try {
+      update(clip, 0.5);
+      assert.deepEqual(instance.materials[0].emissive.toArray(), [0.5, 0, 0.5]);
+      assert.deepEqual(other.materials[0].emissive.toArray(), [0.2, 0.1, 0]);
+      assert.equal(instance.materialBaseMaps[0].map!.offset.x, 0.5);
+      assert.equal(other.materialBaseMaps[0].map!.offset.x, 0.2);
+      refreshArenaAdmMaterials(instance, false);
+      assert.deepEqual(instance.materials[0].emissive.toArray(), [0.5, 0, 0.5]);
+      assert.equal(instance.materialBaseMaps[0].map!.offset.x, 0.5);
+      update(clip, 1);
+      assert.deepEqual(instance.materials[0].emissive.toArray(), [0, 0, 1]);
+      update(null, 0);
+      assert.deepEqual(instance.materials[0].emissive.toArray(), [0.2, 0.1, 0]);
+      assert.equal(instance.materialBaseMaps[0].map!.offset.x, 0.2);
+
+      const channel = clip.channels[0];
+      assert.ok(channel.materialTarget);
+      const invalid = {
+        ...clip,
+        channels: [{ ...channel, materialTarget: { ...channel.materialTarget, instanceId: 'missing' } }],
+      };
+      const errors: string[] = [];
+      const originalError = console.error;
+      console.error = (...args: unknown[]) => { errors.push(args.map(String).join(' ')); };
+      try {
+        update(invalid, 0.5);
+        update(invalid, 0.5);
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], /missing\/factor.*stable owner does not exist/);
+        assert.deepEqual(instance.materials[0].emissive.toArray(), [0.2, 0.1, 0]);
+      } finally {
+        console.error = originalError;
+      }
+    } finally {
+      disposeArenaAdmInstance(instance);
+      disposeArenaAdmInstance(other);
+      for (const clone of image.clonedTextures) clone.dispose();
+      texture.dispose();
+    }
+  });
+
+  it('composes and resets UV instance matrices in the arena runtime', async () => {
+    const generated = generateHumanoidAdm({ mode: 'skinned', includeLods: false });
+    const parsed = parseAndValidateAdm(generated.admBytes, 'arena-uv.adm') as ParsedAdmContainer<AdmModelDocument>;
+    parsed.doc!.textures = [{ source: 0 }];
+    const material = parsed.doc!.materials![0];
+    material.animationId = 'body';
+    material.baseColorTexture = { index: 0 };
+    material.extensions = { ADM_material_system_v1: {
+      version: '1.0.0',
+      family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+      features: [
+        { id: 'adm.feature.uv_transform', version: '1.0.0', instanceId: 'first', required: true,
+          parameters: { scale: [2, 1], rotation_radians: Math.PI / 2, offset: [0.25, 0] } },
+        { id: 'adm.feature.uv_transform', version: '1.0.0', instanceId: 'second', required: true,
+          parameters: { scale: [1, 3], rotation_radians: -Math.PI / 2, offset: [0.2, 0.3] } },
+      ],
+      vertexBindings: [],
+    } };
+    const builder = new AdmBinBuilder();
+    const timeView = builder.addFloat32View([0, 1], 1, 'ANIM');
+    const valueView = builder.addFloat32View([0.2, 0.3, -0.2, 0.3], 2, 'ANIM');
+    const animationDoc = {
+      asset: { version: '1.0' },
+      library: { id: 'arena-uv', targetProfile: 'generic.v1', binding: 'EXACT' },
+      clips: [{
+        id: 'uv', duration: 1, loop: 'ONCE', rootMotion: 'IN_PLACE',
+        samplers: [{ input: 0, output: 1, interpolation: 'LINEAR' }],
+        channels: [{ sampler: 0, path: 'value', target: {
+          kind: 'materialSystemParameter', materialId: 'body', scope: 'feature',
+          familyId: 'adm.family.standard_pbr', familyVersion: '1.0.0',
+          featureId: 'adm.feature.uv_transform', featureVersion: '1.0.0',
+          instanceId: 'second', parameterId: 'offset',
+        } }],
+      }],
+      bufferViews: builder.bufferViews,
+      accessors: [
+        { bufferView: timeView, componentType: 'F32', type: 'SCALAR', count: 2 },
+        { bufferView: valueView, componentType: 'F32', type: 'VEC2', count: 2 },
+      ],
+    };
+    const animation = parseAdmContainerBytes(writeAdmContainerBytes('AMA0', animationDoc, builder.buildChunks()), 'arena-uv.adm_anim');
+    const [clip] = predecodeAdmAnimClips(animation as ParsedAdmContainer<import('../types').AdmAnimDocument>);
+    const texture = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
+    const image = {
+      imageIndex: 0, name: 'base', mimeType: 'image/png', containerFormat: 'PNG' as const,
+      codecDetails: '', width: 1, height: 1, mipLevels: 1, byteLength: 4, chunkId: 0,
+      rawBytes: new Uint8Array(), rgbaPixels: null, previewUrl: 'base', mipPreviews: [],
+      threeTexture: texture, isCompressedGpuFormat: false, strictValid: true, clonedTextures: [] as THREE.Texture[],
+    };
+    const instance = await instantiateArenaAdmModel(parsed, {
+      buildHitboxes: false, buildSockets: false,
+      sharedImagePool: { decodedImages: [image], subscribe: () => () => {}, dispose: () => {} },
+    });
+    const assertUv = (expected: [number, number]) => {
+      const actual = new THREE.Vector2(0.1, 0.2).applyMatrix3(instance.materialBaseMaps[0].map!.matrix);
+      assert.ok(Math.abs(actual.x - expected[0]) < 1e-5 && Math.abs(actual.y - expected[1]) < 1e-5,
+        `expected ${expected}, got ${actual.toArray()}`);
+    };
+    try {
+      assertUv([0.8, 0.25]);
+      updateArenaAdmInstanceFrame(instance, clip, 1, null, 0, 0, 0, false, false);
+      assertUv([0.4, 0.25]);
+      refreshArenaAdmMaterials(instance, false);
+      assertUv([0.4, 0.25]);
+      refreshArenaAdmMaterials(instance, true);
+      assertUv([0.4, 0.25]);
+      updateArenaAdmInstanceFrame(instance, null, 0, null, 0, 0, 0, false, false);
+      assertUv([0.8, 0.25]);
+    } finally {
+      disposeArenaAdmInstance(instance);
+      image.clonedTextures.forEach((clone) => clone.dispose());
+      texture.dispose();
+    }
+  });
+
+  it('updates and restores layered shader uniforms from an arena animation', async () => {
+    const generated = generateHumanoidAdm({ mode: 'skinned', includeLods: false });
+    const parsed = parseAndValidateAdm(generated.admBytes, 'arena-layer.adm') as ParsedAdmContainer<AdmModelDocument>;
+    const material = parsed.doc!.materials![0];
+    material.animationId = 'body';
+    material.extensions ??= {};
+    material.extensions.ADM_material_system_v1 = {
+      version: '1.0.0',
+      family: {
+        id: 'adm.family.layered_surface', version: '1.0.0', parameters: {},
+        layers: [{ id: 'stone', parameters: {
+          roughness_factor: 0.8,
+          base_color_texture: { index: 0, texCoord: 0 },
+          height_texture: { index: 0, texCoord: 1 },
+          occlusion_texture: { index: 0, texCoord: 1 },
+          emissive_texture: { index: 0, texCoord: 1 },
+        } }],
+      },
+      features: [{ id: 'adm.feature.uv_transform', version: '1.0.0', instanceId: 'uv',
+        required: false, parameters: {} }], vertexBindings: [],
+    };
+    const builder = new AdmBinBuilder();
+    const timeView = builder.addFloat32View([0, 1], 1, 'ANIM');
+    const valueView = builder.addFloat32View([0.8, 0.2], 1, 'ANIM');
+    const uvView = builder.addFloat32View([0, 0, 1, 0], 2, 'ANIM');
+    const animationDoc = {
+      asset: { version: '1.0' },
+      library: { id: 'arena-layer', targetProfile: 'generic.v1', binding: 'EXACT' },
+      clips: [{
+        id: 'roughness', duration: 1, loop: 'ONCE', rootMotion: 'IN_PLACE',
+        samplers: [{ input: 0, output: 1, interpolation: 'LINEAR' },
+          { input: 0, output: 2, interpolation: 'LINEAR' }],
+        channels: [{ sampler: 0, path: 'value', target: {
+          kind: 'materialSystemParameter', materialId: 'body', scope: 'layer',
+          familyId: 'adm.family.layered_surface', familyVersion: '1.0.0',
+          layerId: 'stone', parameterId: 'roughness_factor',
+        } }, { sampler: 1, path: 'value', target: {
+          kind: 'materialSystemParameter', materialId: 'body', scope: 'feature',
+          familyId: 'adm.family.layered_surface', familyVersion: '1.0.0',
+          featureId: 'adm.feature.uv_transform', featureVersion: '1.0.0',
+          instanceId: 'uv', parameterId: 'offset',
+        } }],
+      }],
+      bufferViews: builder.bufferViews,
+      accessors: [
+        { bufferView: timeView, componentType: 'F32', type: 'SCALAR', count: 2 },
+        { bufferView: valueView, componentType: 'F32', type: 'SCALAR', count: 2 },
+        { bufferView: uvView, componentType: 'F32', type: 'VEC2', count: 2 },
+      ],
+    };
+    const animation = parseAdmContainerBytes(writeAdmContainerBytes('AMA0', animationDoc, builder.buildChunks()), 'arena-layer.adm_anim');
+    const [clip] = predecodeAdmAnimClips(animation as ParsedAdmContainer<import('../types').AdmAnimDocument>);
+    const instance = await instantiateArenaAdmModel(parsed, {
+      buildHitboxes: false, buildSockets: false,
+      sharedImagePool: { decodedImages: [], subscribe: () => () => {}, dispose: () => {} },
+    });
+    const update = (active: typeof clip | null) =>
+      updateArenaAdmInstanceFrame(instance, active, 0.5, null, 0, 0, 0, false, false);
+    try {
+      update(clip);
+      assert.ok(Math.abs(instance.shaderUniforms[0]!.uLayerRoughness.value.x - 0.5) < 1e-6);
+      assert.equal(instance.shaderUniforms[0]!.uLayerUvChannel.value.x, 0);
+      assert.equal(instance.shaderUniforms[0]!.uLayerHeightUvChannel.value.x, 1);
+      assert.equal(instance.shaderUniforms[0]!.uLayerAoUvChannel.value.x, 1);
+      assert.equal(instance.shaderUniforms[0]!.uLayerEmissiveUvChannel.value.x, 1);
+      const uv = instance.materials[0].userData.admMaterialSystemUniforms.uAdmFeatureUvTransform.value as THREE.Matrix3;
+      assert.ok(Math.abs(uv.elements[6] - 0.5) < 1e-6);
+      refreshArenaAdmMaterials(instance, false);
+      assert.ok(Math.abs(instance.shaderUniforms[0]!.uLayerRoughness.value.x - 0.5) < 1e-6);
+      assert.equal(instance.shaderUniforms[0]!.uLayerHeightUvChannel.value.x, 1);
+      assert.equal(instance.shaderUniforms[0]!.uLayerAoUvChannel.value.x, 1);
+      assert.equal(instance.shaderUniforms[0]!.uLayerEmissiveUvChannel.value.x, 1);
+      assert.ok(Math.abs(uv.elements[6] - 0.5) < 1e-6);
+      update(null);
+      assert.ok(Math.abs(instance.shaderUniforms[0]!.uLayerRoughness.value.x - 0.8) < 1e-6);
+      assert.equal(uv.elements[6], 0);
+    } finally {
+      disposeArenaAdmInstance(instance);
+    }
+  });
+
+  it('updates material-system textures when arena textures are hidden and restored', async () => {
+    const generated = generateHumanoidAdm({ mode: 'skinned', includeLods: false });
+    const parsed = parseAndValidateAdm(generated.admBytes, 'arena-tint.adm') as ParsedAdmContainer<AdmModelDocument>;
+    const doc = parsed.doc!;
+    doc.textures = [{ source: 0 }];
+    for (const material of doc.materials ?? []) {
+      material.extensions ??= {};
+      material.extensions.ADM_material_system_v1 = {
+        version: '1.0.0',
+        family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+        features: [{
+          id: 'adm.feature.tint_palette', version: '1.0.0', instanceId: 'palette', required: false,
+          parameters: { palette_texture: { index: 0 }, palette_size: 1 },
+        }],
+        vertexBindings: [{ attribute: 'COLOR_0', channel: 'R', semantic: 'TINT' }],
+      };
+    }
+    const texture = new THREE.DataTexture(new Uint8Array([255, 0, 0, 255]), 1, 1);
+    const image = {
+      imageIndex: 0, name: 'palette', mimeType: 'image/png', containerFormat: 'PNG' as const,
+      codecDetails: '', width: 1, height: 1, mipLevels: 1, byteLength: 4, chunkId: 0,
+      rawBytes: new Uint8Array(), rgbaPixels: null, previewUrl: 'palette', mipPreviews: [],
+      threeTexture: texture, isCompressedGpuFormat: false, strictValid: true, clonedTextures: [] as THREE.Texture[],
+    };
+    const instance = await instantiateArenaAdmModel(parsed, {
+      buildHitboxes: false,
+      buildSockets: false,
+      sharedImagePool: { decodedImages: [image], subscribe: () => () => {}, dispose: () => {} },
+    });
+    try {
+      assert.ok(instance.materials.length > 0);
+      assert.ok(instance.meshes.length > 0);
+      for (const mesh of instance.meshes) {
+        const missing = mesh.geometry.getAttribute('aAdmMsMissingColors');
+        assert.ok(missing);
+        assert.equal(missing.getX(0), 1);
+        assert.equal(missing.getY(0), 1);
+      }
+      for (const visible of [true, false, true]) {
+        refreshArenaAdmMaterials(instance, visible);
+        for (const material of instance.materials) {
+          assert.equal(material.userData.admMaterialSystemUniforms.uAdmTintPaletteParams.value.w, visible ? 1 : 0);
+        }
+      }
+    } finally {
+      disposeArenaAdmInstance(instance);
+      for (const clone of image.clonedTextures) clone.dispose();
+      texture.dispose();
+    }
+  });
+
+  it('preserves authored material-system COLOR_1.R under the legacy arena texture fallback', async () => {
+    const generated = generateHumanoidAdm({ mode: 'skinned', includeLods: false });
+    const parsed = parseAndValidateAdm(generated.admBytes, 'arena-color.adm') as ParsedAdmContainer<AdmModelDocument>;
+    const doc = parsed.doc!;
+    for (const material of doc.materials ?? []) {
+      material.baseColorTexture = undefined;
+      material.shaderParameters = { color1_r_texture: { index: 0 } };
+      material.extensions ??= {};
+      material.extensions.ADM_material_system_v1 = {
+        version: '1.0.0',
+        family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+        features: [],
+        vertexBindings: [{ attribute: 'COLOR_1', channel: 'R', semantic: 'TINT' }],
+      };
+    }
+    for (const primitive of (doc.meshes ?? []).flatMap((mesh) => mesh.primitives)) {
+      const count = doc.accessors![primitive.attributes.POSITION].count;
+      const data = new Float32Array(count * 4);
+      for (let i = 0; i < count; i++) data[i * 4] = 0.0005;
+      const payload = new Uint8Array(data.buffer);
+      const chunkId = Math.max(...parsed.chunks.map((chunk) => chunk.chunkId)) + 1;
+      parsed.chunks.push({ ...parsed.chunks[0], chunkId, payload, storedLength: payload.length, rawLength: payload.length });
+      const bufferView = doc.bufferViews!.push({ chunkId, byteOffset: 0, byteLength: payload.length }) - 1;
+      primitive.attributes.COLOR_1 = doc.accessors!.push({ bufferView, componentType: 'F32', type: 'VEC4', count }) - 1;
+    }
+    const instance = await instantiateArenaAdmModel(parsed, {
+      buildHitboxes: false,
+      buildSockets: false,
+      sharedImagePool: { decodedImages: [], subscribe: () => () => {}, dispose: () => {} },
+    });
+    try {
+      assert.ok(instance.meshes.length > 0);
+      for (const mesh of instance.meshes) {
+        const legacy = mesh.geometry.getAttribute('aAdmColor1');
+        const system = mesh.geometry.getAttribute('aAdmMsMissingColors');
+        assert.equal(legacy.getX(0), 1);
+        assert.equal(system.getY(0), 0);
+        assert.equal(system.getZ(0), 1);
+        assert.ok(Math.abs(system.getW(0) - 0.0005) < 1e-8);
+      }
+    } finally {
+      disposeArenaAdmInstance(instance);
+    }
+  });
+
   it('exposes the resolved secondary UVs to material-system shaders in the arena', async () => {
     const generated = generateHumanoidAdm({ mode: 'skinned', includeLods: false });
     const parsed = parseAndValidateAdm(generated.admBytes, 'arena-uv.adm') as ParsedAdmContainer<AdmModelDocument>;
@@ -113,6 +481,233 @@ describe('ADM 1.0 Normative Humanoid Generator & Skinning Test Suite (§2, §10,
       for (const mesh of instance.meshes) {
         assert.ok(mesh.geometry.getAttribute('aAdmUv1'));
         assert.equal(mesh.geometry.getAttribute('aAdmWaterUv1'), mesh.geometry.getAttribute('aAdmUv1'));
+      }
+    } finally {
+      disposeArenaAdmInstance(instance);
+    }
+  });
+
+  it('expands arena geometry bounds for compiled water-wave displacement', async () => {
+    const generated = generateHumanoidAdm({ mode: 'skinned', includeLods: false });
+    const parsed = parseAndValidateAdm(generated.admBytes, 'arena-water-displacement.adm') as ParsedAdmContainer<AdmModelDocument>;
+    for (const material of parsed.doc!.materials ?? []) {
+      material.extensions ??= {};
+      material.extensions.ADM_material_system_v1 = {
+        version: '1.0.0',
+        family: { id: 'adm.family.water', version: '1.0.0', parameters: {} },
+        features: [{
+          id: 'adm.feature.water_waves',
+          version: '1.0.0',
+          instanceId: 'waves',
+          required: false,
+          parameters: { displacement_m: 0.02 },
+        }],
+        vertexBindings: [],
+      };
+    }
+    const instance = await instantiateArenaAdmModel(parsed, {
+      buildHitboxes: false,
+      buildSockets: false,
+      sharedImagePool: { decodedImages: [], subscribe: () => () => {}, dispose: () => {} },
+    });
+    try {
+      assert.ok(instance.meshes.length > 0);
+      for (const mesh of instance.meshes) {
+        const baseGeometry = mesh.geometry.clone();
+        baseGeometry.computeBoundingSphere();
+        assert.ok(mesh.geometry.boundingSphere);
+        assert.ok(baseGeometry.boundingSphere);
+        assert.ok(Math.abs(mesh.geometry.boundingSphere.radius - baseGeometry.boundingSphere.radius - 0.02) < 1e-6);
+      }
+    } finally {
+      disposeArenaAdmInstance(instance);
+    }
+  });
+
+  it('binds independent authored UV7 and UV2 attributes for arena material maps', async () => {
+    const generated = generateHumanoidAdm({ mode: 'skinned', includeLods: false });
+    const parsed = parseAndValidateAdm(generated.admBytes, 'arena-macro-uv.adm') as ParsedAdmContainer<AdmModelDocument>;
+    const doc = parsed.doc!;
+    for (const material of doc.materials ?? []) {
+      material.extensions ??= {};
+      material.extensions.ADM_material_system_v1 = {
+        version: '1.0.0',
+        family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+        features: [{
+          id: 'adm.feature.macro_normal', version: '1.0.0', instanceId: 'macro', required: true,
+          parameters: { texture: { index: 0, texCoord: 7 } },
+        }, {
+          id: 'adm.feature.macro_color', version: '1.0.0', instanceId: 'color', required: true,
+          parameters: { texture: { index: 0, texCoord: 2 } },
+        }, {
+          id: 'adm.feature.detail_maps', version: '1.0.0', instanceId: 'detail', required: true,
+          parameters: {
+            albedo_texture: { index: 0, texCoord: 7 },
+            normal_texture: { index: 0, texCoord: 2 },
+            roughness_texture: { index: 0, texCoord: 7 },
+          },
+        }, {
+          id: 'adm.feature.dirt', version: '1.0.0', instanceId: 'dirt', required: true,
+          parameters: { mask_texture: { index: 0, texCoord: 7 } },
+        }, {
+          id: 'adm.feature.weathering', version: '1.0.0', instanceId: 'weather', required: true,
+          parameters: { mask_texture: { index: 0, texCoord: 2 } },
+        }, {
+          id: 'adm.feature.edge_wear', version: '1.0.0', instanceId: 'edge', required: true,
+          parameters: { mask_texture: { index: 0, texCoord: 7 } },
+        }, {
+          id: 'adm.feature.surface_overlay', version: '1.0.0', instanceId: 'overlay', required: true,
+          parameters: { color_texture: { index: 0, texCoord: 2 }, mask_texture: { index: 0, texCoord: 7 } },
+        }, {
+          id: 'adm.feature.anisotropy', version: '1.0.0', instanceId: 'aniso', required: true,
+          parameters: { direction_texture: { index: 0, texCoord: 7 } },
+        }, {
+          id: 'adm.feature.fiber_direction', version: '1.0.0', instanceId: 'fiber', required: true,
+          parameters: { direction_texture: { index: 0, texCoord: 2 } },
+        }, {
+          id: 'adm.feature.subsurface_scattering', version: '1.0.0', instanceId: 'sss', required: false,
+          parameters: { thickness_texture: { index: 0, texCoord: 7 } },
+        }],
+        vertexBindings: [],
+      };
+    }
+    for (const mesh of doc.meshes ?? []) {
+      for (const primitive of mesh.primitives) {
+        primitive.attributes.TEXCOORD_7 = primitive.attributes.TEXCOORD_1;
+        primitive.attributes.TEXCOORD_2 = primitive.attributes.TEXCOORD_0;
+      }
+    }
+    const instance = await instantiateArenaAdmModel(parsed, {
+      buildHitboxes: false,
+      buildSockets: false,
+      sharedImagePool: { decodedImages: [], subscribe: () => () => {}, dispose: () => {} },
+    });
+    try {
+      assert.ok(instance.meshes.length > 0);
+      for (const mesh of instance.meshes) {
+        const macroUv = mesh.geometry.getAttribute('aAdmMacroNormalUv');
+        const macroColorUv = mesh.geometry.getAttribute('aAdmMacroColorUv');
+        const uv1 = mesh.geometry.getAttribute('aAdmUv1');
+        const values = (attribute: typeof uv1) => Array.from(
+          { length: attribute.count }, (_, index) => [attribute.getX(index), attribute.getY(index)],
+        );
+        assert.ok(macroUv);
+        assert.ok(macroColorUv);
+        assert.deepEqual(values(macroUv), values(uv1));
+        assert.equal(macroUv, mesh.geometry.getAttribute('aAdmUvSet7'));
+        assert.equal(macroColorUv, mesh.geometry.getAttribute('aAdmUvSet2'));
+        assert.equal(mesh.geometry.getAttribute('aAdmAnisotropyDirectionUv'), macroUv);
+        assert.equal(mesh.geometry.getAttribute('aAdmFiberDirectionUv'), macroColorUv);
+        assert.equal(mesh.geometry.getAttribute('aAdmThicknessUv'), macroUv);
+        assert.ok(macroUv instanceof THREE.InterleavedBufferAttribute);
+        assert.ok(macroColorUv instanceof THREE.InterleavedBufferAttribute);
+        assert.equal(macroUv.data, macroColorUv.data);
+        assert.deepEqual(values(macroColorUv), values(mesh.geometry.getAttribute('aAdmUv0')));
+        assert.deepEqual(values(mesh.geometry.getAttribute('aAdmDetailAlbedoUv')), values(uv1));
+        assert.deepEqual(values(mesh.geometry.getAttribute('aAdmDetailNormalUv')), values(mesh.geometry.getAttribute('aAdmUv0')));
+        assert.deepEqual(values(mesh.geometry.getAttribute('aAdmDetailRoughnessUv')), values(uv1));
+        for (const name of ['DirtMask', 'EdgeWearMask', 'OverlayMask', 'AnisotropyDirection']) {
+          assert.deepEqual(values(mesh.geometry.getAttribute(`aAdm${name}Uv`)), values(uv1));
+        }
+        for (const name of ['WeatheringMask', 'OverlayColor', 'FiberDirection']) {
+          assert.deepEqual(values(mesh.geometry.getAttribute(`aAdm${name}Uv`)),
+            values(mesh.geometry.getAttribute('aAdmUv0')));
+        }
+      }
+    } finally {
+      disposeArenaAdmInstance(instance);
+    }
+  });
+
+  it('binds extended UV sets used only by layered textures in the arena', async () => {
+    const generated = generateHumanoidAdm({ mode: 'skinned', includeLods: false });
+    const parsed = parseAndValidateAdm(generated.admBytes, 'arena-layer-uv.adm') as ParsedAdmContainer<AdmModelDocument>;
+    const doc = parsed.doc!;
+    for (const material of doc.materials ?? []) {
+      material.extensions ??= {};
+      material.extensions.ADM_material_system_v1 = {
+        version: '1.0.0',
+        family: { id: 'adm.family.layered_surface', version: '1.0.0', parameters: {}, layers: [{
+          id: 'layer', parameters: {
+            base_color_texture: { index: 0, texCoord: 2 },
+            normal_texture: { index: 0, texCoord: 7 },
+          },
+        }] },
+        features: [{ id: 'adm.feature.vertex_masks', version: '1.0.0', instanceId: 'weights', required: true,
+          parameters: { weight_mode: 'TEXTURE_RGBA', weight_texture: { index: 0, texCoord: 6 } } }],
+        vertexBindings: [],
+      };
+    }
+    for (const mesh of doc.meshes ?? []) {
+      for (const primitive of mesh.primitives) {
+        primitive.attributes.TEXCOORD_2 = primitive.attributes.TEXCOORD_0;
+        primitive.attributes.TEXCOORD_6 = primitive.attributes.TEXCOORD_1;
+        primitive.attributes.TEXCOORD_7 = primitive.attributes.TEXCOORD_1;
+      }
+    }
+    const instance = await instantiateArenaAdmModel(parsed, {
+      buildHitboxes: false, buildSockets: false,
+      sharedImagePool: { decodedImages: [], subscribe: () => () => {}, dispose: () => {} },
+    });
+    try {
+      assert.ok(instance.meshes.length > 0);
+      for (const mesh of instance.meshes) {
+        const geometry = mesh.geometry;
+        for (const [extended, original] of [[2, 0], [6, 1], [7, 1]]) {
+          const actual = geometry.getAttribute(`aAdmUvSet${extended}`);
+          const expected = geometry.getAttribute(`aAdmUv${original}`);
+          assert.ok(actual instanceof THREE.InterleavedBufferAttribute);
+          assert.deepEqual(Array.from({ length: actual.count }, (_, i) => [actual.getX(i), actual.getY(i)]),
+            Array.from({ length: expected.count }, (_, i) => [expected.getX(i), expected.getY(i)]));
+        }
+      }
+    } finally {
+      disposeArenaAdmInstance(instance);
+    }
+  });
+
+  it('binds independent extended UVs for water wave, flow, and foam textures in the arena', async () => {
+    const generated = generateHumanoidAdm({ mode: 'skinned', includeLods: false });
+    const parsed = parseAndValidateAdm(generated.admBytes, 'arena-water-uv.adm') as ParsedAdmContainer<AdmModelDocument>;
+    const doc = parsed.doc!;
+    for (const material of doc.materials ?? []) {
+      material.extensions ??= {};
+      material.extensions.ADM_material_system_v1 = {
+        version: '1.0.0',
+        family: { id: 'adm.family.water', version: '1.0.0', parameters: {} },
+        features: [{
+          id: 'adm.feature.water_waves', version: '1.0.0', instanceId: 'waves', required: true,
+          parameters: { normal_texture: { index: 0, texCoord: 7 } },
+        }, {
+          id: 'adm.feature.water_flow', version: '1.0.0', instanceId: 'flow', required: false,
+          parameters: { flow_texture: { index: 0, texCoord: 2 } },
+        }, {
+          id: 'adm.feature.water_foam', version: '1.0.0', instanceId: 'foam', required: false,
+          parameters: { mask_texture: { index: 0, texCoord: 7 } },
+        }],
+        vertexBindings: [],
+      };
+    }
+    for (const mesh of doc.meshes ?? []) {
+      for (const primitive of mesh.primitives) {
+        primitive.attributes.TEXCOORD_7 = primitive.attributes.TEXCOORD_1;
+        primitive.attributes.TEXCOORD_2 = primitive.attributes.TEXCOORD_0;
+      }
+    }
+    const instance = await instantiateArenaAdmModel(parsed, {
+      buildHitboxes: false,
+      buildSockets: false,
+      sharedImagePool: { decodedImages: [], subscribe: () => () => {}, dispose: () => {} },
+    });
+    try {
+      assert.ok(instance.meshes.length > 0);
+      for (const mesh of instance.meshes) {
+        const geometry = mesh.geometry;
+        assert.ok(geometry.getAttribute('aAdmUvSet7'));
+        assert.ok(geometry.getAttribute('aAdmUvSet2'));
+        assert.equal(geometry.getAttribute('aAdmWaterNormalUv'), geometry.getAttribute('aAdmUvSet7'));
+        assert.equal(geometry.getAttribute('aAdmWaterFlowUv'), geometry.getAttribute('aAdmUvSet2'));
+        assert.equal(geometry.getAttribute('aAdmWaterFoamUv'), geometry.getAttribute('aAdmUvSet7'));
       }
     } finally {
       disposeArenaAdmInstance(instance);

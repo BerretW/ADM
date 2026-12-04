@@ -36,13 +36,15 @@ import {
   disposeArenaAdmInstance,
   instantiateArenaAdmModel,
   predecodeAdmAnimClips,
+  prepareArenaWaterScene,
   refreshArenaAdmMaterials,
   updateArenaAdmInstanceFrame,
 } from '../adm/arenaModelRuntime';
 import { AdmAnimDocument, AdmModelDocument, ParsedAdmContainer } from '../adm/types';
 import { materialSystemPreviewSupport } from '../adm/materialSystem';
 import { parseAndValidateAdm } from '../adm/validator';
-import { layeredPreviewLimitations, previewExtensionStatus } from '../adm/viewportShader';
+import { createAdmShaderErrorHandler, layeredPreviewLimitations, previewExtensionStatus } from '../adm/viewportShader';
+import { AdmWaterScenePass } from '../adm/waterScene';
 
 export type WeaponSlotMode = 'hitscan' | 'projectile' | 'melee';
 export type NpcModelSourceMode = 'man_adm' | 'studio_active' | 'humanoid_adm';
@@ -76,6 +78,12 @@ interface CrosshairFeedback {
 interface AdmCombatArenaProps {
   activeStudioModel: ParsedAdmContainer<AdmModelDocument> | null;
   activeStudioAnim: ParsedAdmContainer<AdmAnimDocument> | null;
+}
+
+interface ArenaWebGpuRuntime {
+  enable: () => Promise<void>;
+  disable: () => Promise<void>;
+  rebuild: () => Promise<void>;
 }
 
 type NpcBehaviorKind = 'STATIC_DUMMY' | 'PATROL_INJURY_MID' | 'PATROL_INJURY_COVER' | 'MELEE_DUMMY';
@@ -523,6 +531,10 @@ export const AdmCombatArena: React.FC<AdmCombatArenaProps> = ({
   const [weaponMode, setWeaponMode] = useState<WeaponSlotMode>('hitscan');
   const [npcModelSource, setNpcModelSource] = useState<NpcModelSourceMode>('man_adm');
   const [showTextures, setShowTextures] = useState<boolean>(true);
+  const [webgpuEnabled, setWebgpuEnabled] = useState<boolean>(false);
+  const [webgpuRuntimeRevision, setWebgpuRuntimeRevision] = useState(0);
+  const [webgpuStatus, setWebgpuStatus] = useState<string | null>(null);
+  const [webgpuError, setWebgpuError] = useState<string | null>(null);
   const [npcShootingEnabled, setNpcShootingEnabled] = useState<boolean>(true);
   const [playerShieldHp, setPlayerShieldHp] = useState<number>(100);
   const [showNpcHitboxes, setShowNpcHitboxes] = useState<boolean>(true);
@@ -535,7 +547,9 @@ export const AdmCombatArena: React.FC<AdmCombatArenaProps> = ({
   const [logCollapsed, setLogCollapsed] = useState<boolean>(false);
   const [isLoadingArena, setIsLoadingArena] = useState<boolean>(true);
   const [arenaError, setArenaError] = useState<string | null>(null);
+  const [shaderError, setShaderError] = useState<string | null>(null);
   const [arenaWarnings, setArenaWarnings] = useState<string[]>([]);
+  const [waterReflectionNotice, setWaterReflectionNotice] = useState<string | null>(null);
 
   const [hitLogs, setHitLogs] = useState<ArenaHitLogItem[]>([]);
   const [stats, setStats] = useState<{
@@ -559,6 +573,9 @@ export const AdmCombatArena: React.FC<AdmCombatArenaProps> = ({
   const [crosshairFeedback, setCrosshairFeedback] = useState<CrosshairFeedback | null>(null);
   const [resetTriggerSeq, setResetTriggerSeq] = useState<number>(0);
   const liveAdmInstancesRef = useRef<ArenaAdmInstance[]>([]);
+  const webgpuRuntimeRef = useRef<ArenaWebGpuRuntime | null>(null);
+  const webgpuEnabledRef = useRef(webgpuEnabled);
+  webgpuEnabledRef.current = webgpuEnabled;
 
   // Latest settings ref for zero-stale-closure 60Hz loop
   const settingsRef = useRef({
@@ -587,6 +604,53 @@ export const AdmCombatArena: React.FC<AdmCombatArenaProps> = ({
       refreshArenaAdmMaterials(inst, showTextures);
     }
   }, [showTextures]);
+
+  useEffect(() => {
+    const runtime = webgpuRuntimeRef.current;
+    if (!webgpuEnabled) {
+      if (runtime) {
+        void runtime.disable().catch((error: unknown) => {
+          setWebgpuError(error instanceof Error ? error.message : String(error));
+        });
+      }
+      setWebgpuStatus(null);
+      return;
+    }
+    if (!runtime) return;
+
+    let active = true;
+    setWebgpuError(null);
+    setWebgpuStatus('Připravuji nativní WebGPU renderer arény…');
+    void runtime.enable().then(() => {
+      if (active) setWebgpuStatus('Nativní WebGPU · podporované materiály; přímé osvětlení bez IBL.');
+    }).catch((error: unknown) => {
+      if (!active) return;
+      setWebgpuError(error instanceof Error ? error.message : String(error));
+      setWebgpuStatus(null);
+      setWebgpuEnabled(false);
+    });
+    return () => {
+      active = false;
+      void runtime.disable().catch((error: unknown) => {
+        console.error('Failed to dispose the ADM arena WebGPU renderer.', error);
+      });
+    };
+  }, [webgpuEnabled, webgpuRuntimeRevision]);
+
+  const previousShowTexturesRef = useRef(showTextures);
+  useEffect(() => {
+    const changed = previousShowTexturesRef.current !== showTextures;
+    previousShowTexturesRef.current = showTextures;
+    if (!changed || !webgpuEnabled) return;
+    const runtime = webgpuRuntimeRef.current;
+    if (runtime) {
+      void runtime.rebuild().catch((error: unknown) => {
+        setWebgpuError(error instanceof Error ? error.message : String(error));
+        setWebgpuStatus(null);
+        setWebgpuEnabled(false);
+      });
+    }
+  }, [showTextures, webgpuEnabled]);
 
   // Trigger action ref callable from React buttons OR keyboard
   const triggerActionRef = useRef<{
@@ -632,6 +696,7 @@ export const AdmCombatArena: React.FC<AdmCombatArenaProps> = ({
 
     setIsLoadingArena(true);
     setArenaError(null);
+    setShaderError(null);
     setArenaWarnings([]);
 
     const width = Math.max(320, container.clientWidth);
@@ -641,6 +706,12 @@ export const AdmCombatArena: React.FC<AdmCombatArenaProps> = ({
       antialias: true,
       powerPreference: 'high-performance',
     });
+    renderer.debug.onShaderError = createAdmShaderErrorHandler((details) => {
+      if (!disposed) setShaderError(details);
+    });
+    const waterScenePass = new AdmWaterScenePass();
+    let lastWaterReflectionNotice: string | null = null;
+    setWaterReflectionNotice(null);
 
     // Software WebGL detection per threejs skill
     const gl = renderer.getContext() as WebGL2RenderingContext;
@@ -883,6 +954,178 @@ export const AdmCombatArena: React.FC<AdmCombatArenaProps> = ({
     liveAdmInstancesRef.current = allDisposedAdmInstances;
     const activeProjectiles: ActiveProjectile[] = [];
     const transientTracers: TransientTracerLine[] = [];
+    let webgpuRenderer: import('three/webgpu').WebGPURenderer | null = null;
+    let webgpuStopObservingDeviceLoss = () => {};
+    let webgpuSequence = 0;
+    let webgpuEnablePromise: Promise<void> | null = null;
+    const webgpuReplacements: Array<{ mesh: THREE.Mesh; material: THREE.Material | THREE.Material[] }> = [];
+    const webgpuNodeMaterials: THREE.Material[] = [];
+    const webgpuBindings: Array<{
+      instance: ArenaAdmInstance;
+      index: number;
+      syncFromSource: () => void;
+      applyAnimation: (
+        overrides?: readonly import('../adm/materialSystemAnimation').MaterialSystemAnimationOverride[],
+      ) => void;
+    }> = [];
+
+    const disableWebGpu = async () => {
+      webgpuSequence += 1;
+      if (webgpuEnablePromise) await webgpuEnablePromise.catch(() => {});
+      if (!webgpuRenderer) return;
+
+      const currentRenderer = webgpuRenderer;
+      webgpuRenderer = null;
+      webgpuStopObservingDeviceLoss();
+      webgpuStopObservingDeviceLoss = () => {};
+      for (const previous of webgpuReplacements.splice(0)) previous.mesh.material = previous.material;
+      scene.environment = envTex;
+      for (const material of webgpuNodeMaterials.splice(0)) material.dispose();
+      webgpuBindings.length = 0;
+      currentRenderer.domElement.remove();
+      await currentRenderer.dispose();
+    };
+
+    const enableWebGpu = async () => {
+      if (disposed) throw new Error('Aréna již není aktivní.');
+      if (webgpuRenderer) return;
+      if (webgpuEnablePromise) return webgpuEnablePromise;
+      const sequence = ++webgpuSequence;
+      webgpuEnablePromise = (async () => {
+        const { createAdmWebGpuPbrMaterial } = await import('../adm/webgpuPbrMaterial');
+        const { createNativeWebGpuRenderer, observeNativeWebGpuDeviceLoss, syncAdmWebGpuPbrMaterial } =
+          await import('../adm/webgpuRenderer');
+        const materials = new Map<THREE.Material, THREE.Material>();
+        const createdMaterials: THREE.Material[] = [];
+        let nextRenderer: import('three/webgpu').WebGPURenderer | null = null;
+        let stopObservingDeviceLoss = () => {};
+        webgpuBindings.length = 0;
+        try {
+          for (const instance of allDisposedAdmInstances) {
+            for (let index = 0; index < instance.materials.length; index += 1) {
+              const source = instance.materials[index];
+              const materialMaps = instance.materialBaseMaps[index];
+              if (!materialMaps) throw new Error(`Chybí mapy materiálu ADM index ${index} (${instance.doc.asset.version}).`);
+              const admMaterial = instance.admMaterials[index] ?? {};
+              let built: ReturnType<typeof createAdmWebGpuPbrMaterial>;
+              try {
+                built = createAdmWebGpuPbrMaterial(admMaterial, source, materialMaps.systemMaps);
+              } catch (error) {
+                const modelName = instance.doc.nodes?.find((node) => node.mesh !== undefined)?.name ?? 'ADM model';
+                const shader = admMaterial.shader
+                  ? `${admMaterial.shader.id}@${admMaterial.shader.version}`
+                  : admMaterial.extensions?.ADM_material_system_v1?.family?.id ?? 'standard PBR';
+                const detail = error instanceof Error ? error.message : String(error);
+                throw new Error(`WebGPU aréna odmítla ${modelName}, materiál ${index} (${shader}): ${detail}`);
+              }
+              createdMaterials.push(built.material);
+              materials.set(source, built.material);
+              webgpuBindings.push({
+                instance,
+                index,
+                syncFromSource: () => syncAdmWebGpuPbrMaterial(built.material, source),
+                applyAnimation: built.applyAnimation,
+              });
+            }
+          }
+
+          let unsupportedShaderMaterial: string | null = null;
+          scene.traverseVisible((object) => {
+            if (!('isMesh' in object) || object.isMesh !== true) return;
+            const mesh = object as THREE.Mesh;
+            const sourceMaterials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+            if (sourceMaterials.some((material) =>
+              material instanceof THREE.ShaderMaterial && !materials.has(material))) {
+              unsupportedShaderMaterial = mesh.name || object.name || object.type;
+            }
+          });
+          if (unsupportedShaderMaterial) {
+            throw new Error(`WebGPU aréna nepodporuje vlastní GLSL shader na objektu „${unsupportedShaderMaterial}“.`);
+          }
+
+          nextRenderer = await createNativeWebGpuRenderer({ antialias: !isSoftwareGl });
+          if (disposed || sequence !== webgpuSequence) {
+            await nextRenderer.dispose();
+            for (const material of createdMaterials) material.dispose();
+            webgpuBindings.length = 0;
+            return;
+          }
+          nextRenderer.outputColorSpace = THREE.SRGBColorSpace;
+          nextRenderer.toneMapping = THREE.ACESFilmicToneMapping;
+          nextRenderer.toneMappingExposure = 1.08;
+          nextRenderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+          nextRenderer.setSize(container.clientWidth || width, container.clientHeight || height, false);
+          nextRenderer.domElement.style.position = 'absolute';
+          nextRenderer.domElement.style.inset = '0';
+          nextRenderer.domElement.style.width = '100%';
+          nextRenderer.domElement.style.height = '100%';
+          nextRenderer.domElement.style.zIndex = '1';
+          nextRenderer.domElement.style.pointerEvents = 'none';
+          stopObservingDeviceLoss = observeNativeWebGpuDeviceLoss(nextRenderer.backend, (message) => {
+            setWebgpuError(`WebGPU zařízení arény bylo ztraceno: ${message}`);
+            setWebgpuStatus(null);
+            setWebgpuEnabled(false);
+            void disableWebGpu().catch((error: unknown) => {
+              console.error('Failed to recover the ADM arena after WebGPU device loss.', error);
+            });
+          });
+
+          for (const object of scene.children) {
+            object.traverse((child) => {
+              if (!('isMesh' in child) || child.isMesh !== true) return;
+              const mesh = child as THREE.Mesh;
+              const replace = (material: THREE.Material) => materials.get(material) ?? material;
+              if (Array.isArray(mesh.material)) {
+                const source = mesh.material;
+                const next = source.map(replace);
+                if (next.some((material, index) => material !== source[index])) {
+                  webgpuReplacements.push({ mesh, material: source });
+                  mesh.material = next;
+                }
+              } else {
+                const source = mesh.material;
+                const next = replace(source);
+                if (next !== source) {
+                  webgpuReplacements.push({ mesh, material: source });
+                  mesh.material = next;
+                }
+              }
+            });
+          }
+
+          container.appendChild(nextRenderer.domElement);
+          webgpuNodeMaterials.push(...createdMaterials);
+          scene.environment = null;
+          webgpuStopObservingDeviceLoss = stopObservingDeviceLoss;
+          webgpuRenderer = nextRenderer;
+        } catch (error) {
+          stopObservingDeviceLoss();
+          for (const previous of webgpuReplacements.splice(0)) previous.mesh.material = previous.material;
+          webgpuBindings.length = 0;
+          scene.environment = envTex;
+          nextRenderer?.domElement.remove();
+          if (nextRenderer) await nextRenderer.dispose();
+          for (const material of createdMaterials) material.dispose();
+          throw error;
+        }
+      })();
+      try {
+        await webgpuEnablePromise;
+      } finally {
+        webgpuEnablePromise = null;
+      }
+    };
+
+    const rebuildWebGpu = async () => {
+      if (!webgpuRenderer) return;
+      await disableWebGpu();
+      if (webgpuEnabledRef.current && !disposed) await enableWebGpu();
+    };
+    const webgpuRuntime: ArenaWebGpuRuntime = {
+      enable: enableWebGpu,
+      disable: disableWebGpu,
+      rebuild: rebuildWebGpu,
+    };
 
     let fpsFirearmInst: ArenaAdmInstance | null = null;
     let boltShiftClip: PredecodedAnimClip | null = null;
@@ -1789,6 +2032,8 @@ export const AdmCombatArena: React.FC<AdmCombatArenaProps> = ({
           }));
         }
 
+        webgpuRuntimeRef.current = webgpuRuntime;
+        setWebgpuRuntimeRevision((revision) => revision + 1);
         setIsLoadingArena(false);
       } catch (err: any) {
         if (!disposed) {
@@ -1915,12 +2160,14 @@ export const AdmCombatArena: React.FC<AdmCombatArenaProps> = ({
       camera.aspect = nw / nh;
       camera.updateProjectionMatrix();
       renderer.setSize(nw, nh);
+      webgpuRenderer?.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+      webgpuRenderer?.setSize(nw, nh, false);
     });
     resizeObserver.observe(container);
 
     // Software-WebGL safe frame scheduler (`afterDraw` from threejs skill)
     const afterDraw = (cb: () => void) => {
-      if (!isSoftwareGl) {
+      if (!isSoftwareGl || webgpuRenderer) {
         rafId = requestAnimationFrame(cb);
         return;
       }
@@ -1953,6 +2200,7 @@ export const AdmCombatArena: React.FC<AdmCombatArenaProps> = ({
     const _meleeMidSegB = new THREE.Vector3();
 
     let prevTimeSec = performance.now() * 0.001;
+    const arenaStartTime = prevTimeSec;
 
     const tick = () => {
       if (disposed) return;
@@ -2720,7 +2968,31 @@ export const AdmCombatArena: React.FC<AdmCombatArenaProps> = ({
         }
       }
 
-      renderer.render(scene, camera);
+      if (webgpuRenderer) {
+        try {
+          for (const binding of webgpuBindings) {
+            binding.syncFromSource();
+            binding.applyAnimation(binding.instance.materialSystemOverrides.get(binding.index));
+          }
+          webgpuRenderer.render(scene, camera);
+        } catch (error) {
+          setWebgpuError(error instanceof Error ? error.message : String(error));
+          setWebgpuStatus(null);
+          setWebgpuEnabled(false);
+          void disableWebGpu().catch((disposeError: unknown) => {
+            console.error('Failed to recover the ADM arena after a WebGPU render error.', disposeError);
+          });
+          renderer.render(scene, camera);
+        }
+      } else {
+        prepareArenaWaterScene(waterScenePass, renderer, scene, camera, allDisposedAdmInstances, nowSec - arenaStartTime);
+        const notice = waterScenePass.reflectionNotice;
+        if (notice !== lastWaterReflectionNotice) {
+          lastWaterReflectionNotice = notice;
+          setWaterReflectionNotice(notice);
+        }
+        renderer.render(scene, camera);
+      }
       afterDraw(tick);
     };
 
@@ -2729,6 +3001,10 @@ export const AdmCombatArena: React.FC<AdmCombatArenaProps> = ({
     return () => {
       disposed = true;
       cancelAnimationFrame(rafId);
+      if (webgpuRuntimeRef.current === webgpuRuntime) webgpuRuntimeRef.current = null;
+      void disableWebGpu().catch((error: unknown) => {
+        console.error('Failed to dispose the ADM arena WebGPU renderer.', error);
+      });
       resizeObserver.disconnect();
       document.removeEventListener('pointerlockchange', onPointerLockChange);
       renderer.domElement.removeEventListener('mousedown', onMouseDown);
@@ -2783,6 +3059,7 @@ export const AdmCombatArena: React.FC<AdmCombatArenaProps> = ({
       envTex.dispose();
       disposableEnvGeos.forEach((g) => g.dispose());
       disposableEnvMats.forEach((m) => m.dispose());
+      waterScenePass.dispose();
       renderer.dispose();
     };
   }, [npcModelSource, activeStudioModel, activeStudioAnim, resetTriggerSeq]);
@@ -2804,14 +3081,22 @@ export const AdmCombatArena: React.FC<AdmCombatArenaProps> = ({
         </div>
       )}
 
-      {arenaError && (
-        <div className="absolute top-16 left-4 z-30 bg-[#111827] border border-red-500/50 rounded-xl px-4 py-3 text-xs font-mono text-red-300 max-w-md">
-          {arenaError}
+      {(arenaError || shaderError || webgpuError) && (
+        <div role="alert" className="absolute top-16 left-4 z-30 bg-[#111827] border border-red-500/50 rounded-xl px-4 py-3 text-xs font-mono text-red-300 max-w-md">
+          {arenaError && <p>{arenaError}</p>}
+          {shaderError && (
+            <>
+              <p>Shader v aréně nelze vykreslit. Zkontrolujte podporu WebGL a počet použitých textur.</p>
+              <pre className="mt-2 max-h-32 overflow-auto whitespace-pre-wrap break-all">{shaderError}</pre>
+            </>
+          )}
+          {webgpuError && <p>WebGPU náhled není aktivní; pokračuje WebGL: {webgpuError}</p>}
         </div>
       )}
-      {!arenaError && arenaWarnings.length > 0 && (
+      {!arenaError && !shaderError && !webgpuError
+        && (arenaWarnings.length > 0 || waterReflectionNotice || webgpuStatus) && (
         <div role="status" className="absolute top-16 left-4 z-30 bg-[#111827] border border-amber-500/50 rounded-xl px-4 py-3 text-xs font-mono text-amber-200 max-w-md">
-          Omezení náhledu: {arenaWarnings.join('; ')}.
+          Omezení náhledu: {[...arenaWarnings, waterReflectionNotice, webgpuStatus].filter(Boolean).join('; ')}.
         </div>
       )}
 
@@ -3173,6 +3458,24 @@ export const AdmCombatArena: React.FC<AdmCombatArenaProps> = ({
               >
                 <ImageIcon className="w-3.5 h-3.5" />
                 <span>Textury</span>
+              </button>
+
+              <button
+                type="button"
+                title="Nativní WebGPU náhled odmítne nepodporované materiály; při chybě zůstane aktivní WebGL."
+                aria-pressed={webgpuEnabled}
+                disabled={isLoadingArena || Boolean(arenaError)}
+                onClick={() => {
+                  setWebgpuError(null);
+                  setWebgpuEnabled((enabled) => !enabled);
+                }}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                  webgpuEnabled
+                    ? 'bg-sky-500/15 text-sky-300 border-sky-500/40'
+                    : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200'
+                }`}
+              >
+                {webgpuEnabled ? 'WebGPU ON' : 'WebGPU'}
               </button>
 
               <button

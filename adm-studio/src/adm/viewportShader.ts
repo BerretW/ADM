@@ -9,6 +9,7 @@ import {
   isV2ShaderVersion,
 } from './shaders';
 import { decodeGpuTextureLevel, DecodedTextureInfo, parseGpuTexture } from './textures';
+import { layeredExtendedUvSets } from './pbrMaterial';
 import {
   applyMaterialSystemAnimationOverrides,
   MaterialSystemAnimationOverride,
@@ -50,10 +51,27 @@ const UNSUPPORTED_PREVIEW_EXTENSIONS = new Set([
   TEXTURE_ROLE_FALLBACK_EXT,
 ]);
 const VALIDATED_EXTENSIONS = new Set<string>(SUPPORTED_EXTENSIONS);
+
+export function createAdmShaderErrorHandler(
+  report: (message: string) => void,
+): NonNullable<THREE.WebGLRenderer['debug']['onShaderError']> {
+  return (gl, program, vertexShader, fragmentShader) => {
+    const details = [
+      gl.getProgramInfoLog(program),
+      gl.getShaderInfoLog(vertexShader),
+      gl.getShaderInfoLog(fragmentShader),
+    ].filter(Boolean).join('\n');
+    console.error('THREE.WebGLProgram: Shader Error', details);
+    report(details || 'WebGL shader program linking failed.');
+  };
+}
+
 const RENDERED_LAYERED_SYSTEM_FEATURES = new Set([
   'adm.feature.vertex_masks',
   'adm.feature.height_blending',
   'adm.feature.parallax_mapping',
+  'adm.feature.uv_transform',
+  'adm.feature.detail_maps',
   'adm.feature.physical_surface_classification',
   'adm.feature.dirt',
   'adm.feature.weathering',
@@ -89,6 +107,11 @@ export function layeredPreviewLimitations(doc: AdmModelDocument | null | undefin
     typeof value === 'object' && value !== null && 'index' in value && typeof value.index === 'number';
   const result = { atlas: false, legacyTextures: false };
   for (const material of doc?.materials ?? []) {
+    const family = material.extensions?.ADM_material_system_v1?.family;
+    if (family?.id === 'adm.family.layered_surface') {
+      result.atlas ||= (family.layers ?? []).some((layer) =>
+        Object.values(layer.parameters ?? {}).some(isTexture));
+    }
     const shader = material.shader;
     const key = shader ? `${shader.id}@${shader.version}` : '';
     const kind = OFFICIAL_SHADERS_MAP.get(key)?.kind;
@@ -536,6 +559,9 @@ export interface AdmMaterialShaderUniforms {
   uLayerNormalUvChannel: { value: THREE.Vector4 };
   uLayerRoughUvChannel: { value: THREE.Vector4 };
   uLayerMetalUvChannel: { value: THREE.Vector4 };
+  uLayerHeightUvChannel: { value: THREE.Vector4 };
+  uLayerAoUvChannel: { value: THREE.Vector4 };
+  uLayerEmissiveUvChannel: { value: THREE.Vector4 };
   uLayerNormalWrap: { value: THREE.Vector4 };
   uLayerRoughWrap: { value: THREE.Vector4 };
   uLayerMetalWrap: { value: THREE.Vector4 };
@@ -673,6 +699,9 @@ export function createAdmMaterialShaderUniforms(): AdmMaterialShaderUniforms {
     uLayerNormalUvChannel: { value: new THREE.Vector4(0, 0, 0, 0) },
     uLayerRoughUvChannel: { value: new THREE.Vector4(0, 0, 0, 0) },
     uLayerMetalUvChannel: { value: new THREE.Vector4(0, 0, 0, 0) },
+    uLayerHeightUvChannel: { value: new THREE.Vector4(0, 0, 0, 0) },
+    uLayerAoUvChannel: { value: new THREE.Vector4(0, 0, 0, 0) },
+    uLayerEmissiveUvChannel: { value: new THREE.Vector4(0, 0, 0, 0) },
     uLayerNormalWrap: { value: new THREE.Vector4(0, 0, 0, 0) },
     uLayerRoughWrap: { value: new THREE.Vector4(0, 0, 0, 0) },
     uLayerMetalWrap: { value: new THREE.Vector4(0, 0, 0, 0) },
@@ -1336,12 +1365,13 @@ export function attachAdmShaderToMaterial(
     ? OFFICIAL_SHADERS_MAP.get(`${admMat.shader.id}@${admMat.shader.version}`)?.kind
     : undefined;
   const hasFiberLobe = profileKind === 'FUR' || profileKind === 'FABRIC';
+  const layerUvSets = layeredExtendedUvSets(admMat);
   const prevCompile = mat.onBeforeCompile;
   const prevCacheKey = typeof mat.customProgramCacheKey === 'function'
     ? mat.customProgramCacheKey.bind(mat)
     : null;
   mat.customProgramCacheKey = () =>
-    `adm_pbr_shader_v2_2_${hasFiberLobe ? 'fiber' : 'base'}_${prevCacheKey ? prevCacheKey() : ''}`;
+    `adm_pbr_shader_v2_2_${hasFiberLobe ? 'fiber' : 'base'}_${layerUvSets.join('_')}_${prevCacheKey ? prevCacheKey() : ''}`;
   mat.onBeforeCompile = (shader, renderer) => {
     if (prevCompile) prevCompile(shader, renderer);
     Object.assign(shader.uniforms, {
@@ -1351,6 +1381,8 @@ export function attachAdmShaderToMaterial(
       uShaderVersion: uniforms.uShaderVersion,
       uLayerCount: uniforms.uLayerCount,
       uMaterialSystemEnabled: uniforms.uMaterialSystemEnabled,
+      uAdmLayerFeatureUvTransform: mat.userData.admMaterialSystemUniforms?.uAdmFeatureUvTransform
+        ?? { value: new THREE.Matrix3() },
       uSystemWeightSources: uniforms.uSystemWeightSources,
       uSystemWeightPolicy: uniforms.uSystemWeightPolicy,
       uVertexPreviewMode: uniforms.uVertexPreviewMode,
@@ -1369,6 +1401,9 @@ export function attachAdmShaderToMaterial(
       uLayerNormalUvChannel: uniforms.uLayerNormalUvChannel,
       uLayerRoughUvChannel: uniforms.uLayerRoughUvChannel,
       uLayerMetalUvChannel: uniforms.uLayerMetalUvChannel,
+      uLayerHeightUvChannel: uniforms.uLayerHeightUvChannel,
+      uLayerAoUvChannel: uniforms.uLayerAoUvChannel,
+      uLayerEmissiveUvChannel: uniforms.uLayerEmissiveUvChannel,
       uLayerNormalWrap: uniforms.uLayerNormalWrap,
       uLayerRoughWrap: uniforms.uLayerRoughWrap,
       uLayerMetalWrap: uniforms.uLayerMetalWrap,
@@ -1438,8 +1473,17 @@ export function attachAdmShaderToMaterial(
 attribute vec4 aAdmColor0;
 attribute vec4 aAdmColor1;
 #endif
+#ifndef ADM_MS_MISSING_COLOR_VERTEX
+#define ADM_MS_MISSING_COLOR_VERTEX
+attribute vec4 aAdmMsMissingColors;
+varying vec4 vAdmMsMissingColors;
+#endif
 attribute vec2 aAdmUv0;
 attribute vec2 aAdmUv1;
+${layerUvSets.map((uv) => `#ifndef ADM_UV_SET_${uv}_VERTEX
+#define ADM_UV_SET_${uv}_VERTEX
+attribute vec2 aAdmUvSet${uv}; varying vec2 vAdmUvSet${uv};
+#endif`).join('\n')}
 ${hasFiberLobe ? 'attribute vec4 aAdmFiberTangent;' : ''}
 attribute vec3 aAdmCurvature;
 varying vec4 vAdmColor0;
@@ -1459,8 +1503,10 @@ varying vec3 vAdmCurvature;`
       `#include <begin_vertex>
 vAdmColor0 = aAdmColor0;
 vAdmColor1 = aAdmColor1;
+vAdmMsMissingColors = aAdmMsMissingColors;
 vAdmUv0 = aAdmUv0;
 vAdmUv1 = aAdmUv1;
+${layerUvSets.map((uv) => `vAdmUvSet${uv} = aAdmUvSet${uv};`).join('\n')}
 ${hasFiberLobe ? `  #ifdef USE_TANGENT
 vAdmFiberTangent = vTangent;
   #else
@@ -1483,8 +1529,16 @@ vAdmCurvature = aAdmCurvature;`
       `#include <common>
 varying vec4 vAdmColor0;
 varying vec4 vAdmColor1;
+#ifndef ADM_MS_MISSING_COLOR_FRAGMENT
+#define ADM_MS_MISSING_COLOR_FRAGMENT
+varying vec4 vAdmMsMissingColors;
+#endif
 varying vec2 vAdmUv0;
 varying vec2 vAdmUv1;
+${layerUvSets.map((uv) => `#ifndef ADM_UV_SET_${uv}_FRAGMENT
+#define ADM_UV_SET_${uv}_FRAGMENT
+varying vec2 vAdmUvSet${uv};
+#endif`).join('\n')}
 ${hasFiberLobe ? 'varying vec3 vAdmFiberTangent;' : ''}
 varying vec3 vAdmObjPos;
 varying vec3 vAdmObjNormal;
@@ -1498,6 +1552,7 @@ uniform int uShaderKind;
 uniform int uShaderVersion;
 uniform int uLayerCount;
 uniform float uMaterialSystemEnabled;
+uniform mat3 uAdmLayerFeatureUvTransform;
 uniform vec4 uSystemWeightSources;
 uniform vec2 uSystemWeightPolicy;
 uniform int uVertexPreviewMode;
@@ -1518,6 +1573,9 @@ uniform vec4 uLayerUvChannel;
 uniform vec4 uLayerNormalUvChannel;
 uniform vec4 uLayerRoughUvChannel;
 uniform vec4 uLayerMetalUvChannel;
+uniform vec4 uLayerHeightUvChannel;
+uniform vec4 uLayerAoUvChannel;
+uniform vec4 uLayerEmissiveUvChannel;
 uniform vec4 uLayerNormalWrap;
 uniform vec4 uLayerRoughWrap;
 uniform vec4 uLayerMetalWrap;
@@ -1589,6 +1647,28 @@ uniform vec4 uWearHarnessIntensities;
 uniform vec4 uWearHarnessEdgeParams;
 uniform vec4 uWearHarnessDirtParams;
 uniform vec4 uBaseNormalInfo;
+
+vec2 admLayerUv(float channel) {
+ ${layerUvSets.map((uv) => `if (abs(channel - ${uv}.0) < 0.5) return vAdmUvSet${uv};`).join('\n  ')}
+ return channel > 0.5 ? vAdmUv1 : vAdmUv0;
+}
+
+vec2 admLayerSystemUv(vec2 coordinates) {
+  return uMaterialSystemEnabled > 0.5
+    ? (uAdmLayerFeatureUvTransform * vec3(coordinates, 1.0)).xy : coordinates;
+}
+
+vec2 admTransferLayerOffset(vec2 sourceUv, vec2 targetUv, vec2 sourceOffset) {
+  vec2 sx = dFdx(sourceUv);
+  vec2 sy = dFdy(sourceUv);
+  float det = sx.x * sy.y - sx.y * sy.x;
+  if (abs(det) < 1e-12) return vec2(0.0);
+  vec2 screenOffset = vec2(
+    (sourceOffset.x * sy.y - sourceOffset.y * sy.x) / det,
+    (sx.x * sourceOffset.y - sx.y * sourceOffset.x) / det
+  );
+  return dFdx(targetUv) * screenOffset.x + dFdy(targetUv) * screenOffset.y;
+}
 
 float admHash31(vec3 p) {
   p = fract(p * vec3(0.1031, 0.1030, 0.0973));
@@ -1667,6 +1747,8 @@ vec4 admNormalizeWeights4(vec4 rawW) {
 float admSystemVertexWeight(float source) {
   int sourceIndex = int(floor(source + 0.5));
   if (sourceIndex < 0 || sourceIndex > 7) return 0.0;
+  if ((sourceIndex < 4 ? vAdmMsMissingColors.x : vAdmMsMissingColors.y) > 0.5) return 0.0;
+  if (sourceIndex == 4 && vAdmMsMissingColors.z > 0.5) return vAdmMsMissingColors.w;
   vec4 values = (sourceIndex < 4) ? vAdmColor0 : vAdmColor1;
   int channel = (sourceIndex < 4) ? sourceIndex : sourceIndex - 4;
   if (channel == 0) return values.r;
@@ -1985,7 +2067,7 @@ vec3 admGetLayerEmissive(int idx) {
             }
           } else if (uShaderKind == 2) {
             // TERRAIN_4 (@1.0.0, @1.1.0, @2.0.0, @2.1.0), TWO_LAYER (@1.0.0, @1.1.0), or LAYERED (@2.0.0, @2.1.0)
-            vec2 maskUv = (uBlendMaskUvChannel > 0.5) ? vAdmUv1 : vAdmUv0;
+            vec2 maskUv = admLayerSystemUv((uBlendMaskUvChannel > 0.5) ? vAdmUv1 : vAdmUv0);
             vec4 w = vec4(1.0, 0.0, 0.0, 0.0);
             int ctrlMode = int(floor(uTerrainControlParams0.x + 0.5));
             if (uLayerCount == 2 && uMaterialSystemEnabled < 0.5) {
@@ -2010,7 +2092,9 @@ vec3 admGetLayerEmissive(int idx) {
                 // VERTEX_ONLY (or texture disabled)
                 w = vWeights;
               } else {
-                vec2 baseCtrlUv = (uTerrainControlOffsetUv.w > 0.5) ? vAdmUv1 : vAdmUv0;
+                vec2 baseCtrlUv = admLayerSystemUv(uMaterialSystemEnabled > 0.5
+                  ? admLayerUv(uTerrainControlOffsetUv.w)
+                  : ((uTerrainControlOffsetUv.w > 0.5) ? vAdmUv1 : vAdmUv0));
                 vec2 ctrlUv = (uTerrainControlParams0.y > 0.5)
                   ? vec2(
                       (vAdmWorldPos.x - uTerrainControlTransform.x) * uTerrainControlTransform.z + uTerrainControlOffsetUv.x,
@@ -2088,24 +2172,36 @@ vec3 admGetLayerEmissive(int idx) {
 
             // Tangent-space view direction for Parallax / POM evaluation
             vec3 admViewDirEye = normalize(vViewPosition);
-            vec2 layerUvs0 = ((uLayerUvChannel.x > 0.5) ? vAdmUv1 : vAdmUv0) * vec2(uLayerUvScale.x, uLayerUvScaleV.x);
-            vec2 layerUvs1 = ((uLayerUvChannel.y > 0.5) ? vAdmUv1 : vAdmUv0) * vec2(uLayerUvScale.y, uLayerUvScaleV.y);
-            vec2 layerUvs2 = ((uLayerUvChannel.z > 0.5) ? vAdmUv1 : vAdmUv0) * vec2(uLayerUvScale.z, uLayerUvScaleV.z);
-            vec2 layerUvs3 = ((uLayerUvChannel.w > 0.5) ? vAdmUv1 : vAdmUv0) * vec2(uLayerUvScale.w, uLayerUvScaleV.w);
+            vec2 layerUvs0 = admLayerSystemUv(admLayerUv(uLayerUvChannel.x)) * vec2(uLayerUvScale.x, uLayerUvScaleV.x);
+            vec2 layerUvs1 = admLayerSystemUv(admLayerUv(uLayerUvChannel.y)) * vec2(uLayerUvScale.y, uLayerUvScaleV.y);
+            vec2 layerUvs2 = admLayerSystemUv(admLayerUv(uLayerUvChannel.z)) * vec2(uLayerUvScale.z, uLayerUvScaleV.z);
+            vec2 layerUvs3 = admLayerSystemUv(admLayerUv(uLayerUvChannel.w)) * vec2(uLayerUvScale.w, uLayerUvScaleV.w);
+            vec2 heightBase0 = admLayerSystemUv(admLayerUv(uLayerHeightUvChannel.x)) * vec2(uLayerUvScale.x, uLayerUvScaleV.x);
+            vec2 heightBase1 = admLayerSystemUv(admLayerUv(uLayerHeightUvChannel.y)) * vec2(uLayerUvScale.y, uLayerUvScaleV.y);
+            vec2 heightBase2 = admLayerSystemUv(admLayerUv(uLayerHeightUvChannel.z)) * vec2(uLayerUvScale.z, uLayerUvScaleV.z);
+            vec2 heightBase3 = admLayerSystemUv(admLayerUv(uLayerHeightUvChannel.w)) * vec2(uLayerUvScale.w, uLayerUvScaleV.w);
+            vec2 heightUv0 = heightBase0;
+            vec2 heightUv1 = heightBase1;
+            vec2 heightUv2 = heightBase2;
+            vec2 heightUv3 = heightBase3;
             vec3 parallaxNormal = normalize(nonPerturbedNormal);
-            vec3 layerView0 = admLayerViewTan(admViewDirEye, admMacroTangentFrame(-vViewPosition, parallaxNormal, layerUvs0));
-            vec3 layerView1 = admLayerViewTan(admViewDirEye, admMacroTangentFrame(-vViewPosition, parallaxNormal, layerUvs1));
-            vec3 layerView2 = admLayerViewTan(admViewDirEye, admMacroTangentFrame(-vViewPosition, parallaxNormal, layerUvs2));
-            vec3 layerView3 = admLayerViewTan(admViewDirEye, admMacroTangentFrame(-vViewPosition, parallaxNormal, layerUvs3));
+            vec3 layerView0 = admLayerViewTan(admViewDirEye, admMacroTangentFrame(-vViewPosition, parallaxNormal, heightBase0));
+            vec3 layerView1 = admLayerViewTan(admViewDirEye, admMacroTangentFrame(-vViewPosition, parallaxNormal, heightBase1));
+            vec3 layerView2 = admLayerViewTan(admViewDirEye, admMacroTangentFrame(-vViewPosition, parallaxNormal, heightBase2));
+            vec3 layerView3 = admLayerViewTan(admViewDirEye, admMacroTangentFrame(-vViewPosition, parallaxNormal, heightBase3));
 
-            bool frame0Valid = admHasParallaxUvFrame(layerUvs0);
-            bool frame1Valid = admHasParallaxUvFrame(layerUvs1);
-            bool frame2Valid = admHasParallaxUvFrame(layerUvs2);
-            bool frame3Valid = admHasParallaxUvFrame(layerUvs3);
-            if (uLayerHasHeight.x > 0.5 && frame0Valid) layerUvs0 = admEvaluateLayerParallaxUv(0, layerUvs0, layerView0, uLayerParallaxScale.x);
-            if (uLayerHasHeight.y > 0.5 && frame1Valid) layerUvs1 = admEvaluateLayerParallaxUv(1, layerUvs1, layerView1, uLayerParallaxScale.y);
-            if (uLayerHasHeight.z > 0.5 && frame2Valid && uLayerCount > 2) layerUvs2 = admEvaluateLayerParallaxUv(2, layerUvs2, layerView2, uLayerParallaxScale.z);
-            if (uLayerHasHeight.w > 0.5 && frame3Valid && uLayerCount > 2) layerUvs3 = admEvaluateLayerParallaxUv(3, layerUvs3, layerView3, uLayerParallaxScale.w);
+            bool frame0Valid = admHasParallaxUvFrame(heightBase0);
+            bool frame1Valid = admHasParallaxUvFrame(heightBase1);
+            bool frame2Valid = admHasParallaxUvFrame(heightBase2);
+            bool frame3Valid = admHasParallaxUvFrame(heightBase3);
+            if (uLayerHasHeight.x > 0.5 && frame0Valid) heightUv0 = admEvaluateLayerParallaxUv(0, heightBase0, layerView0, uLayerParallaxScale.x);
+            if (uLayerHasHeight.y > 0.5 && frame1Valid) heightUv1 = admEvaluateLayerParallaxUv(1, heightBase1, layerView1, uLayerParallaxScale.y);
+            if (uLayerHasHeight.z > 0.5 && frame2Valid && uLayerCount > 2) heightUv2 = admEvaluateLayerParallaxUv(2, heightBase2, layerView2, uLayerParallaxScale.z);
+            if (uLayerHasHeight.w > 0.5 && frame3Valid && uLayerCount > 2) heightUv3 = admEvaluateLayerParallaxUv(3, heightBase3, layerView3, uLayerParallaxScale.w);
+            layerUvs0 += admTransferLayerOffset(heightBase0, layerUvs0, heightUv0 - heightBase0);
+            layerUvs1 += admTransferLayerOffset(heightBase1, layerUvs1, heightUv1 - heightBase1);
+            layerUvs2 += admTransferLayerOffset(heightBase2, layerUvs2, heightUv2 - heightBase2);
+            layerUvs3 += admTransferLayerOffset(heightBase3, layerUvs3, heightUv3 - heightBase3);
 
             // Height-based layer blending (ADM-SHADER-LAYERED-HEIGHT-1: height_blend_weights)
             float hbStrength = clamp(uHeightBlendParams.z, 0.0, 1.0);
@@ -2117,10 +2213,10 @@ vec3 admGetLayerEmissive(int idx) {
               if (uLayerCount > 2 && w.w > 1e-5) activeCount++;
 
               if (activeCount > 1) {
-                float h0 = (uLayerHasHeight.x > 0.5) ? admSampleHAOE(0, layerUvs0).r : 0.5;
-                float h1 = (uLayerHasHeight.y > 0.5) ? admSampleHAOE(1, layerUvs1).r : 0.5;
-                float h2 = (uLayerHasHeight.z > 0.5) ? admSampleHAOE(2, layerUvs2).r : 0.5;
-                float h3 = (uLayerHasHeight.w > 0.5) ? admSampleHAOE(3, layerUvs3).r : 0.5;
+                float h0 = (uLayerHasHeight.x > 0.5) ? admSampleHAOE(0, heightUv0).r : 0.5;
+                float h1 = (uLayerHasHeight.y > 0.5) ? admSampleHAOE(1, heightUv1).r : 0.5;
+                float h2 = (uLayerHasHeight.z > 0.5) ? admSampleHAOE(2, heightUv2).r : 0.5;
+                float h3 = (uLayerHasHeight.w > 0.5) ? admSampleHAOE(3, heightUv3).r : 0.5;
 
                 float highest = -1.0;
                 if (w.x > 1e-5) highest = max(highest, h0);
@@ -2161,13 +2257,13 @@ vec3 admGetLayerEmissive(int idx) {
             mat3 layerFrame3 = mat3(1.0);
             vec3 geomNormal = normalize(nonPerturbedNormal);
             mat3 microFrame0 = admMacroTangentFrame(-vViewPosition, geomNormal,
-              (uLayerNormalUvChannel.x > 0.5 ? vAdmUv1 : vAdmUv0) * vec2(uLayerUvScale.x, uLayerUvScaleV.x));
+              admLayerSystemUv(admLayerUv(uLayerNormalUvChannel.x)) * vec2(uLayerUvScale.x, uLayerUvScaleV.x));
             mat3 microFrame1 = admMacroTangentFrame(-vViewPosition, geomNormal,
-              (uLayerNormalUvChannel.y > 0.5 ? vAdmUv1 : vAdmUv0) * vec2(uLayerUvScale.y, uLayerUvScaleV.y));
+              admLayerSystemUv(admLayerUv(uLayerNormalUvChannel.y)) * vec2(uLayerUvScale.y, uLayerUvScaleV.y));
             mat3 microFrame2 = admMacroTangentFrame(-vViewPosition, geomNormal,
-              (uLayerNormalUvChannel.z > 0.5 ? vAdmUv1 : vAdmUv0) * vec2(uLayerUvScale.z, uLayerUvScaleV.z));
+              admLayerSystemUv(admLayerUv(uLayerNormalUvChannel.z)) * vec2(uLayerUvScale.z, uLayerUvScaleV.z));
             mat3 microFrame3 = admMacroTangentFrame(-vViewPosition, geomNormal,
-              (uLayerNormalUvChannel.w > 0.5 ? vAdmUv1 : vAdmUv0) * vec2(uLayerUvScale.w, uLayerUvScaleV.w));
+              admLayerSystemUv(admLayerUv(uLayerNormalUvChannel.w)) * vec2(uLayerUvScale.w, uLayerUvScaleV.w));
             if (hasMacroNorm) {
               vec3 faceNormal = cross(dFdx(-vViewPosition), dFdy(-vViewPosition));
               if (length(faceNormal) > 1e-12) {
@@ -2183,13 +2279,13 @@ vec3 admGetLayerEmissive(int idx) {
               macroFrame = admMacroTangentFrame(-vViewPosition, geomNormal, macroNrmUv);
               // Derivatives inside the layer loop can yield an incorrect tangent frame.
               layerFrame0 = admMacroTangentFrame(-vViewPosition, geomNormal,
-                (uLayerNormalUvChannel.x > 0.5 ? vAdmUv1 : vAdmUv0) * vec2(uLayerUvScale.x, uLayerUvScaleV.x));
+                admLayerSystemUv(admLayerUv(uLayerNormalUvChannel.x)) * vec2(uLayerUvScale.x, uLayerUvScaleV.x));
               layerFrame1 = admMacroTangentFrame(-vViewPosition, geomNormal,
-                (uLayerNormalUvChannel.y > 0.5 ? vAdmUv1 : vAdmUv0) * vec2(uLayerUvScale.y, uLayerUvScaleV.y));
+                admLayerSystemUv(admLayerUv(uLayerNormalUvChannel.y)) * vec2(uLayerUvScale.y, uLayerUvScaleV.y));
               layerFrame2 = admMacroTangentFrame(-vViewPosition, geomNormal,
-                (uLayerNormalUvChannel.z > 0.5 ? vAdmUv1 : vAdmUv0) * vec2(uLayerUvScale.z, uLayerUvScaleV.z));
+                admLayerSystemUv(admLayerUv(uLayerNormalUvChannel.z)) * vec2(uLayerUvScale.z, uLayerUvScaleV.z));
               layerFrame3 = admMacroTangentFrame(-vViewPosition, geomNormal,
-                (uLayerNormalUvChannel.w > 0.5 ? vAdmUv1 : vAdmUv0) * vec2(uLayerUvScale.w, uLayerUvScaleV.w));
+                admLayerSystemUv(admLayerUv(uLayerNormalUvChannel.w)) * vec2(uLayerUvScale.w, uLayerUvScaleV.w));
             }
 
             for (int li = 0; li < 4; li++) {
@@ -2200,6 +2296,8 @@ vec3 admGetLayerEmissive(int idx) {
               float mFac = (li == 0) ? uLayerMetallic.x : (li == 1) ? uLayerMetallic.y : (li == 2) ? uLayerMetallic.z : uLayerMetallic.w;
 
               vec2 lUv = (li == 0) ? layerUvs0 : (li == 1) ? layerUvs1 : (li == 2) ? layerUvs2 : layerUvs3;
+              vec2 heightBase = (li == 0) ? heightBase0 : (li == 1) ? heightBase1 : (li == 2) ? heightBase2 : heightBase3;
+              vec2 heightUv = (li == 0) ? heightUv0 : (li == 1) ? heightUv1 : (li == 2) ? heightUv2 : heightUv3;
               vec4 lCol = admGetLayerColor(li);
               if (hasTx > 0.5 && uShowTextures > 0.5) {
                 vec4 tSample = admSampleAlbedo(li, lUv);
@@ -2207,6 +2305,8 @@ vec3 admGetLayerEmissive(int idx) {
                 lCol.a *= tSample.a;
               }
               vec4 nrmSample = (uShowTextures > 0.5) ? admSampleNRM(li, lUv) : vec4(0.5, 0.5, 1.0, 1.0);
+              vec2 aoUv = lUv;
+              vec2 emissiveUv = lUv;
               if (uShowTextures > 0.5) {
                 vec2 uvScale = vec2(
                   (li == 0) ? uLayerUvScale.x : (li == 1) ? uLayerUvScale.y
@@ -2222,29 +2322,52 @@ vec3 admGetLayerEmissive(int idx) {
                                    : (li == 2) ? uLayerRoughUvChannel.z : uLayerRoughUvChannel.w;
                 float metalChannel = (li == 0) ? uLayerMetalUvChannel.x : (li == 1) ? uLayerMetalUvChannel.y
                                    : (li == 2) ? uLayerMetalUvChannel.z : uLayerMetalUvChannel.w;
+                float aoChannel = (li == 0) ? uLayerAoUvChannel.x : (li == 1) ? uLayerAoUvChannel.y
+                                : (li == 2) ? uLayerAoUvChannel.z : uLayerAoUvChannel.w;
+                float emissiveChannel = (li == 0) ? uLayerEmissiveUvChannel.x : (li == 1) ? uLayerEmissiveUvChannel.y
+                                      : (li == 2) ? uLayerEmissiveUvChannel.z : uLayerEmissiveUvChannel.w;
                 float normalWrap = (li == 0) ? uLayerNormalWrap.x : (li == 1) ? uLayerNormalWrap.y
                                  : (li == 2) ? uLayerNormalWrap.z : uLayerNormalWrap.w;
                 float roughWrap = (li == 0) ? uLayerRoughWrap.x : (li == 1) ? uLayerRoughWrap.y
                                 : (li == 2) ? uLayerRoughWrap.z : uLayerRoughWrap.w;
                 float metalWrap = (li == 0) ? uLayerMetalWrap.x : (li == 1) ? uLayerMetalWrap.y
                                 : (li == 2) ? uLayerMetalWrap.z : uLayerMetalWrap.w;
-                vec2 baseUv = (baseChannel > 0.5 ? vAdmUv1 : vAdmUv0) * uvScale;
+                vec2 baseUv = admLayerSystemUv(admLayerUv(baseChannel)) * uvScale;
                 vec2 offset = lUv - baseUv;
-                vec2 normalUv = (normalChannel > 0.5 ? vAdmUv1 : vAdmUv0) * uvScale + offset;
-                vec2 roughUv = (roughChannel > 0.5 ? vAdmUv1 : vAdmUv0) * uvScale + offset;
-                vec2 metalUv = (metalChannel > 0.5 ? vAdmUv1 : vAdmUv0) * uvScale + offset;
+                vec2 normalUv = admLayerSystemUv(admLayerUv(normalChannel)) * uvScale;
+                vec2 roughUv = admLayerSystemUv(admLayerUv(roughChannel)) * uvScale;
+                vec2 metalUv = admLayerSystemUv(admLayerUv(metalChannel)) * uvScale;
+                aoUv = admLayerSystemUv(admLayerUv(aoChannel)) * uvScale;
+                emissiveUv = admLayerSystemUv(admLayerUv(emissiveChannel)) * uvScale;
+                if (uMaterialSystemEnabled > 0.5) {
+                  vec2 heightOffset = heightUv - heightBase;
+                  normalUv += admTransferLayerOffset(heightBase, normalUv, heightOffset);
+                  roughUv += admTransferLayerOffset(heightBase, roughUv, heightOffset);
+                  metalUv += admTransferLayerOffset(heightBase, metalUv, heightOffset);
+                  aoUv += admTransferLayerOffset(heightBase, aoUv, heightOffset);
+                  emissiveUv += admTransferLayerOffset(heightBase, emissiveUv, heightOffset);
+                } else {
+                  normalUv += offset;
+                  roughUv += offset;
+                  metalUv += offset;
+                  aoUv = lUv;
+                  emissiveUv = lUv;
+                }
                 nrmSample.rg = admSampleNRMWrapped(li, normalUv, normalWrap).rg;
                 nrmSample.b = admSampleNRMWrapped(li, roughUv, roughWrap).b;
                 nrmSample.a = admSampleNRMWrapped(li, metalUv, metalWrap).a;
               }
-              vec4 haoeSample = (uShowTextures > 0.5) ? admSampleHAOE(li, lUv) : vec4(0.5, 1.0, 1.0, 1.0);
+              vec4 haoeSample = (uShowTextures > 0.5) ? admSampleHAOE(li, heightUv) : vec4(0.5, 1.0, 1.0, 1.0);
               if (uShowTextures > 0.5) {
-                haoeSample.g = admSampleHAOERole(li, lUv, uLayerAoWrap).g;
+                haoeSample.g = admSampleHAOERole(li, aoUv, uLayerAoWrap).g;
               }
               float lRough = clamp(rFac * nrmSample.b, 0.0, 1.0);
               float lMetal = clamp(mFac * nrmSample.a, 0.0, 1.0);
               float lAo = clamp(haoeSample.g, 0.0, 1.0);
               vec3 lEmisTex = (uShowTextures > 0.5) ? admSampleEmissive(li, lUv) : vec3(1.0);
+              if (uMaterialSystemEnabled > 0.5 && uShowTextures > 0.5) {
+                lEmisTex = admSampleEmissive(li, emissiveUv);
+              }
               float layerNormalStrength = (li == 0) ? uLayerNormalStrength.x
                 : (li == 1) ? uLayerNormalStrength.y
                 : (li == 2) ? uLayerNormalStrength.z : uLayerNormalStrength.w;
@@ -3117,6 +3240,9 @@ export function updateAdmMaterialShaderUniforms(params: {
     u.uLayerNormalUvChannel.value.setComponent(slotIdx, normRef?.texCoord === 1 ? 1.0 : 0.0);
     u.uLayerRoughUvChannel.value.setComponent(slotIdx, roughRef?.texCoord === 1 ? 1.0 : 0.0);
     u.uLayerMetalUvChannel.value.setComponent(slotIdx, metalRef?.texCoord === 1 ? 1.0 : 0.0);
+    u.uLayerHeightUvChannel.value.setComponent(slotIdx, uvCoord === 1 ? 1.0 : 0.0);
+    u.uLayerAoUvChannel.value.setComponent(slotIdx, uvCoord === 1 ? 1.0 : 0.0);
+    u.uLayerEmissiveUvChannel.value.setComponent(slotIdx, uvCoord === 1 ? 1.0 : 0.0);
     u.uLayerNormalWrap.value.setComponent(slotIdx, wrapCode(normRes?.sampler));
     u.uLayerRoughWrap.value.setComponent(slotIdx, wrapCode(roughRes?.sampler));
     u.uLayerMetalWrap.value.setComponent(slotIdx, wrapCode(metalRes?.sampler));
@@ -3166,6 +3292,9 @@ export function updateAdmMaterialShaderUniforms(params: {
   u.uLayerNormalUvChannel.value.set(0, 0, 0, 0);
   u.uLayerRoughUvChannel.value.set(0, 0, 0, 0);
   u.uLayerMetalUvChannel.value.set(0, 0, 0, 0);
+  u.uLayerHeightUvChannel.value.set(0, 0, 0, 0);
+  u.uLayerAoUvChannel.value.set(0, 0, 0, 0);
+  u.uLayerEmissiveUvChannel.value.set(0, 0, 0, 0);
   u.uLayerNormalWrap.value.set(0, 0, 0, 0);
   u.uLayerRoughWrap.value.set(0, 0, 0, 0);
   u.uLayerMetalWrap.value.set(0, 0, 0, 0);
@@ -3202,6 +3331,9 @@ export function updateAdmMaterialShaderUniforms(params: {
     const channelIndexByName: Record<string, number> = { R: 0, G: 1, B: 2, A: 3 };
     const weightSources = [-1, -1, -1, -1];
     for (const binding of materialSystem.vertexBindings) {
+      if (binding.semantic === 'TINT' && materialSystem.features.some((feature) => feature.id === 'adm.feature.tint_palette')) {
+        continue;
+      }
       if (binding.semantic !== 'LAYER_WEIGHT' || !binding.layerId) {
         warnMaterialSystem(
           `binding:${binding.semantic}`,
@@ -3238,7 +3370,7 @@ export function updateAdmMaterialShaderUniforms(params: {
       VERTEX_MODULATE: 6,
     };
     const modeCode = modeCodes[String(weightMode)] ?? 1;
-    const weightTexture = isTextureRef(weightParameters.weight_texture)
+    const weightTexture = modeCode > 1 && isTextureRef(weightParameters.weight_texture)
       ? weightParameters.weight_texture
       : null;
     const strength = typeof weightParameters.strength === 'number'
@@ -3256,15 +3388,8 @@ export function updateAdmMaterialShaderUniforms(params: {
     );
     u.uTerrainControlTransform.value.set(0, 0, 1, 1);
     u.uTerrainControlChOrder.value.set(0, 1, 2, 3);
-    const textureUvAvailable = !weightTexture || weightTexture.texCoord === undefined
-      || weightTexture.texCoord <= 1;
-    setBlendMask(textureUvAvailable ? weightTexture : null, true);
-    if (!textureUvAvailable) {
-      warnMaterialSystem(
-        'weight_texture_uv',
-        'ADM Studio: material-system weight texture uses a UV set beyond TEXCOORD_1; using vertex weights.'
-      );
-    } else if (modeCode > 1 && !weightTexture) {
+    setBlendMask(weightTexture, true);
+    if (modeCode > 1 && !weightTexture) {
       warnMaterialSystem(
         'missing_weight_texture',
         'ADM Studio: material-system texture-weight mode has no weight texture; using vertex weights.'
@@ -3273,8 +3398,8 @@ export function updateAdmMaterialShaderUniforms(params: {
     u.uTerrainControlOffsetUv.value.set(
       0,
       0,
-      weightTexture && textureUvAvailable ? u.uHasBlendMask.value : 0,
-      weightTexture?.texCoord === 1 ? 1 : 0
+      weightTexture ? u.uHasBlendMask.value : 0,
+      weightTexture?.texCoord ?? 0
     );
     u.uSystemWeightPolicy.value.set(
       weightParameters.normalization === 'CLAMP' ? 1 : 0,
@@ -3373,7 +3498,13 @@ export function updateAdmMaterialShaderUniforms(params: {
         baseColorTexture, normalTexture, roughnessTexture, metallicTexture,
         emissiveTexture, occlusionTexture, heightTexture,
       ].find((ref) => ref != null);
-      u.uLayerUvChannel.value.setComponent(slot, firstTexture?.texCoord === 1 ? 1 : 0);
+      u.uLayerUvChannel.value.setComponent(slot, firstTexture?.texCoord ?? 0);
+      u.uLayerNormalUvChannel.value.setComponent(slot, normalTexture?.texCoord ?? 0);
+      u.uLayerRoughUvChannel.value.setComponent(slot, roughnessTexture?.texCoord ?? 0);
+      u.uLayerMetalUvChannel.value.setComponent(slot, metallicTexture?.texCoord ?? 0);
+      u.uLayerHeightUvChannel.value.setComponent(slot, heightTexture?.texCoord ?? 0);
+      u.uLayerAoUvChannel.value.setComponent(slot, occlusionTexture?.texCoord ?? 0);
+      u.uLayerEmissiveUvChannel.value.setComponent(slot, emissiveTexture?.texCoord ?? 0);
       u.uLayerHeightWrap.value.setComponent(
         slot,
         wrapCode(resolveDecodedImage(doc, decodedImages, heightTexture)?.sampler)
@@ -3391,15 +3522,6 @@ export function updateAdmMaterialShaderUniforms(params: {
         slot,
         heightImage && Boolean(heightImage.imgInfo.rgbaPixels) ? 1 : 0
       );
-      for (const ref of [baseColorTexture, normalTexture, roughnessTexture, metallicTexture,
-        emissiveTexture, occlusionTexture, heightTexture]) {
-        if (ref && ref.texCoord !== undefined && ref.texCoord > 1) {
-          warnMaterialSystem(
-            `layer_texture_uv:${ref.texCoord}`,
-            `ADM Studio: material-system layer textures using UV set ${ref.texCoord} are not supported; sampling TEXCOORD_0.`
-          );
-        }
-      }
     }
     u.uLayerUvScale.value.set(uvScaleU[0], uvScaleU[1], uvScaleU[2], uvScaleU[3]);
     const uvScaleV = [1, 1, 1, 1];
@@ -3516,7 +3638,11 @@ export function updateAdmMaterialShaderUniforms(params: {
           slots[slot].albedoRef, slots[slot].normRef, slots[slot].roughRef, slots[slot].metalRef,
           slots[slot].heightRef, slots[slot].aoRef, slots[slot].emissiveRef,
         ].find((ref) => ref != null);
-        u.uLayerUvChannel.value.setComponent(slot, firstRef?.texCoord === 1 ? 1.0 : 0.0);
+        const firstUv = firstRef?.texCoord === 1 ? 1.0 : 0.0;
+        u.uLayerUvChannel.value.setComponent(slot, firstUv);
+        u.uLayerHeightUvChannel.value.setComponent(slot, firstUv);
+        u.uLayerAoUvChannel.value.setComponent(slot, firstUv);
+        u.uLayerEmissiveUvChannel.value.setComponent(slot, firstUv);
 
         u.uLayerHasHeight.value.setComponent(
           slot,

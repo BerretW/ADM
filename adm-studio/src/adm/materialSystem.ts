@@ -1,5 +1,5 @@
 import { MATERIAL_REGISTRY } from './materialRegistry.generated';
-import type { AdmModelDocument, ValidationIssue } from './types';
+import type { AdmMaterialSystemExt, AdmModelDocument, ValidationIssue } from './types';
 
 type JsonObject = Record<string, unknown>;
 
@@ -451,6 +451,7 @@ export type MaterialCapabilityStatus =
 
 export interface MaterialCapabilityEntry {
   id: string;
+  instanceId?: string;
   kind: 'family' | 'feature' | 'runtime_resource' | 'platform';
   status: MaterialCapabilityStatus;
   reason: string;
@@ -466,23 +467,23 @@ export interface MaterialCapabilityReport {
 const STUDIO_FAMILY_STATUS: Record<string, { status: MaterialCapabilityStatus; reason: string }> = {
   'adm.family.standard_pbr': {
     status: 'FULLY_IMPLEMENTED',
-    reason: 'Standard PBR core slots, alpha modes, clearcoat, emission, sheen, anisotropy, detail, dirt, weathering, and vertex bindings are rendered in WebGL.',
+    reason: 'Standard PBR core slots and alpha modes are rendered in WebGL; optional features are reported separately.',
   },
   'adm.family.layered_surface': {
-    status: 'FULLY_IMPLEMENTED',
-    reason: 'Layered Surface 1/2/4-layer factor/texture blending, all 6 weight modes, height blending, and indirect AO are rendered in WebGL.',
+    status: 'PREVIEW_APPROXIMATION',
+    reason: 'Layered Surface renders 1/2/4-layer blending, but texture atlases, UV attribute limits, and blend softness remain limited in WebGL.',
   },
   'adm.family.transmission': {
-    status: 'FULLY_IMPLEMENTED',
-    reason: 'Transmission renders Fresnel IOR, thin vs solid-volume thickness, volumetric attenuation, roughness blur, and surface tint in WebGL.',
+    status: 'PREVIEW_APPROXIMATION',
+    reason: 'Transmission uses Three.js screen-space refraction and an approximate thickness-to-attenuation mapping in WebGL.',
   },
   'adm.family.organic': {
     status: 'PREVIEW_APPROXIMATION',
     reason: 'Organic renders diffuse-wrap subsurface scattering and foliage backlighting in WebGL; full multi-scatter BSSRDF is approximated.',
   },
   'adm.family.fiber': {
-    status: 'FULLY_IMPLEMENTED',
-    reason: 'Fiber renders direct-light GGX anisotropy, IBL directional sheen response, fiber direction rotation, and detail normals in WebGL.',
+    status: 'PREVIEW_APPROXIMATION',
+    reason: 'Fiber uses an approximate directional ambient response; authored direction textures are not rendered.',
   },
   'adm.family.water': {
     status: 'PREVIEW_APPROXIMATION',
@@ -499,17 +500,17 @@ const STUDIO_FEATURE_STATUS: Record<string, MaterialCapabilityStatus> = {
   'adm.feature.clearcoat': 'FULLY_IMPLEMENTED',
   'adm.feature.emission': 'FULLY_IMPLEMENTED',
   'adm.feature.sheen': 'FULLY_IMPLEMENTED',
-  'adm.feature.anisotropy': 'FULLY_IMPLEMENTED',
-  'adm.feature.fiber_direction': 'FULLY_IMPLEMENTED',
-  'adm.feature.detail_maps': 'FULLY_IMPLEMENTED',
-  'adm.feature.uv_transform': 'FULLY_IMPLEMENTED',
+  'adm.feature.anisotropy': 'PREVIEW_APPROXIMATION',
+  'adm.feature.fiber_direction': 'PREVIEW_APPROXIMATION',
+  'adm.feature.detail_maps': 'PREVIEW_APPROXIMATION',
+  'adm.feature.uv_transform': 'PREVIEW_APPROXIMATION',
   'adm.feature.dirt': 'PREVIEW_APPROXIMATION',
   'adm.feature.weathering': 'PREVIEW_APPROXIMATION',
-  'adm.feature.vertex_masks': 'FULLY_IMPLEMENTED',
+  'adm.feature.vertex_masks': 'PREVIEW_APPROXIMATION',
   'adm.feature.height_blending': 'FULLY_IMPLEMENTED',
-  'adm.feature.parallax_mapping': 'FULLY_IMPLEMENTED',
+  'adm.feature.parallax_mapping': 'PREVIEW_APPROXIMATION',
   'adm.feature.physical_surface_classification': 'FULLY_IMPLEMENTED',
-  'adm.feature.thin_transmission': 'FULLY_IMPLEMENTED',
+  'adm.feature.thin_transmission': 'PREVIEW_APPROXIMATION',
   'adm.feature.subsurface_scattering': 'PREVIEW_APPROXIMATION',
   'adm.feature.metallic_flakes': 'PREVIEW_APPROXIMATION',
   'adm.feature.water_waves': 'PREVIEW_APPROXIMATION',
@@ -527,8 +528,67 @@ const STUDIO_FEATURE_STATUS: Record<string, MaterialCapabilityStatus> = {
   'adm.feature.material_distance_lod': 'REFERENCE_ONLY',
   'adm.feature.edge_wear': 'PREVIEW_APPROXIMATION',
   'adm.feature.surface_overlay': 'PREVIEW_APPROXIMATION',
-  'adm.feature.tint_palette': 'REFERENCE_ONLY',
+  'adm.feature.tint_palette': 'PREVIEW_APPROXIMATION',
 };
+
+function unsupportedEffectMaskBinding(payload: Record<string, unknown>, feature: Record<string, unknown>): boolean {
+  const effectBindings = Array.isArray(payload.vertexBindings)
+    ? payload.vertexBindings.filter((binding) => isObject(binding)
+      && binding.semantic === 'EFFECT_MASK' && binding.featureInstanceId === feature.instanceId)
+    : [];
+  const effectParameter = feature.id === 'adm.feature.surface_overlay' ? 'opacity'
+    : ['adm.feature.dirt', 'adm.feature.weathering', 'adm.feature.edge_wear'].includes(String(feature.id))
+      ? 'strength' : undefined;
+  return effectBindings.length > 1 || effectBindings.some((binding) => binding.parameterId !== effectParameter);
+}
+
+const OMITTABLE_MASKED_SURFACE_FEATURES = new Set([
+  'adm.feature.dirt', 'adm.feature.weathering', 'adm.feature.surface_overlay',
+]);
+
+export function omitUnsupportedOptionalSurfaceFeatures(
+  payload: AdmMaterialSystemExt | undefined,
+): AdmMaterialSystemExt | undefined {
+  if (!payload || !isObject(payload)) return payload;
+  const omittedFirstInstances = new Set<string>();
+  const seen = new Set<string>();
+  const features = payload.features.filter((feature) => {
+    const duplicate = seen.has(feature.id);
+    seen.add(feature.id);
+    if (feature.required !== false || !OMITTABLE_MASKED_SURFACE_FEATURES.has(feature.id)) return true;
+    if (duplicate && omittedFirstInstances.has(feature.id)) return false;
+    if (!isObject(feature) || !unsupportedEffectMaskBinding(payload, feature)) return true;
+    if (!duplicate) omittedFirstInstances.add(feature.id);
+    return false;
+  });
+  return features.length === payload.features.length ? payload : { ...payload, features };
+}
+
+function featurePreviewLimitation(
+  payload: Record<string, unknown>, feature: Record<string, unknown>, duplicate: boolean,
+): string | undefined {
+  if (duplicate) return 'multiple instances are not rendered';
+  if (unsupportedEffectMaskBinding(payload, feature)) {
+    return 'one or more effect-mask vertex bindings are not rendered';
+  }
+  if (feature.id === 'adm.feature.parallax_mapping'
+    && (!isObject(payload.family) || payload.family.id !== 'adm.family.layered_surface')) {
+    return 'parallax mapping is rendered only for the Layered Surface family';
+  }
+  if ((feature.id === 'adm.feature.fiber_direction' || feature.id === 'adm.feature.anisotropy')
+    && isObject(feature.parameters) && isObject(feature.parameters.direction_texture)) {
+    return 'direction textures are not fully verified in the Studio preview';
+  }
+  if (feature.id !== 'adm.feature.tint_palette') return undefined;
+  const parameters = isObject(feature.parameters) ? feature.parameters : {};
+  const tintBindings = Array.isArray(payload.vertexBindings)
+    ? payload.vertexBindings.filter((binding) => isObject(binding) && binding.semantic === 'TINT')
+    : [];
+  return !isObject(parameters.palette_texture) || typeof parameters.palette_texture.index !== 'number'
+    || tintBindings.length !== 1
+    ? 'palette texture and exactly one TINT binding are required'
+    : undefined;
+}
 
 export function materialSystemPreviewSupport(doc: AdmModelDocument | null | undefined): {
   required: string[];
@@ -549,11 +609,16 @@ export function materialSystemPreviewSupport(doc: AdmModelDocument | null | unde
       seen.add(feature.id);
       const label = `materials[${materialIndex}] ${identity}/${String(feature.instanceId)}`;
       const parameters = isObject(feature.parameters) ? feature.parameters : {};
-      const texture: JsonObject = isObject(parameters.texture) ? parameters.texture : {};
-      const unsupportedMacroUv = feature.id === 'adm.feature.macro_normal'
-        && parameters.projection !== 'SHARED_WORLD'
-        && typeof texture.texCoord === 'number' && texture.texCoord > 1;
-      if (!duplicate && !unsupportedMacroUv && status && status !== 'REFERENCE_ONLY' && status !== 'UNSUPPORTED_CAPABILITY') {
+      const limitation = featurePreviewLimitation(payload, feature, duplicate);
+      if (limitation) {
+        if (feature.required !== false || !module?.fallback?.reportCode) required.push(`${label}: ${limitation}`);
+        else if (limitation === 'one or more effect-mask vertex bindings are not rendered'
+          && !OMITTABLE_MASKED_SURFACE_FEATURES.has(String(feature.id))) {
+          optional.push(`${label}: ${limitation}; the registered feature fallback is not applied`);
+        } else optional.push(`${label}: ${limitation}; ${module.fallback.reportCode}: ${module.fallback.behavior}`);
+        continue;
+      }
+      if (!duplicate && status && status !== 'REFERENCE_ONLY' && status !== 'UNSUPPORTED_CAPABILITY') {
         if (feature.id === 'adm.feature.edge_wear') {
           const hasTexture = isObject(parameters.mask_texture) && typeof parameters.mask_texture.index === 'number';
           const hasBinding = Array.isArray(payload.vertexBindings) && payload.vertexBindings.some((binding) =>
@@ -565,9 +630,7 @@ export function materialSystemPreviewSupport(doc: AdmModelDocument | null | unde
         }
         continue;
       }
-      const cause = duplicate ? 'multiple instances are not rendered'
-        : unsupportedMacroUv ? `texture UV${texture.texCoord} is not rendered`
-          : 'feature is not rendered';
+      const cause = 'feature is not rendered';
       if (feature.required !== false || !module?.fallback?.reportCode) {
         required.push(`${label}: ${cause}`);
       } else {
@@ -580,7 +643,7 @@ export function materialSystemPreviewSupport(doc: AdmModelDocument | null | unde
 
 export function evaluateMaterialSystemCapabilities(
   payload: unknown,
-  availableRuntimeResources: Record<string, boolean> = {}
+  availableRuntimeResources: Record<string, boolean> = {},
 ): MaterialCapabilityReport {
   const obj = isObject(payload) ? payload : {};
   const familyObj = isObject(obj.family) ? obj.family : {};
@@ -600,14 +663,20 @@ export function evaluateMaterialSystemCapabilities(
 
   if (familyId === 'adm.family.water') {
     for (const resId of ['scene_depth', 'scene_reflection', 'scene_refraction']) {
-      if (resId === 'scene_reflection' || availableRuntimeResources[resId] !== true) {
+      if (availableRuntimeResources[resId] !== true) {
         entries.push({
           id: resId,
           kind: 'runtime_resource',
           status: 'RUNTIME_RESOURCE_UNAVAILABLE',
-          reason: resId === 'scene_reflection'
-            ? 'Studio does not sample a scene reflection texture.'
-            : `Runtime resource ${resId} was not reported available; the water preview uses a fallback.`,
+          reason: `Runtime resource ${resId} was not reported available; the water preview uses a fallback.`,
+        });
+      } else if (resId === 'scene_reflection') {
+        entries.push({
+          id: resId,
+          kind: 'runtime_resource',
+          status: 'PREVIEW_APPROXIMATION',
+          reason: 'Planar reflection uses bounded wave distortion and approximate roughness; '
+            + 'off-screen and microfacet reflections remain unsupported.',
         });
       }
     }
@@ -622,20 +691,31 @@ export function evaluateMaterialSystemCapabilities(
   }
 
   const featureList = Array.isArray(obj.features) ? obj.features : [];
+  const seenFeatures = new Set<string>();
   for (const feat of featureList) {
     if (!isObject(feat) || typeof feat.id !== 'string') continue;
-    const status = STUDIO_FEATURE_STATUS[feat.id] ?? 'UNSUPPORTED_CAPABILITY';
+    const limitation = featurePreviewLimitation(obj, feat, seenFeatures.has(feat.id));
+    seenFeatures.add(feat.id);
+    const status = limitation ? 'UNSUPPORTED_CAPABILITY'
+      : STUDIO_FEATURE_STATUS[feat.id] ?? 'UNSUPPORTED_CAPABILITY';
     entries.push({
       id: feat.id,
+      instanceId: typeof feat.instanceId === 'string' ? feat.instanceId : undefined,
       kind: 'feature',
       status,
-      reason: status === 'FULLY_IMPLEMENTED'
+      reason: limitation ?? (feat.id === 'adm.feature.detail_maps'
+        ? 'Detail maps use the Studio WebGL reference; backend and resource coverage remain limited.'
+        : feat.id === 'adm.feature.uv_transform'
+          ? 'UV transforms cover supported texture paths; arena animation does not support interactive surfaces.'
+          : feat.id === 'adm.feature.parallax_mapping'
+            ? 'Layered parallax uses the Studio preview path; other compatible families do not render it.'
+        : status === 'FULLY_IMPLEMENTED'
         ? `Feature ${feat.id} is implemented and WebGL-verified.`
         : status === 'PREVIEW_APPROXIMATION'
           ? `Feature ${feat.id} uses a documented preview approximation.`
           : status === 'REFERENCE_ONLY'
-            ? `Feature ${feat.id} is validated and reference-tested only in Studio.`
-            : `Feature ${feat.id} is unsupported in ADM Studio.`,
+            ? `Feature ${feat.id} is not rendered in Studio; material-system reference conformance is not established.`
+            : `Feature ${feat.id} is unsupported in ADM Studio.`),
     });
   }
 

@@ -1,6 +1,11 @@
 import * as THREE from 'three';
 import { decodeAccessorFlat } from './container';
 import {
+  decodeMaterialSystemAnimationValue,
+  type MaterialSystemAnimationOverride,
+  type MaterialSystemAnimationTarget,
+} from './materialSystemAnimation';
+import {
   SynthesizedHitboxEntry,
   WorldEvaluatedCollider,
   createEmptyWorldCollider,
@@ -10,10 +15,21 @@ import {
   updateWorldColliderFromNode,
 } from './arenaCollision';
 import { DecodedTextureInfo, decodeAllAdmModelImages } from './textures';
-import { buildAdmPbrMaterial } from './pbrMaterial';
+import {
+  applyAdmPbrMaterialSystemAnimation,
+  attachAdmWaterShadowMaterials,
+  bindAdmMacroUvAttributes,
+  bindAdmMaterialSystemColorPresence,
+  buildAdmPbrMaterial,
+  updateAdmWaterRuntimeResources,
+  type AdmPbrTextureMaps,
+} from './pbrMaterial';
+import { applyAdmWaterDisplacementBounds } from './waterDisplacement';
+import { AdmWaterScenePass } from './waterScene';
 import { OFFICIAL_SHADERS_MAP } from './shaders';
 import {
   AdmAnimClip,
+  AdmAnimChannelTarget,
   AdmAnimDocument,
   AdmMaterial,
   AdmModelDocument,
@@ -59,6 +75,7 @@ export interface PredecodedAnimChannel {
   times: Float32Array;
   values: Float32Array;
   stride: number;
+  materialTarget?: AdmAnimChannelTarget;
 }
 
 export interface PredecodedAnimClip {
@@ -150,6 +167,7 @@ export interface ArenaAdmInstance {
   skinnedMeshesExplicitIbm: THREE.SkinnedMesh[];
   materials: THREE.MeshStandardMaterial[];
   materialBaseMaps: Array<{
+    systemMaps: AdmPbrTextureMaps;
     map: THREE.Texture | null;
     mrTex: THREE.Texture | null;
     normalMap: THREE.Texture | null;
@@ -161,6 +179,8 @@ export interface ArenaAdmInstance {
   ownsDecodedImages: boolean;
   unsubscribePool?: () => void;
   showTextures: boolean;
+  materialSystemOverrides: Map<number, MaterialSystemAnimationOverride[]>;
+  materialAnimationWarnings: Set<string>;
   hitboxes: ArenaHitboxBinding[];
   socketGizmos: THREE.Group[];
   rightHandSocket: {
@@ -175,13 +195,97 @@ export interface ArenaAdmInstance {
   modelForwardSignZ: 1 | -1;
 }
 
+export function prepareArenaWaterScene(
+  pass: AdmWaterScenePass,
+  renderer: THREE.WebGLRenderer,
+  scene: THREE.Scene,
+  camera: THREE.PerspectiveCamera | THREE.OrthographicCamera,
+  instances: readonly Pick<ArenaAdmInstance, 'admMaterials' | 'materials'>[],
+  time: number,
+): void {
+  const waterMaterials: THREE.MeshStandardMaterial[] = [];
+  for (const instance of instances) {
+    instance.materials.forEach((material, index) => {
+      if (instance.admMaterials[index]?.extensions?.ADM_material_system_v1?.family?.id === 'adm.family.water') {
+        waterMaterials.push(material);
+      }
+    });
+  }
+  if (waterMaterials.length === 0) {
+    pass.clearReflections();
+    return;
+  }
+
+  pass.render(renderer, scene, camera, waterMaterials);
+  for (const material of waterMaterials) {
+    const reflection = pass.reflectionFor(material);
+    updateAdmWaterRuntimeResources(material, {
+      time,
+      sceneDepthTexture: pass.depthTexture,
+      refractionTexture: pass.colorTexture,
+      reflectionTexture: reflection?.available ? reflection.texture : null,
+      reflectionWorldToTexture: reflection?.available ? reflection.worldToTexture : null,
+      viewportSize: pass.viewportSize,
+      camera,
+    });
+  }
+}
+
+function updateArenaMaterialShader(
+  inst: ArenaAdmInstance, idx: number, overrides?: readonly MaterialSystemAnimationOverride[],
+): void {
+  const admMat = inst.admMaterials[idx] || {};
+  const shaderUniforms = inst.shaderUniforms[idx];
+  const texMaps = inst.materialBaseMaps[idx];
+
+  if (!shaderUniforms) return;
+
+  const shaderId = admMat.shader?.id || 'adm.pbr.metallic_roughness';
+  const shaderVer = admMat.shader?.version || '1.0.0';
+  const official = OFFICIAL_SHADERS_MAP.get(`${shaderId}@${shaderVer}`);
+
+  const getParam = (name: string, fallbackVal: any) => {
+    if (admMat.shaderParameters?.[name] !== undefined) {
+      return admMat.shaderParameters[name];
+    }
+    const schemaDef = official?.parameters.find((p) => p.name === name);
+    return schemaDef?.default !== undefined ? schemaDef.default : fallbackVal;
+  };
+
+  const vcExt = admMat.extensions?.ADM_vertex_control_v1;
+  const vcP = vcExt?.parameters || {};
+  const hasCol0Attr = Boolean(vcExt) || Boolean(inst.hasColor0ByMatIdx[idx]);
+
+  updateAdmMaterialShaderUniforms({
+    uniforms: shaderUniforms,
+    doc: inst.doc,
+    admMat,
+    decodedImages: inst.decodedImages,
+    getParam,
+    showTextures: inst.showTextures,
+    forceShaderFallback: false,
+    vertexPreviewMode: 'OFF',
+    evalTime: 0,
+    hasVertexControlMesh: hasCol0Attr,
+    hasVertexColor0Attr: hasCol0Attr,
+    tintMode: vcExt?.tintMode ?? 'MULTIPLY',
+    tintOffset: vcP.tintOffset ?? 0.0,
+    normalMultiplier: vcP.normalMultiplier ?? 1.0,
+    reflectionMultiplier: vcP.reflectionMultiplier ?? 1.0,
+    wetnessOffset: vcP.wetnessOffset ?? 0.0,
+    interactiveRuntimeTexture: texMaps?.map || null,
+    interactiveBindingTexCoord: admMat.baseColorTexture?.texCoord ?? 0,
+    wearDirtHarness: DEFAULT_EDGE_WEAR_DIRT_HARNESS_SETTINGS,
+    materialSystemAnimationOverrides: overrides,
+  });
+}
+
 export function refreshArenaAdmMaterials(inst: ArenaAdmInstance, showTextures: boolean): void {
   inst.showTextures = showTextures;
   inst.materials.forEach((threeMat, idx) => {
     const admMat = inst.admMaterials[idx] || {};
-    const shaderUniforms = inst.shaderUniforms[idx];
     const texMaps = inst.materialBaseMaps[idx];
-
+    const overrides = inst.materialSystemOverrides.get(idx);
     if (texMaps) {
       threeMat.map = showTextures ? texMaps.map : null;
       threeMat.roughnessMap = showTextures ? texMaps.mrTex : null;
@@ -190,47 +294,11 @@ export function refreshArenaAdmMaterials(inst: ArenaAdmInstance, showTextures: b
       threeMat.aoMap = showTextures ? texMaps.aoMap : null;
       threeMat.emissiveMap = showTextures ? texMaps.emissiveMap : null;
       threeMat.needsUpdate = true;
-    }
-
-    if (!shaderUniforms) return;
-
-    const shaderId = admMat.shader?.id || 'adm.pbr.metallic_roughness';
-    const shaderVer = admMat.shader?.version || '1.0.0';
-    const official = OFFICIAL_SHADERS_MAP.get(`${shaderId}@${shaderVer}`);
-
-    const getParam = (name: string, fallbackVal: any) => {
-      if (admMat.shaderParameters?.[name] !== undefined) {
-        return admMat.shaderParameters[name];
+      if (admMat.extensions?.ADM_material_system_v1?.family?.id !== 'adm.family.interactive_surface') {
+        applyAdmPbrMaterialSystemAnimation(threeMat, admMat, overrides, texMaps.systemMaps, showTextures);
       }
-      const schemaDef = official?.parameters.find((p) => p.name === name);
-      return schemaDef?.default !== undefined ? schemaDef.default : fallbackVal;
-    };
-
-    const vcExt = admMat.extensions?.ADM_vertex_control_v1;
-    const vcP = vcExt?.parameters || {};
-    const hasCol0Attr = Boolean(vcExt) || Boolean(inst.hasColor0ByMatIdx[idx]);
-
-    updateAdmMaterialShaderUniforms({
-      uniforms: shaderUniforms,
-      doc: inst.doc,
-      admMat,
-      decodedImages: inst.decodedImages,
-      getParam,
-      showTextures,
-      forceShaderFallback: false,
-      vertexPreviewMode: 'OFF',
-      evalTime: 0,
-      hasVertexControlMesh: hasCol0Attr,
-      hasVertexColor0Attr: hasCol0Attr,
-      tintMode: vcExt?.tintMode ?? 'MULTIPLY',
-      tintOffset: vcP.tintOffset ?? 0.0,
-      normalMultiplier: vcP.normalMultiplier ?? 1.0,
-      reflectionMultiplier: vcP.reflectionMultiplier ?? 1.0,
-      wetnessOffset: vcP.wetnessOffset ?? 0.0,
-      interactiveRuntimeTexture: texMaps?.map || null,
-      interactiveBindingTexCoord: admMat.baseColorTexture?.texCoord ?? 0,
-      wearDirtHarness: DEFAULT_EDGE_WEAR_DIRT_HARNESS_SETTINGS,
-    });
+    }
+    updateArenaMaterialShader(inst, idx, overrides);
   });
 }
 
@@ -278,7 +346,7 @@ export function predecodeAdmAnimClips(
         }
       }
 
-      const t = ch.target as any;
+      const t = ch.target;
       channels.push({
         targetKind: t.kind || 'node',
         roleOrBone: String(t.role ?? t.bone ?? ''),
@@ -288,6 +356,7 @@ export function predecodeAdmAnimClips(
         times,
         values,
         stride: rawStride,
+        materialTarget: t.kind === 'materialSystemParameter' ? t : undefined,
       });
     }
 
@@ -369,6 +438,74 @@ const _qParentModel = new THREE.Quaternion();
 const _qRestModel = new THREE.Quaternion();
 const _qDesiredModel = new THREE.Quaternion();
 
+function updateArenaMaterialSystemAnimation(
+  inst: ArenaAdmInstance, clip: PredecodedAnimClip | null, time: number,
+): void {
+  const overrides = new Map<number, MaterialSystemAnimationOverride[]>();
+  const localTime = clip
+    ? clip.loop === 'ONCE'
+      ? Math.min(time, clip.duration)
+      : ((time % clip.duration) + clip.duration) % clip.duration
+    : 0;
+  for (const channel of clip?.channels ?? []) {
+    if (channel.targetKind !== 'materialSystemParameter') continue;
+    const source = channel.materialTarget;
+    try {
+      if (channel.path !== 'value' || !source?.materialId || !source.scope
+        || !source.familyId || !source.familyVersion || !source.parameterId) {
+        throw new Error('material animation target is missing required stable identity fields');
+      }
+      const idx = inst.admMaterials.findIndex((material) => material.animationId === source.materialId);
+      if (idx < 0) throw new Error(`material animation ID ${source.materialId} does not resolve`);
+      const payload = inst.admMaterials[idx].extensions?.ADM_material_system_v1;
+      if (!payload) throw new Error(`material ${source.materialId} has no material-system payload`);
+      if (payload.family.id === 'adm.family.interactive_surface') {
+        throw new Error('interactive surface material animation is not supported in the arena');
+      }
+      const target: MaterialSystemAnimationTarget = {
+        kind: 'materialSystemParameter',
+        materialId: source.materialId,
+        scope: source.scope,
+        familyId: source.familyId,
+        familyVersion: source.familyVersion,
+        parameterId: source.parameterId,
+        layerId: source.layerId,
+        featureId: source.featureId,
+        featureVersion: source.featureVersion,
+        instanceId: source.instanceId,
+      };
+      if (!Number.isInteger(channel.stride) || channel.stride < 1 || channel.stride > _sampleScratch.length) {
+        throw new Error('material animation output dimensions exceed the supported sample buffer');
+      }
+      samplePredecodedChannel(channel, localTime, _sampleScratch);
+      const value = decodeMaterialSystemAnimationValue(
+        payload, target, Array.from(_sampleScratch.subarray(0, channel.stride)), channel.interpolation,
+      );
+      const entries = overrides.get(idx) ?? [];
+      entries.push({ target, value });
+      overrides.set(idx, entries);
+    } catch (error) {
+      const owner = source?.instanceId ?? source?.layerId ?? source?.scope ?? '<unknown>';
+      const message = `${source?.materialId ?? '<unknown>'}/${owner}/${source?.parameterId ?? '<unknown>'}: ${String(error)}`;
+      if (!inst.materialAnimationWarnings.has(message)) {
+        inst.materialAnimationWarnings.add(message);
+        console.error(`ADM Studio arena: material-system animation channel rejected: ${message}`);
+      }
+    }
+  }
+  const changed = new Set([...inst.materialSystemOverrides.keys(), ...overrides.keys()]);
+  inst.materialSystemOverrides = overrides;
+  for (const idx of changed) {
+    const material = inst.materials[idx];
+    const admMaterial = inst.admMaterials[idx];
+    const maps = inst.materialBaseMaps[idx];
+    if (!material || !admMaterial || !maps) continue;
+    const values = overrides.get(idx);
+    applyAdmPbrMaterialSystemAnimation(material, admMaterial, values, maps.systemMaps, inst.showTextures);
+    updateArenaMaterialShader(inst, idx, values);
+  }
+}
+
 /**
  * Instantiates a complete Three.js scene graph, PBR textures/materials, §10 SkinnedMeshes,
  * ADM collider/hitbox wireframes, and attachment sockets from any parsed `.adm` container.
@@ -409,6 +546,7 @@ export async function instantiateArenaAdmModel(
   const materials: THREE.MeshStandardMaterial[] = admMats.map((m) => {
     const { material, textureMaps } = buildAdmPbrMaterial(m, doc, decodedImages);
     materialBaseMaps.push({
+      systemMaps: textureMaps,
       map: textureMaps.map,
       mrTex: textureMaps.roughnessMap,
       normalMap: textureMaps.normalMap,
@@ -670,16 +808,23 @@ export async function instantiateArenaAdmModel(
       }
 
       const admMatForPrim = admMats[matIdx] || admMats[0];
+      bindAdmMacroUvAttributes(geometry, prim, admMatForPrim, doc, modelContainer.chunks);
+      let originalColor1Red: Float32Array | undefined;
       if (
         !admMatForPrim?.baseColorTexture &&
         admMatForPrim?.shaderParameters?.color1_r_texture &&
         maxR1 < 0.001
       ) {
+        if (col1Decoded && admMatForPrim.extensions?.ADM_material_system_v1?.vertexBindings?.some(
+          (binding) => binding.attribute === 'COLOR_1' && binding.channel === 'R',
+        )) originalColor1Red = new Float32Array(vCount);
         for (let vi = 0; vi < vCount; vi++) {
+          if (originalColor1Red) originalColor1Red[vi] = col1Arr[vi * 4];
           col1Arr[vi * 4 + 0] = 1.0;
         }
       }
 
+      bindAdmMaterialSystemColorPresence(geometry, Boolean(col0Decoded), Boolean(col1Decoded), originalColor1Red);
       geometry.setAttribute('aAdmColor0', new THREE.BufferAttribute(col0Arr, 4));
       geometry.setAttribute('aAdmColor1', new THREE.BufferAttribute(col1Arr, 4));
 
@@ -698,6 +843,7 @@ export async function instantiateArenaAdmModel(
       geometry.computeBoundingSphere();
 
       const mat = materials[prim.material ?? 0] || materials[0];
+      const waterDisplacement = applyAdmWaterDisplacementBounds(geometry, admMatForPrim);
       let mesh: THREE.Mesh;
       if (hasSkinningAttrs && typeof n.skin === 'number' && skinSkeletons[n.skin]) {
         const skinned = new THREE.SkinnedMesh(geometry, mat);
@@ -722,6 +868,8 @@ export async function instantiateArenaAdmModel(
 
       mesh.castShadow = castShadow;
       mesh.receiveShadow = receiveShadow;
+      attachAdmWaterShadowMaterials(mesh);
+      if (waterDisplacement > 0 && geometry.morphAttributes.position?.length) mesh.frustumCulled = false;
       meshes.push(mesh);
     });
   });
@@ -882,6 +1030,8 @@ export async function instantiateArenaAdmModel(
     decodedImages,
     ownsDecodedImages,
     showTextures: initialShowTextures,
+    materialSystemOverrides: new Map(),
+    materialAnimationWarnings: new Set(),
     hitboxes,
     socketGizmos,
     rightHandSocket,
@@ -958,6 +1108,7 @@ export function updateArenaAdmInstanceFrame(
   showSockets: boolean,
   upperBodyPose: ArenaUpperBodyPose = null
 ): void {
+  updateArenaMaterialSystemAnimation(inst, primaryClip, primaryTime);
   // 1. Reset nodes to rest transforms
   for (let i = 0; i < inst.nodeGroups.length; i++) {
     const g = inst.nodeGroups[i];

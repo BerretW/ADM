@@ -48,9 +48,13 @@ import {
   applyAdmPbrAlphaMode,
   applyAdmPbrMaterialSystemAnimation,
   applyAdmWaterUvAnimation,
+  attachAdmWaterShadowMaterials,
   buildAdmPbrMaterial,
+  bindAdmMacroUvAttributes,
+  bindAdmMaterialSystemColorPresence,
   updateAdmWaterRuntimeResources,
 } from '../adm/pbrMaterial';
+import { applyAdmWaterDisplacementBounds } from '../adm/waterDisplacement';
 import { DecodedTextureInfo, decodeAllAdmModelImages } from '../adm/textures';
 import { AdmWaterScenePass } from '../adm/waterScene';
 import {
@@ -68,6 +72,7 @@ import {
   WearDirtDebugViewMode,
   attachAdmShaderToMaterial,
   computeMeshCurvatureAttribute,
+  createAdmShaderErrorHandler,
   createAdmMaterialShaderUniforms,
   disposeAdmMaterialShaderUniforms,
   updateAdmMaterialShaderUniforms,
@@ -129,6 +134,15 @@ interface AdmViewport3DProps {
   compactSplitView?: boolean;
 }
 
+interface AdmWebGpuViewportBinding {
+  material: THREE.Material & Pick<THREE.MeshStandardMaterial,
+    'color' | 'metalness' | 'roughness' | 'emissive' | 'emissiveIntensity'
+    | 'opacity' | 'transparent' | 'alphaTest' | 'depthWrite' | 'wireframe' | 'normalScale'>;
+  source: THREE.MeshStandardMaterial;
+  syncFromSource: () => void;
+  applyAnimation: (overrides?: readonly MaterialSystemAnimationOverride[]) => void;
+}
+
 // Reusable module-scope math objects to avoid GC in animation loop
 const _vec3A = new THREE.Vector3();
 const _vec3B = new THREE.Vector3();
@@ -172,8 +186,15 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
   compactSplitView = false,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
+  const webgpuMountRef = useRef<HTMLDivElement | null>(null);
+  const webgpuBindingsRef = useRef<AdmWebGpuViewportBinding[] | null>(null);
+  const activeRenderBackendRef = useRef<'webgl' | 'webgpu'>('webgl');
+  const [webgpuEnabled, setWebgpuEnabled] = useState(false);
+  const [webgpuStatus, setWebgpuStatus] = useState<string | null>(null);
+  const [webgpuError, setWebgpuError] = useState<string | null>(null);
   const [vertexPreviewMode, setVertexPreviewMode] = useState<VertexPreviewMode>('OFF');
   const [shaderError, setShaderError] = useState<string | null>(null);
+  const [waterReflectionNotice, setWaterReflectionNotice] = useState<string | null>(null);
   const [showVertexColorEditor, setShowVertexColorEditor] = useState<boolean>(false);
   const [vcEditorAttr, setVcEditorAttr] = useState<'COLOR_0' | 'COLOR_1'>('COLOR_1');
   const [vcEditorTargetMat, setVcEditorTargetMat] = useState<number>(-1); // -1 = all meshes
@@ -644,15 +665,7 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
       antialias: !isSoftwareGl,
       powerPreference: 'high-performance',
     });
-    renderer.debug.onShaderError = (gl, program, vertexShader, fragmentShader) => {
-      const details = [
-        gl.getProgramInfoLog(program),
-        gl.getShaderInfoLog(vertexShader),
-        gl.getShaderInfoLog(fragmentShader),
-      ].filter(Boolean).join('\n');
-      console.error('THREE.WebGLProgram: Shader Error', details);
-      setShaderError(details || 'WebGL shader program linking failed.');
-    };
+    renderer.debug.onShaderError = createAdmShaderErrorHandler(setShaderError);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.12;
@@ -664,6 +677,7 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
     renderer.shadowMap.enabled = !isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     const waterScenePass = new AdmWaterScenePass();
+    let lastWaterReflectionNotice: string | null = null;
 
     container.innerHTML = '';
     container.appendChild(renderer.domElement);
@@ -1816,6 +1830,11 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
             texMaps ?? null,
             st.visibility.showTextures && previewMode === 'OFF'
           );
+          const webgpuBinding = webgpuBindingsRef.current?.[idx];
+          if (webgpuBinding) {
+            webgpuBinding.syncFromSource();
+            webgpuBinding.applyAnimation(animatedMaterialSystemParams.get(idx));
+          }
 
           if (!st.visibility.forceShaderFallback && official && previewMode === 'OFF') {
             if (official.kind === 'GLASS') {
@@ -2490,16 +2509,28 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
         if (waterMaterials.length > 0) {
           waterScenePass.render(renderer, scene, camera, waterMaterials);
           for (const material of waterMaterials) {
+            const reflection = waterScenePass.reflectionFor(material);
             updateAdmWaterRuntimeResources(material, {
               sceneDepthTexture: waterScenePass.depthTexture,
               refractionTexture: waterScenePass.colorTexture,
+              reflectionTexture: reflection?.available ? reflection.texture : null,
+              reflectionWorldToTexture: reflection?.available ? reflection.worldToTexture : null,
               viewportSize: waterScenePass.viewportSize,
               camera,
             });
           }
+        } else {
+          waterScenePass.clearReflections();
         }
+      } else {
+        waterScenePass.clearReflections();
       }
-      renderer.render(scene, camera);
+      const notice = waterScenePass.reflectionNotice;
+      if (notice !== lastWaterReflectionNotice) {
+        lastWaterReflectionNotice = notice;
+        setWaterReflectionNotice(notice);
+      }
+      if (activeRenderBackendRef.current === 'webgl') renderer.render(scene, camera);
       if (isSoftwareGl) afterDraw(tick);
       else frameId = requestAnimationFrame(tick);
     }
@@ -2517,6 +2548,9 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
       renderer.domElement.removeEventListener('pointermove', onPointerMove);
       renderer.domElement.removeEventListener('pointerup', onPointerUp);
       renderer.domElement.removeEventListener('dblclick', onDoubleClick);
+      for (const image of sceneObjectsRef.current?.decodedImages ?? []) {
+        image.clonedTextures?.forEach((texture) => texture.dispose());
+      }
       disposeIkTestRoomRuntime(ikRoom);
       waterScenePass.dispose();
       renderer.dispose();
@@ -2533,10 +2567,14 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
     // Clean up old decoded image Blob URLs & textures
     for (const imgInfo of objs.decodedImages) {
       if (imgInfo.previewUrl) URL.revokeObjectURL(imgInfo.previewUrl);
+      imgInfo.clonedTextures?.forEach((texture) => texture.dispose());
       imgInfo.threeTexture.dispose();
     }
     for (const u of objs.materialShaderUniforms) {
       disposeAdmMaterialShaderUniforms(u);
+    }
+    for (const material of objs.threeMaterials) {
+      material.dispose();
     }
     for (const ib of objs.interactiveBindings) {
       disposeAdmMaterialShaderUniforms(ib.shaderUniforms);
@@ -2850,6 +2888,7 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
 
         const matIndex = prim.material ?? 0;
         const admMatForPrim = admMats[matIndex] || admMats[0];
+        bindAdmMacroUvAttributes(geometry, prim, admMatForPrim, doc, modelContainer.chunks);
         const col0Decoded =
           prim.attributes.COLOR_0 !== undefined
             ? decodeAccessorFlat(doc, modelContainer.chunks, prim.attributes.COLOR_0)
@@ -2898,17 +2937,23 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
 
         // If baseColorTexture is unset and color1_r_texture is used as the primary surface texture
         // while COLOR_1.R was left at 0.0 across the primitive, default COLOR_1.R to 1.0 so the surface texture is visible
+        let originalColor1Red: Float32Array | undefined;
         if (
           !admMatForPrim?.baseColorTexture &&
           admMatForPrim?.shaderParameters?.color1_r_texture &&
           maxR1 < 0.001
         ) {
+          if (col1Decoded && admMatForPrim.extensions?.ADM_material_system_v1?.vertexBindings?.some(
+            (binding) => binding.attribute === 'COLOR_1' && binding.channel === 'R',
+          )) originalColor1Red = new Float32Array(vCount);
           for (let vi = 0; vi < vCount; vi++) {
+            if (originalColor1Red) originalColor1Red[vi] = col1Arr[vi * 4];
             col1Arr[vi * 4 + 0] = 1.0;
           }
           sumC1[0] = vCount;
         }
 
+        bindAdmMaterialSystemColorPresence(geometry, Boolean(col0Decoded), Boolean(col1Decoded), originalColor1Red);
         const col0Attr = new THREE.BufferAttribute(col0Arr, 4);
         const col1Attr = new THREE.BufferAttribute(col1Arr, 4);
         geometry.setAttribute('aAdmColor0', col0Attr);
@@ -2965,6 +3010,7 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
           }
         }
 
+        const waterDisplacement = applyAdmWaterDisplacementBounds(geometry, admMatForPrim);
         let mat = objs.threeMaterials[prim.material ?? 0] || objs.threeMaterials[0];
         // Check if this (nodeIdx, primIdx) is bound to an ADM_interactive_surfaces_v1 surfaceId
         const intSurfaces = doc.extensions?.ADM_interactive_surfaces_v1?.surfaces || [];
@@ -3043,6 +3089,8 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
         }
         mesh.castShadow = !isSoftwareGl;
         mesh.receiveShadow = !isSoftwareGl;
+        attachAdmWaterShadowMaterials(mesh);
+        if (waterDisplacement > 0 && targetNames.length > 0) mesh.frustumCulled = false;
         mesh.userData = {
           admNodeIndex: nodeIdx,
           admPrimitiveIndex: primIdx,
@@ -3355,6 +3403,223 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
       }
     }
   }, [modelContainer, frameCameraToScene, computeGeometryBounds]);
+
+  useEffect(() => {
+    if (!webgpuEnabled) {
+      activeRenderBackendRef.current = 'webgl';
+      setWebgpuStatus(null);
+      return;
+    }
+
+    let cancelled = false;
+    let cleaned = false;
+    let frameId = 0;
+    let renderer: import('three/webgpu').WebGPURenderer | null = null;
+    let stopObservingDeviceLoss = () => {};
+    let resizeObserver: ResizeObserver | null = null;
+    let scene: THREE.Scene | null = null;
+    let originalEnvironment: THREE.Texture | null = null;
+    let sceneMaterialsReplaced = false;
+    const replacements: Array<{ mesh: THREE.Mesh; material: THREE.Material | THREE.Material[] }> = [];
+    const nodeMaterials: THREE.Material[] = [];
+
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      cancelled = true;
+      cancelAnimationFrame(frameId);
+      stopObservingDeviceLoss();
+      resizeObserver?.disconnect();
+      activeRenderBackendRef.current = 'webgl';
+      webgpuBindingsRef.current = null;
+      if (sceneMaterialsReplaced) {
+        for (const previous of replacements) previous.mesh.material = previous.material;
+      }
+      if (scene) scene.environment = originalEnvironment;
+      for (const material of nodeMaterials) material.dispose();
+      renderer?.domElement.remove();
+      if (renderer) {
+        void renderer.dispose().catch((error: unknown) => {
+          console.error('Failed to dispose the ADM WebGPU viewport renderer.', error);
+        });
+      }
+    };
+
+    const fail = (error: unknown) => {
+      if (cancelled) return;
+      cleanup();
+      const message = error instanceof Error ? error.message : String(error);
+      setWebgpuError(message);
+      setWebgpuStatus(null);
+      setWebgpuEnabled(false);
+    };
+
+    setWebgpuError(null);
+    setWebgpuStatus('Připravuji nativní WebGPU renderer…');
+    void (async () => {
+      try {
+        const objs = sceneObjectsRef.current;
+        const mount = webgpuMountRef.current;
+        if (!objs || !mount || objs.threeMaterials.length === 0) {
+          throw new Error('Nejprve načtěte ADM model.');
+        }
+        if (objs.interactiveBindings.length > 0) {
+          throw new Error('WebGPU náhled zatím nepodporuje interaktivní povrchy.');
+        }
+        const hasRuntimeMaterialOverrides = Object.values(stateRef.current.materialOverrides)
+          .some((override) =>
+            override.layerFactor !== undefined
+            || override.baseColorFactor !== undefined
+            || override.metallicFactor !== undefined
+            || override.roughnessFactor !== undefined
+            || override.emissiveFactor !== undefined
+            || Object.keys(override.shaderParams ?? {}).length > 0
+            || Object.keys(override.vertexControlParams ?? {}).length > 0
+          );
+        if (hasRuntimeMaterialOverrides) {
+          throw new Error('WebGPU náhled zatím nepodporuje aktivní přepsání materiálů.');
+        }
+        const usesV21WearDirt = objs.admMaterials.some((material) =>
+          material.shader?.id === 'adm.pbr.metallic_roughness' && material.shader.version === '2.1.0');
+        const wearDirtSettings = stateRef.current.wearDirtHarness;
+        if (showWearDirtHarness || wearDirtSettings.forceV21OnAllCoreMaterials
+          || (usesV21WearDirt && (wearDirtSettings.edgeWearIntensity > 0 || wearDirtSettings.dirtIntensity > 0))) {
+          throw new Error('Před zapnutím WebGPU vypněte testovací harness Edge Wear & Dirt.');
+        }
+        if (stateRef.current.visibility.forceShaderFallback || stateRef.current.vertexPreviewMode !== 'OFF') {
+          throw new Error('Vypněte vynucený shader fallback a vertex debug náhled.');
+        }
+        if (!stateRef.current.visibility.showTextures) {
+          throw new Error('Pro WebGPU náhled nejprve zapněte textury.');
+        }
+        if (animContainer?.doc?.clips.some((clip) =>
+          clip.channels.some((channel) => channel.target.kind === 'materialSystemParameter'))) {
+          throw new Error('WebGPU náhled zatím nepodporuje animaci parametrů ADM material-system.');
+        }
+
+        const { createAdmWebGpuPbrMaterial } = await import('../adm/webgpuPbrMaterial');
+        const { createNativeWebGpuRenderer, observeNativeWebGpuDeviceLoss, syncAdmWebGpuPbrMaterial } =
+          await import('../adm/webgpuRenderer');
+        if (cancelled) return;
+        const materials = new Map<THREE.Material, AdmWebGpuViewportBinding>();
+        objs.threeMaterials.forEach((source, index) => {
+          const built = createAdmWebGpuPbrMaterial(
+            objs.admMaterials[index] ?? {},
+            source,
+            objs.materialTextureMaps[index],
+          );
+          nodeMaterials.push(built.material);
+          materials.set(source, {
+            material: built.material,
+            source,
+            syncFromSource: () => syncAdmWebGpuPbrMaterial(built.material, source),
+            applyAnimation: built.applyAnimation,
+          });
+        });
+
+        scene = objs.scene;
+        originalEnvironment = scene.environment;
+        let unsupportedShaderMaterial: string | null = null;
+        scene.traverseVisible((object) => {
+          if (!('isMesh' in object) || object.isMesh !== true) return;
+          const mesh = object as THREE.Mesh;
+          const sourceMaterials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+          if (sourceMaterials.some((material) =>
+            material instanceof THREE.ShaderMaterial && !materials.has(material))) {
+            unsupportedShaderMaterial = mesh.name || object.name || object.type;
+            return;
+          }
+        });
+        if (unsupportedShaderMaterial) {
+          throw new Error(`WebGPU náhled nepodporuje vlastní GLSL shader na objektu „${unsupportedShaderMaterial}“.`);
+        }
+
+        if (cancelled) return;
+        renderer = await createNativeWebGpuRenderer({ antialias: !isSoftwareGl });
+        if (cancelled) {
+          const abandonedRenderer = renderer;
+          renderer = null;
+          await abandonedRenderer.dispose();
+          return;
+        }
+        stopObservingDeviceLoss = observeNativeWebGpuDeviceLoss(renderer.backend, (message) => {
+          fail(new Error(`WebGPU zařízení bylo ztraceno: ${message}`));
+        });
+        renderer.outputColorSpace = THREE.SRGBColorSpace;
+        renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        renderer.toneMappingExposure = 1.12;
+        renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+        renderer.setSize(mount.clientWidth || 960, mount.clientHeight || 600, false);
+        renderer.domElement.style.position = 'absolute';
+        renderer.domElement.style.inset = '0';
+        renderer.domElement.style.width = '100%';
+        renderer.domElement.style.height = '100%';
+        renderer.domElement.style.pointerEvents = 'none';
+        mount.appendChild(renderer.domElement);
+
+        scene.traverse((object) => {
+          if (!('isMesh' in object) || object.isMesh !== true) return;
+          const mesh = object as THREE.Mesh;
+          const replace = (material: THREE.Material) => materials.get(material)?.material ?? material;
+          if (Array.isArray(mesh.material)) {
+            const source = mesh.material;
+            const next = source.map(replace);
+            if (next.some((material, index) => material !== source[index])) {
+              replacements.push({ mesh, material: source });
+              mesh.material = next;
+            }
+          } else {
+            const source = mesh.material;
+            const next = replace(source);
+            if (next !== source) {
+              replacements.push({ mesh, material: source });
+              mesh.material = next;
+            }
+          }
+        });
+        sceneMaterialsReplaced = true;
+        scene.environment = null;
+        webgpuBindingsRef.current = [...materials.values()];
+        activeRenderBackendRef.current = 'webgpu';
+
+        const resize = () => {
+          if (!renderer || !mount) return;
+          renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+          renderer.setSize(mount.clientWidth || 960, mount.clientHeight || 600, false);
+        };
+        resizeObserver = new ResizeObserver(resize);
+        resizeObserver.observe(mount);
+
+        const render = () => {
+          if (cancelled || !renderer || !scene) return;
+          try {
+            renderer.render(scene, objs.camera);
+            frameId = requestAnimationFrame(render);
+          } catch (error) {
+            fail(error);
+          }
+        };
+        setWebgpuStatus('Nativní WebGPU · přímé osvětlení; PMREM a nepodporované funkce jsou vypnuté.');
+        render();
+      } catch (error) {
+        fail(error);
+      }
+    })();
+
+    return cleanup;
+  }, [
+    webgpuEnabled,
+    modelContainer,
+    animContainer,
+    visibility.showTextures,
+    visibility.forceShaderFallback,
+    materialOverrides,
+    visibility.wireframe,
+    vertexPreviewMode,
+    ikRoomSettings.enabled,
+    wearDirtHarness.forceV21OnAllCoreMaterials,
+    showWearDirtHarness,
+  ]);
 
   // Smoothly frame the 3D Staircase & Test Room when IK & Emissive Test Room toggles ON/OFF
   useEffect(() => {
@@ -3889,10 +4154,22 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
   return (
     <div className="relative w-full h-full select-none overflow-hidden bg-[#0B0F17]">
       <div ref={mountRef} className="w-full h-full cursor-grab active:cursor-grabbing" />
+      <div ref={webgpuMountRef} aria-hidden="true" className="pointer-events-none absolute inset-0 z-[1]" />
       {shaderError && (
         <div role="alert" className="absolute top-3 left-3 right-3 z-30 rounded border border-red-500 bg-slate-950/95 p-3 text-xs text-red-200">
           <p>Shader nelze vykreslit. Zkontrolujte podporu WebGL a počet použitých textur.</p>
           <pre className="mt-2 max-h-32 overflow-auto whitespace-pre-wrap break-all">{shaderError}</pre>
+        </div>
+      )}
+      {webgpuError && (
+        <div role="alert" className="absolute top-3 left-3 right-3 z-30 rounded border border-amber-500 bg-slate-950/95 p-3 text-xs text-amber-100">
+          WebGPU náhled odmítnut; WebGL zůstává aktivní.
+          <pre className="mt-2 max-h-24 overflow-auto whitespace-pre-wrap break-all">{webgpuError}</pre>
+        </div>
+      )}
+      {!shaderError && waterReflectionNotice && (
+        <div role="status" className="pointer-events-none absolute top-16 left-3 right-3 z-30 max-w-lg rounded border border-amber-500 bg-slate-950/95 p-3 text-xs text-amber-200">
+          Omezení odrazu vody: {waterReflectionNotice}
         </div>
       )}
 
@@ -4319,6 +4596,27 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
             <span className="hidden 2xl:inline text-slate-500">
               · WASD/Šipky pohyb · Dvojklik = bod otáčení
             </span>
+          </div>
+        )}
+        <button
+          type="button"
+          aria-pressed={webgpuEnabled}
+          onClick={() => {
+            setWebgpuError(null);
+            setWebgpuEnabled((enabled) => !enabled);
+          }}
+          className={`px-2.5 py-1 rounded-md border text-[10px] font-semibold pointer-events-auto ${
+            webgpuEnabled
+              ? 'bg-sky-500/20 border-sky-400/70 text-sky-200'
+              : 'bg-[#0B0F17]/95 border-slate-700 text-slate-300 hover:text-white hover:border-slate-500'
+          }`}
+          title="Přepne na nativní WebGPU pouze pro materiály, které projdou explicitní podporou"
+        >
+          {webgpuEnabled ? 'WebGPU' : 'Vyzkoušet WebGPU'}
+        </button>
+        {webgpuStatus && (
+          <div role="status" className="max-w-sm px-2.5 py-1 rounded-md bg-slate-950/95 border border-sky-500/50 text-[10px] text-sky-200 pointer-events-auto">
+            {webgpuStatus}
           </div>
         )}
       </div>

@@ -399,6 +399,17 @@ describe('ADM 1.0 Independent Conformance Suite (adm-studio)', () => {
     assert.deepEqual(layeredPreviewLimitations(doc), { atlas: true, legacyTextures: false });
     material.shader = { id: 'adm.pbr.metallic_roughness', version: '1.0.0' };
     assert.deepEqual(layeredPreviewLimitations(doc), { atlas: false, legacyTextures: false });
+    material.extensions = {
+      ADM_material_system_v1: {
+        version: '1.0.0',
+        family: { id: 'adm.family.layered_surface', version: '1.0.0', parameters: {},
+          layers: [{ id: 'layer', parameters: { occlusion_texture: { index: 0, texCoord: 1 } } }] },
+        features: [], vertexBindings: [],
+      },
+    };
+    assert.deepEqual(layeredPreviewLimitations(doc), { atlas: true, legacyTextures: false });
+    material.extensions.ADM_material_system_v1!.family.layers![0].parameters.occlusion_texture = null;
+    assert.deepEqual(layeredPreviewLimitations(doc), { atlas: false, legacyTextures: false });
     material.shader = { id: 'adm.pbr.layered', version: '1.0.0' };
     material.shaderParameters = {};
     material.extensions = {
@@ -1098,8 +1109,34 @@ describe('ADM 1.0 Independent Conformance Suite (adm-studio)', () => {
       assert.equal(image.previewUrl, '');
       assert.equal(image.rgbaPixels, null);
       assert.match(image.codecDetails, /BC7 mode 0 is not supported/);
+      assert.equal(image.previewState, 'unavailable');
+      assert.match(image.previewError ?? '', /BC7 mode 0 is not supported/);
     } finally {
       image.threeTexture.dispose();
+    }
+  });
+
+  it('distinguishes a decoded GPU texture from an unresolved external image', () => {
+    const bytes = writeKtx2([{ width: 4, height: 4, pixels: new Uint8Array(64).fill(127) }], 'RGBA8', true);
+    const doc: AdmModelDocument = {
+      asset: {}, scene: 0, scenes: [], nodes: [], meshes: [], accessors: [],
+      bufferViews: [{ chunkId: 7, byteOffset: 0, byteLength: bytes.length }],
+      images: [{ bufferView: 0, mimeType: 'image/ktx2' }, { uri: 'external.png', mimeType: 'image/png' }],
+    };
+    const chunks: AdmChunkEntry[] = [{
+      chunkId: 7, chunkType: 'IMAG', flags: 0, required: false, codec: 0, reserved: 0,
+      fileOffset: 0, storedLength: bytes.length, rawLength: bytes.length,
+      sha256Hex: '', computedSha256Hex: '', hashValid: true, payload: bytes,
+    }];
+    const [decoded, external] = decodeAllAdmModelImages(doc, chunks);
+    try {
+      assert.equal(decoded.previewState, 'ready');
+      assert.equal(external.previewState, 'unavailable');
+      assert.match(external.previewError ?? '', /External image/);
+    } finally {
+      if (decoded.previewUrl) URL.revokeObjectURL(decoded.previewUrl);
+      decoded.threeTexture.dispose();
+      external.threeTexture.dispose();
     }
   });
 

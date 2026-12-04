@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import * as THREE from 'three';
 
 import { sampleTrackValue } from '../animationSampling';
 import {
@@ -8,13 +9,15 @@ import {
   parseAdmContainerBytes,
   writeAdmContainerBytes,
 } from '../container';
-import { evaluateMaterialSystemCapabilities, materialSystemPreviewSupport, validateMaterialSystemPayload } from '../materialSystem';
+import { evaluateMaterialSystemCapabilities, materialSystemPreviewSupport, omitUnsupportedOptionalSurfaceFeatures, validateMaterialSystemPayload } from '../materialSystem';
 import {
   applyMaterialSystemAnimationOverrides,
   decodeMaterialSystemAnimationValue,
   MaterialSystemAnimationTarget,
 } from '../materialSystemAnimation';
 import { createAdmMaterialShaderUniforms, updateAdmMaterialShaderUniforms } from '../viewportShader';
+import { applyAdmPbrMaterialSystemAnimation, buildAdmPbrMaterial, layeredExtendedUvSets } from '../pbrMaterial';
+import type { DecodedTextureInfo } from '../textures';
 import type { AdmMaterial, AdmMaterialSystemExt, AdmModelDocument } from '../types';
 
 interface TestPayload {
@@ -58,6 +61,111 @@ function payload(): TestPayload {
 }
 
 describe('ADM material-system validation', () => {
+  it('uses only decoded direction sources and switches when a fallback becomes available', () => {
+    const makeImage = (index: number, value: number): DecodedTextureInfo => {
+      const texture = new THREE.DataTexture(new Uint8Array([value, 128, 0, 255]), 1, 1);
+      texture.needsUpdate = true;
+      return {
+        imageIndex: index, name: `image${index}`, mimeType: 'image/png', containerFormat: 'PNG',
+        codecDetails: '', width: 1, height: 1, mipLevels: 1, byteLength: 4, chunkId: 1,
+        rawBytes: new Uint8Array(), rgbaPixels: null, previewUrl: `image${index}`, mipPreviews: [],
+        threeTexture: texture, isCompressedGpuFormat: false, strictValid: true, clonedTextures: [],
+        previewState: 'pending',
+      };
+    };
+    const images = [makeImage(0, 255), makeImage(1, 0)];
+    const doc: AdmModelDocument = {
+      asset: {}, scene: 0, scenes: [], nodes: [], meshes: [], accessors: [], bufferViews: [],
+      textures: [{ source: 0, fallbackSource: 1 }],
+    };
+    const material: AdmMaterial = { extensions: { ADM_material_system_v1: {
+      version: '1.0.0', family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+      features: [{ id: 'adm.feature.anisotropy', version: '1.0.0', instanceId: 'direction',
+        required: true, parameters: { strength: 0.8, direction_texture: { index: 0 } } }],
+      vertexBindings: [],
+    } } };
+    const built = buildAdmPbrMaterial(material, doc, images);
+    assert.ok(built.material instanceof THREE.MeshPhysicalMaterial);
+    const map = built.textureMaps.anisotropyDirectionMap;
+    assert.ok(map);
+    const uniforms = built.material.userData.admMaterialSystemUniforms;
+    const sourceImages = images.map((image) => image.threeTexture.image);
+    const update = () => applyAdmPbrMaterialSystemAnimation(built.material, material, undefined, built.textureMaps, true);
+    try {
+      assert.equal(built.material.anisotropy, 0);
+      assert.equal(built.material.userData.admMaterialSystemUniforms.uAdmDirectionEnabled.value, 0);
+      images[0].previewState = 'ready';
+      update();
+      assert.equal(built.material.anisotropy, 0.8);
+      assert.equal(uniforms.uAdmDirectionMap.value.image, images[0].threeTexture.image);
+      images[1].previewState = 'ready';
+      update();
+      assert.equal(uniforms.uAdmDirectionMap.value.image, images[1].threeTexture.image);
+      images[1].previewState = 'unavailable';
+      update();
+      assert.equal(uniforms.uAdmDirectionMap.value.image, images[0].threeTexture.image);
+      images[0].previewState = 'unavailable';
+      update();
+      assert.equal(built.material.anisotropy, 0);
+      assert.equal(built.material.userData.admMaterialSystemUniforms.uAdmDirectionEnabled.value, 0);
+      assert.deepEqual(images.map((image) => image.threeTexture.image), sourceImages);
+    } finally {
+      built.material.dispose();
+      images.forEach((image) => {
+        image.clonedTextures?.forEach((texture) => texture.dispose());
+        image.threeTexture.dispose();
+      });
+    }
+  });
+  it('renders omitted family parameters like their explicit registry defaults', () => {
+    const doc: AdmModelDocument = {
+      asset: {}, scene: 0, scenes: [], nodes: [], meshes: [], bufferViews: [], accessors: [],
+    };
+    const families: Array<{ id: string; parameters: AdmMaterialSystemExt['family']['parameters'] }> = [
+      { id: 'adm.family.organic', parameters: { subsurface_color: [1, 0.5, 0.35] } },
+      { id: 'adm.family.fiber', parameters: { fiber_tint: [0.9, 0.85, 0.8], anisotropy_strength: 0.4 } },
+      { id: 'adm.family.water', parameters: { water_tint: [0.02, 0.12, 0.24], surface_roughness: 0.08 } },
+    ];
+    for (const family of families) {
+      const create = (parameters: AdmMaterialSystemExt['family']['parameters']): AdmMaterial => ({
+        extensions: { ADM_material_system_v1: {
+          version: '1.0.0', family: { id: family.id, version: '1.0.0', parameters },
+          features: [], vertexBindings: [],
+        } },
+      });
+      const implicit = create({});
+      const explicit = create(family.parameters);
+      const actual = buildAdmPbrMaterial(implicit, doc, []);
+      const expected = buildAdmPbrMaterial(explicit, doc, []);
+      try {
+        assert.deepEqual(actual.material.color.toArray(), expected.material.color.toArray(), family.id);
+        assert.equal(actual.material.roughness, expected.material.roughness, family.id);
+        if (actual.material instanceof THREE.MeshPhysicalMaterial
+          && expected.material instanceof THREE.MeshPhysicalMaterial) {
+          assert.equal(actual.material.anisotropy, expected.material.anisotropy, family.id);
+        }
+        applyAdmPbrMaterialSystemAnimation(actual.material, implicit, undefined, actual.textureMaps, true);
+        assert.deepEqual(actual.material.color.toArray(), expected.material.color.toArray(), family.id);
+      } finally {
+        actual.material.dispose();
+        expected.material.dispose();
+      }
+    }
+  });
+
+  it('reports screen-space transmission and thin backlighting as approximations', () => {
+    const system: AdmMaterialSystemExt = {
+      version: '1.0.0', family: { id: 'adm.family.transmission', version: '1.0.0', parameters: {} },
+      features: [{ id: 'adm.feature.thin_transmission', version: '1.0.0', instanceId: 'thin',
+        required: true, parameters: {} }], vertexBindings: [],
+    };
+    const report = evaluateMaterialSystemCapabilities(system);
+    assert.equal(report.overallStatus, 'PREVIEW_APPROXIMATION');
+    assert.equal(report.entries.find((entry) => entry.kind === 'family')?.status, 'PREVIEW_APPROXIMATION');
+    assert.equal(report.entries.find((entry) => entry.id === 'adm.feature.thin_transmission')?.status,
+      'PREVIEW_APPROXIMATION');
+  });
+
   it('rejects unrendered required features and reports optional fallback and repeated instances', () => {
     const system: AdmMaterialSystemExt = {
       version: '1.0.0',
@@ -85,6 +193,16 @@ describe('ADM material-system validation', () => {
     assert.match(result.required[0], /anti_tiling@1\.0\.0\/anti/);
     assert.match(result.optional[0], /clearcoat@1\.0\.0\/second/);
 
+    system.features = [
+      { id: 'adm.feature.uv_transform', version: '1.0.0', instanceId: 'uv1', required: true },
+      { id: 'adm.feature.uv_transform', version: '1.0.0', instanceId: 'uv2', required: false },
+    ];
+    result = materialSystemPreviewSupport(doc);
+    assert.match(result.optional[0], /uv_transform@1\.0\.0\/uv2.*MATERIAL_UV_TRANSFORM_OMITTED/);
+    system.features[1].required = true;
+    assert.match(materialSystemPreviewSupport(doc).required[0], /multiple instances are not rendered/);
+    assert.equal(evaluateMaterialSystemCapabilities(system).overallStatus, 'UNSUPPORTED_CAPABILITY');
+
     system.features = [{ id: 'adm.feature.unknown', version: '1.0.0', instanceId: 'unknown', required: false }];
     result = materialSystemPreviewSupport(doc);
     assert.equal(result.required.length, 1, 'unknown optional features have no known fallback');
@@ -106,10 +224,166 @@ describe('ADM material-system validation', () => {
     }];
     system.vertexBindings = [];
     result = materialSystemPreviewSupport(doc);
-    assert.match(result.optional[0], /UV2.*MATERIAL_MACRO_NORMAL_OMITTED/);
+    assert.deepEqual(result.optional, []);
     system.features[0].required = true;
     result = materialSystemPreviewSupport(doc);
-    assert.match(result.required[0], /UV2/);
+    assert.deepEqual(result.required, []);
+
+    system.features = [{
+      id: 'adm.feature.tint_palette', version: '1.0.0', instanceId: 'palette', required: false,
+      parameters: { palette_texture: { index: 0 }, palette_size: 4 },
+    }];
+    result = materialSystemPreviewSupport(doc);
+    assert.match(result.optional[0], /MATERIAL_TINT_PALETTE_OMITTED/);
+    system.features[0].required = true;
+    result = materialSystemPreviewSupport(doc);
+    assert.match(result.required[0], /exactly one TINT binding/);
+    system.vertexBindings = [{ attribute: 'COLOR_0', channel: 'R', semantic: 'TINT' }];
+    assert.deepEqual(materialSystemPreviewSupport(doc).required, []);
+    system.vertexBindings.push({ attribute: 'COLOR_1', channel: 'R', semantic: 'TINT' });
+    assert.match(materialSystemPreviewSupport(doc).required[0], /exactly one TINT binding/);
+
+    system.vertexBindings = [];
+    system.features = [{
+      id: 'adm.feature.parallax_mapping', version: '1.0.0', instanceId: 'parallax', required: true,
+    }];
+    assert.match(materialSystemPreviewSupport(doc).required[0], /only for the Layered Surface family/);
+    assert.equal(evaluateMaterialSystemCapabilities(system).overallStatus, 'UNSUPPORTED_CAPABILITY');
+    system.features[0].required = false;
+    assert.match(materialSystemPreviewSupport(doc).optional[0], /MATERIAL_PARALLAX_DISABLED/);
+    system.family.id = 'adm.family.layered_surface';
+    assert.deepEqual(materialSystemPreviewSupport(doc), { required: [], optional: [] });
+    assert.equal(evaluateMaterialSystemCapabilities(system).overallStatus, 'PREVIEW_APPROXIMATION');
+  });
+
+  it('reports unsupported effect-mask targets and applies supported optional fallbacks', () => {
+    const system: AdmMaterialSystemExt = {
+      version: '1.0.0', family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+      features: [{ id: 'adm.feature.dirt', version: '1.0.0', instanceId: 'dirt', required: true }],
+      vertexBindings: [{
+        attribute: 'COLOR_0', channel: 'R', semantic: 'EFFECT_MASK',
+        featureInstanceId: 'dirt', parameterId: 'tint',
+      }],
+    };
+    const doc: AdmModelDocument = {
+      asset: {}, scene: 0, scenes: [], nodes: [], meshes: [], bufferViews: [], accessors: [],
+      materials: [{ extensions: { ADM_material_system_v1: system } }],
+    };
+    assert.match(materialSystemPreviewSupport(doc).required[0], /effect-mask vertex bindings are not rendered/);
+    assert.equal(evaluateMaterialSystemCapabilities(system).overallStatus, 'UNSUPPORTED_CAPABILITY');
+    system.features[0].required = false;
+    assert.match(materialSystemPreviewSupport(doc).optional[0], /MATERIAL_DIRT_OMITTED/);
+    system.features.push({ ...system.features[0], instanceId: 'second' });
+    assert.equal(omitUnsupportedOptionalSurfaceFeatures(system)?.features.length, 0,
+      'an omitted first instance must not promote a later optional duplicate');
+    system.features.pop();
+    system.vertexBindings[0].parameterId = 'strength';
+    assert.deepEqual(materialSystemPreviewSupport(doc), { required: [], optional: [] });
+    system.features[0].id = 'adm.feature.edge_wear';
+    system.vertexBindings[0].parameterId = 'mask_texture';
+    assert.match(materialSystemPreviewSupport(doc).optional[0], /registered feature fallback is not applied/);
+  });
+
+  it('rejects required direction maps and applies registered optional fallbacks', () => {
+    const system: AdmMaterialSystemExt = {
+      version: '1.0.0', family: { id: 'adm.family.fiber', version: '1.0.0', parameters: { anisotropy_strength: 0.8 } },
+      features: [{
+        id: 'adm.feature.fiber_direction', version: '1.0.0', instanceId: 'direction', required: true,
+        parameters: { direction_texture: { index: 0 }, direction: [0, 1] },
+      }],
+      vertexBindings: [],
+    };
+    const material: AdmMaterial = { extensions: { ADM_material_system_v1: system } };
+    const doc: AdmModelDocument = {
+      asset: {}, scene: 0, scenes: [], nodes: [], meshes: [], bufferViews: [], accessors: [], materials: [material],
+    };
+    assert.match(materialSystemPreviewSupport(doc).required[0], /direction textures are not fully verified/);
+    assert.equal(evaluateMaterialSystemCapabilities(system).overallStatus, 'UNSUPPORTED_CAPABILITY');
+    system.features[0].required = false;
+    assert.match(materialSystemPreviewSupport(doc).optional[0], /MATERIAL_FIBER_MESH_TANGENT_FALLBACK/);
+    const fiber = buildAdmPbrMaterial(material, doc, []).material;
+    assert.ok(fiber instanceof THREE.MeshPhysicalMaterial);
+    assert.equal(fiber.anisotropyRotation, 0);
+    fiber.dispose();
+
+    system.features = [{
+      id: 'adm.feature.anisotropy', version: '1.0.0', instanceId: 'aniso', required: false,
+      parameters: { strength: 0.8, direction_texture: { index: 0 } },
+    }];
+    system.features[0].required = true;
+    assert.match(materialSystemPreviewSupport(doc).required[0], /direction textures are not fully verified/);
+    system.features[0].required = false;
+    assert.match(materialSystemPreviewSupport(doc).optional[0], /MATERIAL_ANISOTROPY_ISOTROPIC_FALLBACK/);
+    system.features.push({
+      id: 'adm.feature.fiber_direction', version: '1.0.0', instanceId: 'direction', required: false,
+      parameters: { direction_texture: { index: 0 }, direction: [0, 1] },
+    });
+
+    const built = buildAdmPbrMaterial(material, doc, []);
+    const isotropic = built.material;
+    assert.ok(isotropic instanceof THREE.MeshPhysicalMaterial);
+    assert.equal(isotropic.anisotropy, 0);
+    assert.equal(isotropic.userData.admMaterialSystemUniforms.uAdmFiberParams.value.x, 0);
+    assert.equal(isotropic.anisotropyRotation, 0);
+    assert.equal(isotropic.userData.admMaterialSystemUniforms.uAdmFiberParams.value.y, 0);
+    const version = isotropic.version;
+    applyAdmPbrMaterialSystemAnimation(isotropic, material, undefined, built.textureMaps, true);
+    assert.equal(isotropic.version, version, 'fallback must not toggle the shader variant every frame');
+    system.features[0].parameters = { strength: 0.8 };
+    system.features[1].parameters = { direction: [0, 1] };
+    applyAdmPbrMaterialSystemAnimation(isotropic, material, undefined, built.textureMaps, true);
+    assert.equal(isotropic.anisotropy, 0.8);
+    assert.equal(isotropic.anisotropyRotation, Math.PI / 2);
+    isotropic.dispose();
+
+    system.family = { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} };
+    system.features[0].parameters = { strength: 0.8, direction_texture: { index: 0 } };
+    system.features[0].required = true;
+    system.features[1].parameters = { direction_texture: { index: 0 } };
+    system.features[1].required = true;
+    assert.match(materialSystemPreviewSupport(doc).required[0], /direction textures are not fully verified/);
+    assert.equal(evaluateMaterialSystemCapabilities(system).overallStatus, 'UNSUPPORTED_CAPABILITY');
+    system.features.shift();
+    assert.match(materialSystemPreviewSupport(doc).required[0], /direction textures are not fully verified/);
+  });
+
+  it('reports layered preview limits with extended weight-map UV sets', () => {
+    const system: AdmMaterialSystemExt = {
+      version: '1.0.0',
+      family: { id: 'adm.family.layered_surface', version: '1.0.0', parameters: {},
+        layers: [{ id: 'base', parameters: { base_color_texture: { index: 0, texCoord: 7 } } }] },
+      features: [{ id: 'adm.feature.vertex_masks', version: '1.0.0', instanceId: 'weights', required: true,
+        parameters: { weight_mode: 'TEXTURE_RGBA', weight_texture: { index: 0, texCoord: 7 } } }],
+      vertexBindings: [],
+    };
+    const doc: AdmModelDocument = {
+      asset: {}, scene: 0, scenes: [], nodes: [], meshes: [], bufferViews: [], accessors: [],
+      materials: [{ extensions: { ADM_material_system_v1: system } }],
+    };
+    const report = evaluateMaterialSystemCapabilities(system);
+    assert.match(report.entries.find((entry) => entry.kind === 'family')?.reason ?? '', /UV attribute limits/);
+    assert.equal(report.entries.find((entry) => entry.kind === 'family')?.status, 'PREVIEW_APPROXIMATION');
+    assert.deepEqual(materialSystemPreviewSupport(doc), { required: [], optional: [] });
+    system.features[0].required = false;
+    assert.deepEqual(materialSystemPreviewSupport(doc), { required: [], optional: [] });
+    system.features[0].parameters!.weight_mode = 'VERTEX_ONLY';
+    assert.deepEqual(materialSystemPreviewSupport(doc), { required: [], optional: [] });
+  });
+
+  it('only reserves a weight-map UV attribute when the weight texture is sampled', () => {
+    const material: AdmMaterial = { extensions: { ADM_material_system_v1: {
+      version: '1.0.0', family: { id: 'adm.family.layered_surface', version: '1.0.0',
+        parameters: {}, layers: [{ id: 'base', parameters: { normal_texture: { index: 0, texCoord: 2 } } }] },
+      features: [{ id: 'adm.feature.vertex_masks', version: '1.0.0', instanceId: 'weights', required: true,
+        parameters: { weight_mode: 'VERTEX_ONLY', weight_texture: { index: 0, texCoord: 7 } } }],
+      vertexBindings: [],
+    } } };
+    const feature = material.extensions!.ADM_material_system_v1!.features[0];
+    assert.deepEqual(layeredExtendedUvSets(material), [2]);
+    feature.parameters!.weight_mode = 'TEXTURE_RGBA';
+    assert.deepEqual(layeredExtendedUvSets(material), [2, 7]);
+    feature.parameters!.weight_texture = { index: 0, texCoord: 2 };
+    assert.deepEqual(layeredExtendedUvSets(material), [2]);
   });
 
   it('accepts a registry-backed payload and detects when it requires the extension', () => {
@@ -532,6 +806,12 @@ describe('ADM material-system validation', () => {
     });
     assert.equal(pbrReport.overallStatus, 'FULLY_IMPLEMENTED');
     assert.ok(pbrReport.unverifiedTargets.includes('PS5'));
+    const layeredReport = evaluateMaterialSystemCapabilities({
+      family: { id: 'adm.family.layered_surface', version: '1.0.0', layers: [] },
+      features: [], vertexBindings: [],
+    });
+    assert.equal(layeredReport.overallStatus, 'PREVIEW_APPROXIMATION');
+    assert.match(layeredReport.entries[0].reason, /texture atlases/);
 
     const waterMissingDepth = evaluateMaterialSystemCapabilities({
       version: '1.0.0',
@@ -551,7 +831,7 @@ describe('ADM material-system validation', () => {
         .map((id) => ({ id: `adm.feature.${id}` })),
     }, { scene_depth: true, scene_reflection: true, scene_refraction: true });
     assert.ok(waterWithResources.entries.some(
-      (e) => e.id === 'scene_reflection' && e.status === 'RUNTIME_RESOURCE_UNAVAILABLE'));
+      (e) => e.id === 'scene_reflection' && e.status === 'PREVIEW_APPROXIMATION'));
     assert.ok(!waterWithResources.entries.some(
       (e) => e.id === 'scene_depth' || e.id === 'scene_refraction'));
     for (const entry of waterWithResources.entries.filter((e) => e.kind === 'feature')) {
@@ -567,6 +847,8 @@ describe('ADM material-system validation', () => {
       vertexBindings: [],
     });
     assert.equal(refOnlyReport.overallStatus, 'REFERENCE_ONLY');
+    assert.match(refOnlyReport.entries.find((entry) => entry.id === 'adm.feature.parallax_self_shadow')?.reason ?? '',
+      /not rendered in Studio; material-system reference conformance is not established/);
 
     const unsupportedReport = evaluateMaterialSystemCapabilities({
       version: '1.0.0',
@@ -577,10 +859,44 @@ describe('ADM material-system validation', () => {
     assert.equal(unsupportedReport.overallStatus, 'UNSUPPORTED_CAPABILITY');
   });
 
+  it('does not report omitted feature instances or unbound tint palettes as fully supported', () => {
+    const family = { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} };
+    const duplicate = evaluateMaterialSystemCapabilities({
+      family,
+      features: [
+        { id: 'adm.feature.clearcoat', version: '1.0.0', instanceId: 'first', parameters: {} },
+        { id: 'adm.feature.clearcoat', version: '1.0.0', instanceId: 'second', parameters: {} },
+      ],
+      vertexBindings: [],
+    });
+    assert.equal(duplicate.overallStatus, 'UNSUPPORTED_CAPABILITY');
+    assert.equal(duplicate.entries.find((entry) => entry.instanceId === 'first')?.status, 'FULLY_IMPLEMENTED');
+    assert.match(duplicate.entries.find((entry) => entry.instanceId === 'second')?.reason ?? '', /multiple instances/);
+
+    const tint = evaluateMaterialSystemCapabilities({
+      family,
+      features: [{ id: 'adm.feature.tint_palette', version: '1.0.0', instanceId: 'tint', parameters: {} }],
+      vertexBindings: [],
+    });
+    assert.equal(tint.overallStatus, 'UNSUPPORTED_CAPABILITY');
+    assert.match(tint.entries.find((entry) => entry.id === 'adm.feature.tint_palette')?.reason ?? '',
+      /palette texture and exactly one TINT binding/);
+
+    for (const id of ['detail_maps', 'uv_transform']) {
+      const report = evaluateMaterialSystemCapabilities({
+        family, features: [{ id: `adm.feature.${id}`, instanceId: id }], vertexBindings: [],
+      });
+      assert.equal(report.overallStatus, 'PREVIEW_APPROXIMATION');
+      assert.match(report.entries.find((entry) => entry.instanceId === id)?.reason ?? '',
+        id === 'detail_maps' ? /Studio WebGL reference/ : /arena animation does not support interactive surfaces/);
+    }
+  });
+
   it('validates all 7 Material Laboratory .adm fixtures and compatibility_matrix.json', async () => {
     const { readFileSync } = await import('node:fs');
     const { resolve } = await import('node:path');
     const { parseAndValidateAdm } = await import('../validator');
+    const { ADM_WEBGPU_SUPPORTED_FEATURES } = await import('../webgpuPbrMaterial');
     const repoRoot = resolve(import.meta.dirname, '../../../../');
     const matrix = JSON.parse(
       readFileSync(resolve(repoRoot, 'adm-standard/materials/compatibility_matrix.json'), 'utf-8')
@@ -588,6 +904,19 @@ describe('ADM material-system validation', () => {
     assert.equal(matrix.families.length, 7);
     assert.equal(matrix.modules.length, 33);
     assert.equal(matrix.eightLayerDecision, 'REJECTED');
+    const webgpuFeatures = new Set<string>(ADM_WEBGPU_SUPPORTED_FEATURES);
+    for (const family of matrix.families) {
+      assert.equal(
+        family.admStudioWebGPU,
+        family.id === 'adm.family.standard_pbr' ? 'PREVIEW_APPROXIMATION' : 'UNSUPPORTED_CAPABILITY',
+      );
+    }
+    for (const module of matrix.modules) {
+      assert.equal(
+        module.admStudioWebGPU,
+        webgpuFeatures.has(module.id) ? 'PREVIEW_APPROXIMATION' : 'UNSUPPORTED_CAPABILITY',
+      );
+    }
     for (const fam of matrix.families) {
       const fixtureBytes = readFileSync(resolve(repoRoot, fam.fixture));
       const result = parseAndValidateAdm(new Uint8Array(fixtureBytes), fam.fixture);
@@ -596,6 +925,89 @@ describe('ADM material-system validation', () => {
       assert.equal(result.kind, 'adm');
       assert.ok(result.doc && 'materials' in result.doc && result.doc.materials?.[0]?.extensions?.ADM_material_system_v1);
       assert.equal(result.doc.materials[0].extensions.ADM_material_system_v1.family.id, fam.id);
+      if (fam.id === 'adm.family.water') {
+        assert.ok(result.doc && 'meshes' in result.doc);
+        assert.ok(result.doc.nodes?.some((node) => node.name === 'lab_water_shore_bed'));
+        assert.ok(result.doc.nodes?.some((node) => node.name === 'lab_water_reflection_buoy'));
+        assert.ok(result.doc.materials?.some((material) => material.name === 'lab_water_shore_sand'));
+        const waterParameters = result.doc.materials?.[0]?.extensions?.ADM_material_system_v1.family.parameters;
+        assert.equal(waterParameters?.clarity_m, 0.5);
+        const depthFeature = result.doc.materials?.[0]?.extensions?.ADM_material_system_v1.features
+          .find((feature) => feature.id === 'adm.feature.water_depth_absorption');
+        assert.equal(depthFeature?.parameters?.clarity_m, waterParameters?.clarity_m);
+        const primitive = result.doc.meshes?.[0]?.primitives[0];
+        assert.ok(primitive);
+        const normalAccessor = primitive.attributes.NORMAL;
+        const indexAccessor = primitive.indices;
+        if (normalAccessor === undefined || indexAccessor === undefined) {
+          throw new Error('Water fixture requires normal and index accessors');
+        }
+        const positions = decodeAccessorFlat(result.doc, result.chunks, primitive.attributes.POSITION);
+        const normals = decodeAccessorFlat(result.doc, result.chunks, normalAccessor);
+        const indices = decodeAccessorFlat(result.doc, result.chunks, indexAccessor);
+        assert.ok(positions && normals && indices);
+        assert.equal(positions.count, 49 * 49);
+        assert.equal(normals.count, positions.count);
+        assert.equal(indices.count, 48 * 48 * 6);
+        for (let index = 0; index < positions.count; index++) {
+          const positionY = positions.array[index * 3 + 1];
+          const normalY = normals.array[index * 3 + 1];
+          assert.ok(positionY !== undefined && normalY !== undefined);
+          assert.ok(Math.abs(positionY) <= 1e-6, 'water vertices lie in the +Y-up surface plane');
+          assert.ok(normalY > 0.99, 'water normals face +Y');
+        }
+        const basinPrimitive = result.doc.meshes?.[1]?.primitives[0];
+        assert.ok(basinPrimitive);
+        const basin = decodeAccessorFlat(result.doc, result.chunks, basinPrimitive.attributes.POSITION);
+        assert.ok(basin);
+        const centerDepthY = basin.array[(12 * 25 + 12) * 3 + 1];
+        assert.ok(centerDepthY !== undefined);
+        assert.ok(Math.abs(centerDepthY + 1.0) <= 1e-6, 'water basin reaches one meter below the surface');
+        const stoneMesh = result.doc.meshes?.[2];
+        assert.ok(stoneMesh);
+        const stonePrimitive = stoneMesh.primitives[0];
+        assert.ok(stonePrimitive);
+        const stoneIndexAccessor = stonePrimitive.indices;
+        if (stoneIndexAccessor === undefined) {
+          throw new Error('Water fixture sphere is missing indices');
+        }
+        const stonePositions = decodeAccessorFlat(
+          result.doc, result.chunks, stonePrimitive.attributes.POSITION
+        );
+        const stoneIndices = decodeAccessorFlat(result.doc, result.chunks, stoneIndexAccessor);
+        if (!stonePositions || !stoneIndices) {
+          throw new Error('Water fixture sphere is missing position or index data');
+        }
+        const position = (vertex: number, axis: number): number => {
+          const value = stonePositions.array[vertex * 3 + axis];
+          if (value === undefined) {
+            throw new Error(`Water fixture sphere is missing position ${vertex}:${axis}`);
+          }
+          return value;
+        };
+        for (let index = 0; index < stoneIndices.count; index += 3) {
+          const a = stoneIndices.array[index];
+          const b = stoneIndices.array[index + 1];
+          const c = stoneIndices.array[index + 2];
+          if (a === undefined || b === undefined || c === undefined) {
+            throw new Error(`Water fixture sphere is missing triangle ${index / 3}`);
+          }
+          const ax = position(a, 0);
+          const ay = position(a, 1);
+          const az = position(a, 2);
+          const ux = position(b, 0) - ax;
+          const uy = position(b, 1) - ay;
+          const uz = position(b, 2) - az;
+          const vx = position(c, 0) - ax;
+          const vy = position(c, 1) - ay;
+          const vz = position(c, 2) - az;
+          const crossX = uy * vz - uz * vy;
+          const crossY = uz * vx - ux * vz;
+          const crossZ = ux * vy - uy * vx;
+          assert.ok(crossX ** 2 + crossY ** 2 + crossZ ** 2 > 1e-12,
+            `water fixture sphere triangle ${index / 3} is non-degenerate`);
+        }
+      }
     }
   });
 });

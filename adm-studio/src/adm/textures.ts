@@ -77,6 +77,8 @@ export interface DecodedTextureInfo {
   isCompressedGpuFormat: boolean;
   strictValid: boolean;
   strictError?: string;
+  previewState?: 'pending' | 'ready' | 'unavailable';
+  previewError?: string;
   fallbackImageIndex?: number;
   externalUri?: string;
   externalSha256?: string;
@@ -1830,6 +1832,8 @@ export function decodeAllAdmModelImages(
         threeTexture: dummyTex,
         isCompressedGpuFormat: img.mimeType === MIME_KTX2 || img.mimeType === MIME_DDS,
         strictValid: true,
+        previewState: 'unavailable',
+        previewError: 'External image has not been loaded into the preview.',
         externalUri: img.uri,
         externalSha256: img.sha256,
       });
@@ -1876,6 +1880,7 @@ export function decodeAllAdmModelImages(
             mipLevels: info.levels.length, byteLength: rawBytes.byteLength, chunkId, rawBytes,
             rgbaPixels: null, previewUrl: '', mipPreviews: [], threeTexture: dummyTex,
             isCompressedGpuFormat: true, strictValid, strictError,
+            previewState: 'unavailable', previewError: error.message,
           });
           return;
         }
@@ -1949,6 +1954,7 @@ export function decodeAllAdmModelImages(
           isCompressedGpuFormat: info.kind !== 'RGBA8' && info.kind !== 'R8' && info.kind !== 'R16',
           strictValid,
           strictError,
+          previewState: 'ready',
         });
         return;
       }
@@ -1975,6 +1981,8 @@ export function decodeAllAdmModelImages(
         isCompressedGpuFormat: true,
         strictValid: false,
         strictError,
+        previewState: 'unavailable',
+        previewError: strictError || 'Invalid GPU texture container.',
       });
       return;
     }
@@ -2012,6 +2020,8 @@ export function decodeAllAdmModelImages(
       isCompressedGpuFormat: false,
       strictValid: !portableErr,
       strictError: portableErr?.message,
+      previewState: previewUrl ? 'pending' : 'unavailable',
+      previewError: previewUrl ? undefined : 'Image data is unavailable.',
       clonedTextures: [],
     };
 
@@ -2048,6 +2058,13 @@ export function decodeAllAdmModelImages(
             cTex.flipY = false;
             cTex.needsUpdate = true;
           }
+          entryObj.previewState = 'ready';
+          entryObj.previewError = undefined;
+          onAsyncImageLoaded?.();
+        }, undefined, () => {
+          entryObj.previewState = 'unavailable';
+          entryObj.previewError = `Browser failed to decode ${name}.`;
+          console.warn(`ADM Studio: ${entryObj.previewError}`);
           onAsyncImageLoaded?.();
         })
       : new THREE.Texture();

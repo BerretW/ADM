@@ -4,11 +4,32 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { blendLayerSurface } from '../shaders';
+import { blendLayerSurface, triplanarCoordinates } from '../shaders';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..');
 
 describe('ADM material-system reference math', () => {
+  it('uses signed right-handed triplanar frames and normalized axis weights', () => {
+    const cases = [
+      { normal: [1, 0, 0], uv: [[-6, 4], [2, -6], [2, 4]], weights: [1, 0, 0] },
+      { normal: [-1, 0, 0], uv: [[6, 4], [2, -6], [2, 4]], weights: [1, 0, 0] },
+      { normal: [0, -1, 0], uv: [[-6, 4], [2, 6], [2, 4]], weights: [0, 1, 0] },
+      { normal: [0, 0, -1], uv: [[-6, 4], [2, -6], [-2, 4]], weights: [0, 0, 1] },
+      { normal: [0, 0, 0], uv: [[-6, 4], [2, -6], [2, 4]], weights: [0, 1, 0] },
+      { normal: [1, 2, 2], uv: [[-6, 4], [2, -6], [2, 4]], weights: [1 / 33, 16 / 33, 16 / 33] },
+    ] as const;
+    for (const testCase of cases) {
+      const actual = triplanarCoordinates([1, 2, 3], testCase.normal, 2, 4);
+      assert.deepEqual(actual.uv, testCase.uv);
+      actual.weights.forEach((value, i) => assert.ok(Math.abs(value - testCase.weights[i]) < 1e-14));
+    }
+    assert.throws(() => triplanarCoordinates([1, 2, 3], [0, 1, 0], 0), /Invalid/);
+    assert.throws(() => triplanarCoordinates([1, 2, 3], [0, 1, 0], 1, 17), /Invalid/);
+    assert.throws(() => triplanarCoordinates([1, 2, 3], [0, Number.NaN, 0]), /Invalid/);
+    assert.throws(() => triplanarCoordinates([1e308, 0, 0], [1, 0, 0], 1000), /numeric range/);
+    assert.deepEqual(triplanarCoordinates([1, 2, 3], [1e308, 1e308, 0]).weights, [0.5, 0.5, 0]);
+  });
+
   it('matches the shared linear layer-composition vectors', () => {
     const fixturePath = path.join(
       repoRoot,
