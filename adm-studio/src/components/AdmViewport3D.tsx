@@ -77,6 +77,7 @@ import {
   disposeAdmMaterialShaderUniforms,
   updateAdmMaterialShaderUniforms,
 } from '../adm/viewportShader';
+import type { AdmVertexControlAnimationValues } from '../adm/webgpuPbrMaterial';
 
 export type { VertexPreviewMode, IkRoomSettings, EmissiveThemeId };
 
@@ -141,6 +142,7 @@ interface AdmWebGpuViewportBinding {
   source: THREE.MeshStandardMaterial;
   syncFromSource: () => void;
   applyAnimation: (overrides?: readonly MaterialSystemAnimationOverride[]) => void;
+  applyVertexControlAnimation: (values?: AdmVertexControlAnimationValues) => void;
 }
 
 // Reusable module-scope math objects to avoid GC in animation loop
@@ -1606,6 +1608,39 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
             } else if (t.kind === 'shaderParameter' && t.materialId && t.parameter) {
               const matIdx = matAnimIdMap.get(t.materialId);
               if (matIdx !== undefined) {
+                if (['tintOffset', 'normalMultiplier', 'reflectionMultiplier', 'wetnessOffset']
+                  .includes(t.parameter)) {
+                  try {
+                    if (ch.path !== 'value' || sampled.length !== 1) {
+                      throw new Error('vertex-control animation channels must use scalar value output');
+                    }
+                    const targetMaterial = docModel?.materials?.[matIdx];
+                    const extension = targetMaterial?.extensions?.ADM_vertex_control_v1;
+                    if (!extension) {
+                      throw new Error(`material ${t.materialId} has no ADM_vertex_control_v1 payload`);
+                    }
+                    if (!docModel?.extensionsRequired?.includes('ADM_vertex_control_v1')) {
+                      throw new Error('model does not require ADM_vertex_control_v1 for its animation target');
+                    }
+                    const shaderId = targetMaterial.shader?.id ?? 'adm.pbr.metallic_roughness';
+                    const shaderVersion = targetMaterial.shader?.version ?? '1.0.0';
+                    if (t.shaderId !== shaderId || t.shaderVersion !== shaderVersion) {
+                      throw new Error('vertex-control animation shader identity does not match the material');
+                    }
+                    const bounds = t.parameter === 'tintOffset' ? [-1024, 1024]
+                      : t.parameter === 'wetnessOffset' ? [-1, 1] : [0, 4];
+                    if (!Number.isFinite(sampled[0]) || sampled[0] < bounds[0] || sampled[0] > bounds[1]) {
+                      throw new Error(`vertex-control animation parameter ${t.parameter} is outside its registered range`);
+                    }
+                  } catch (error) {
+                    const warningKey = `${t.materialId}:${ch.sampler}:${String(error)}`;
+                    if (!materialSystemAnimationWarnings.has(warningKey)) {
+                      materialSystemAnimationWarnings.add(warningKey);
+                      console.error(`ADM Studio: vertex-control animation channel rejected: ${String(error)}`);
+                    }
+                    continue;
+                  }
+                }
                 if (t.parameter === 'layer_factor') {
                   animatedLayerFactors.set(matIdx, THREE.MathUtils.clamp(sampled[0], 0, 1));
                 }
@@ -1834,6 +1869,15 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
           if (webgpuBinding) {
             webgpuBinding.syncFromSource();
             webgpuBinding.applyAnimation(animatedMaterialSystemParams.get(idx));
+            const vertexControlAnimations: AdmVertexControlAnimationValues = {};
+            for (const parameter of [
+              'tintOffset', 'normalMultiplier', 'reflectionMultiplier', 'wetnessOffset',
+            ] as const) {
+              if (animSh[parameter] !== undefined) {
+                vertexControlAnimations[parameter] = animSh[parameter];
+              }
+            }
+            webgpuBinding.applyVertexControlAnimation(vertexControlAnimations);
           }
 
           if (!st.visibility.forceShaderFallback && official && previewMode === 'OFF') {
@@ -3512,8 +3556,9 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
           materials.set(source, {
             material: built.material,
             source,
-            syncFromSource: () => syncAdmWebGpuPbrMaterial(built.material, source),
+            syncFromSource: () => syncAdmWebGpuPbrMaterial(built.material, source, built.alphaState),
             applyAnimation: built.applyAnimation,
+            applyVertexControlAnimation: built.applyVertexControlAnimation,
           });
         });
 

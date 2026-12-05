@@ -112,7 +112,13 @@ describe('ADM 1.0 Normative Humanoid Generator & Skinning Test Suite (§2, §10,
     const material = parsed.doc!.materials![0];
     material.animationId = 'body';
     material.baseColorTexture = { index: 0 };
+    material.shader = { id: 'adm.pbr.metallic_roughness', version: '1.0.0' };
+    parsed.doc!.extensionsUsed = [...new Set([...(parsed.doc!.extensionsUsed ?? []), 'ADM_vertex_control_v1'])];
+    parsed.doc!.extensionsRequired = [...new Set([...(parsed.doc!.extensionsRequired ?? []), 'ADM_vertex_control_v1'])];
     material.extensions ??= {};
+    material.extensions.ADM_vertex_control_v1 = {
+      parameters: { tintOffset: 0, normalMultiplier: 1, reflectionMultiplier: 1, wetnessOffset: 0 },
+    };
     material.extensions.ADM_material_system_v1 = {
       version: '1.0.0',
       family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
@@ -129,14 +135,18 @@ describe('ADM 1.0 Normative Humanoid Generator & Skinning Test Suite (§2, §10,
     const timeView = builder.addFloat32View([0, 1], 1, 'ANIM');
     const valueView = builder.addFloat32View([1, 0, 0, 0, 0, 1], 3, 'ANIM');
     const offsetView = builder.addFloat32View([0, 0, 1, 0], 2, 'ANIM');
+    const tintOffsetView = builder.addFloat32View([0, 2], 1, 'ANIM');
     const animationDoc = {
       asset: { version: '1.0' },
+      extensionsUsed: ['ADM_vertex_control_v1'],
+      extensionsRequired: ['ADM_vertex_control_v1'],
       library: { id: 'arena-material', targetProfile: 'generic.v1', binding: 'EXACT' },
       clips: [{
         id: 'color', duration: 1, loop: 'ONCE', rootMotion: 'IN_PLACE',
         samplers: [
           { input: 0, output: 1, interpolation: 'LINEAR' },
           { input: 0, output: 2, interpolation: 'LINEAR' },
+          { input: 0, output: 3, interpolation: 'LINEAR' },
         ],
         channels: [{ sampler: 0, path: 'value', target: {
           kind: 'materialSystemParameter', materialId: 'body', scope: 'feature',
@@ -148,6 +158,9 @@ describe('ADM 1.0 Normative Humanoid Generator & Skinning Test Suite (§2, §10,
           familyId: 'adm.family.standard_pbr', familyVersion: '1.0.0',
           featureId: 'adm.feature.uv_transform', featureVersion: '1.0.0',
           instanceId: 'uv', parameterId: 'offset',
+        } }, { sampler: 2, path: 'value', target: {
+          kind: 'shaderParameter', materialId: 'body', shaderId: 'adm.pbr.metallic_roughness',
+          shaderVersion: '1.0.0', parameter: 'tintOffset',
         } }],
       }],
       bufferViews: builder.bufferViews,
@@ -155,6 +168,7 @@ describe('ADM 1.0 Normative Humanoid Generator & Skinning Test Suite (§2, §10,
         { bufferView: timeView, componentType: 'F32', type: 'SCALAR', count: 2 },
         { bufferView: valueView, componentType: 'F32', type: 'VEC3', count: 2 },
         { bufferView: offsetView, componentType: 'F32', type: 'VEC2', count: 2 },
+        { bufferView: tintOffsetView, componentType: 'F32', type: 'SCALAR', count: 2 },
       ],
     };
     const animation = parseAdmContainerBytes(writeAdmContainerBytes('AMA0', animationDoc, builder.buildChunks()), 'arena.adm_anim');
@@ -180,14 +194,17 @@ describe('ADM 1.0 Normative Humanoid Generator & Skinning Test Suite (§2, §10,
       assert.deepEqual(instance.materials[0].emissive.toArray(), [0.5, 0, 0.5]);
       assert.deepEqual(other.materials[0].emissive.toArray(), [0.2, 0.1, 0]);
       assert.equal(instance.materialBaseMaps[0].map!.offset.x, 0.5);
+      assert.equal(instance.vertexControlAnimationOverrides.get(0)?.tintOffset, 1);
       assert.equal(other.materialBaseMaps[0].map!.offset.x, 0.2);
       refreshArenaAdmMaterials(instance, false);
       assert.deepEqual(instance.materials[0].emissive.toArray(), [0.5, 0, 0.5]);
       assert.equal(instance.materialBaseMaps[0].map!.offset.x, 0.5);
       update(clip, 1);
       assert.deepEqual(instance.materials[0].emissive.toArray(), [0, 0, 1]);
+      assert.equal(instance.vertexControlAnimationOverrides.get(0)?.tintOffset, 2);
       update(null, 0);
       assert.deepEqual(instance.materials[0].emissive.toArray(), [0.2, 0.1, 0]);
+      assert.equal(instance.vertexControlAnimationOverrides.has(0), false);
       assert.equal(instance.materialBaseMaps[0].map!.offset.x, 0.2);
 
       const channel = clip.channels[0];
@@ -195,6 +212,16 @@ describe('ADM 1.0 Normative Humanoid Generator & Skinning Test Suite (§2, §10,
       const invalid = {
         ...clip,
         channels: [{ ...channel, materialTarget: { ...channel.materialTarget, instanceId: 'missing' } }],
+      };
+      const controlChannel = clip.channels.find((candidate) =>
+        candidate.targetKind === 'shaderParameter' && candidate.materialTarget?.parameter === 'tintOffset');
+      assert.ok(controlChannel?.materialTarget);
+      const mismatchedControl = {
+        ...clip,
+        channels: [{
+          ...controlChannel,
+          materialTarget: { ...controlChannel.materialTarget, shaderVersion: '9.0.0' },
+        }],
       };
       const errors: string[] = [];
       const originalError = console.error;
@@ -204,6 +231,10 @@ describe('ADM 1.0 Normative Humanoid Generator & Skinning Test Suite (§2, §10,
         update(invalid, 0.5);
         assert.equal(errors.length, 1);
         assert.match(errors[0], /missing\/factor.*stable owner does not exist/);
+        update(mismatchedControl, 0.5);
+        update(mismatchedControl, 0.5);
+        assert.equal(errors.length, 2);
+        assert.match(errors[1], /shader identity does not match the material/);
         assert.deepEqual(instance.materials[0].emissive.toArray(), [0.2, 0.1, 0]);
       } finally {
         console.error = originalError;

@@ -1,9 +1,9 @@
 import * as THREE from 'three/webgpu';
-import { float, uniform, vec4 } from 'three/tsl';
+import { attribute, float, uniform, vec2, vec3, vec4 } from 'three/tsl';
 import { createNativeWebGpuRenderer } from '../webgpuRenderer';
 import { createAdmTintPaletteNode, createAdmTriplanarCoordinates, createAdmTriplanarNormal } from '../webgpuMaterialNodes';
-import { createAdmWebGpuPbrMaterial } from '../webgpuPbrMaterial';
-import type { AdmMaterial, AdmMaterialSystemFeature } from '../types';
+import { createAdmVertexControlF0Node, createAdmWebGpuPbrMaterial } from '../webgpuPbrMaterial';
+import type { AdmMaterial, AdmMaterialSystemExt, AdmMaterialSystemFeature } from '../types';
 import type { AdmPbrTextureMaps } from '../pbrMaterial';
 
 export async function renderNativeWebGpuRepeatedUvFixture(): Promise<
@@ -84,6 +84,215 @@ export async function renderNativeWebGpuRepeatedUvFixture(): Promise<
   } finally {
     pair.material.dispose(); many.material.dispose(); source.dispose(); debug.dispose();
     map.dispose(); geometry.dispose(); target.dispose(); await renderer.dispose();
+  }
+}
+
+export async function renderNativeWebGpuDistanceLodFixture(): Promise<
+  { available: false } | { available: true; pixels: number[][] }
+> {
+  const gpu = 'gpu' in navigator ? navigator.gpu as GPU : undefined;
+  const adapter = gpu ? await gpu.requestAdapter() : null;
+  if (!adapter) return { available: false };
+  const renderer = await createNativeWebGpuRenderer({ antialias: false });
+  const target = new THREE.RenderTarget(8, 8);
+  const geometry = new THREE.PlaneGeometry(2, 2);
+  const detailAlbedo = new THREE.DataTexture(new Uint8Array([0, 0, 0, 255]), 1, 1);
+  detailAlbedo.colorSpace = THREE.SRGBColorSpace;
+  detailAlbedo.magFilter = detailAlbedo.minFilter = THREE.NearestFilter;
+  detailAlbedo.needsUpdate = true;
+  const source = new THREE.MeshStandardMaterial({ color: 0xffffff });
+  const maps: AdmPbrTextureMaps = {
+    map: null, roughnessMap: null, metalnessMap: null, normalMap: null, normalScale: 1,
+    clearcoatNormalMap: null, aoMap: null, aoMapIntensity: 1, emissiveMap: null,
+    detailAlbedoMap: detailAlbedo,
+  };
+  const makeFeature = (
+    id: 'adm.feature.detail_maps' | 'adm.feature.material_distance_lod',
+    instanceId: string,
+    parameters: NonNullable<AdmMaterialSystemFeature['parameters']> = {},
+  ): AdmMaterialSystemFeature => ({ id, version: '1.0.0', instanceId, required: true, parameters });
+  const makeMaterial = (transitionWidth: number) => createAdmWebGpuPbrMaterial({
+    animationId: 'distance-lod',
+    extensions: { ADM_material_system_v1: {
+      version: '1.0.0',
+      family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+      features: [
+        makeFeature('adm.feature.detail_maps', 'detail', {
+          albedo_texture: { index: 0 }, scale: [1, 1], strength: 1,
+        }),
+        makeFeature('adm.feature.material_distance_lod', 'distance', {
+          near_distance_m: 3, far_distance_m: 10, transition_width_m: transitionWidth,
+        }),
+      ],
+      vertexBindings: [],
+    } },
+  }, source, maps);
+  const smooth = makeMaterial(4);
+  const step = makeMaterial(0);
+  const debug = new THREE.MeshBasicNodeMaterial({ toneMapped: false });
+  const scene = new THREE.Scene();
+  const mesh = new THREE.Mesh(geometry, debug);
+  scene.add(mesh);
+  const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 100);
+  const pixels: number[][] = [];
+  const sample = async (built: ReturnType<typeof makeMaterial>, distance: number) => {
+    if (!built.material.colorNode) throw new Error('Expected composed material color');
+    debug.colorNode = built.material.colorNode;
+    debug.needsUpdate = true;
+    camera.position.z = distance;
+    camera.updateMatrixWorld();
+    renderer.render(scene, camera);
+    const pixel = await renderer.readRenderTargetPixelsAsync(target, 4, 4, 1, 1);
+    if (!(pixel instanceof Uint8Array)) throw new Error('Expected RGBA8 render-target pixels');
+    pixels.push(Array.from(pixel));
+  };
+  try {
+    renderer.setSize(8, 8, false);
+    renderer.setRenderTarget(target);
+    await sample(smooth, 2);
+    await sample(smooth, 5);
+    await sample(smooth, 8);
+    await sample(smooth, 10);
+    await sample(step, 9);
+    await sample(step, 10);
+    return { available: true, pixels };
+  } finally {
+    smooth.material.dispose(); step.material.dispose(); source.dispose(); detailAlbedo.dispose();
+    debug.dispose(); geometry.dispose(); target.dispose(); await renderer.dispose();
+  }
+}
+
+export async function renderNativeWebGpuClearcoatNormalFixture(): Promise<
+  { available: false } | { available: true; pixels: number[][] }
+> {
+  const gpu = 'gpu' in navigator ? navigator.gpu as GPU : undefined;
+  const adapter = gpu ? await gpu.requestAdapter() : null;
+  if (!adapter) return { available: false };
+  const renderer = await createNativeWebGpuRenderer({ antialias: false });
+  const target = new THREE.RenderTarget(8, 8);
+  const geometry = new THREE.PlaneGeometry(2, 2);
+  const uv = geometry.getAttribute('uv');
+  const uv1 = uv.clone();
+  for (let index = 0; index < uv1.count; index++) {
+    uv1.setXY(index, 0.6 + uv.getX(index) * 0.1, uv.getY(index));
+  }
+  geometry.setAttribute('aAdmUv0', uv.clone());
+  geometry.setAttribute('aAdmUv1', uv1);
+  const normalMap = new THREE.DataTexture(new Uint8Array([
+    128, 128, 255, 255,
+    255, 128, 128, 255,
+  ]), 2, 1);
+  normalMap.channel = 1;
+  normalMap.userData.admIsBc5 = true;
+  normalMap.magFilter = normalMap.minFilter = THREE.NearestFilter;
+  normalMap.needsUpdate = true;
+  const source = new THREE.MeshPhysicalMaterial({
+    color: 0xffffff, clearcoat: 1, clearcoatNormalMap: normalMap,
+  });
+  const maps: AdmPbrTextureMaps = {
+    map: null, roughnessMap: null, metalnessMap: null, normalMap: null, normalScale: 1,
+    clearcoatNormalMap: normalMap, aoMap: null, aoMapIntensity: 1, emissiveMap: null,
+  };
+  const adm: AdmMaterial = { extensions: { ADM_material_system_v1: {
+    version: '1.0.0',
+    family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+    features: [{
+      id: 'adm.feature.clearcoat', version: '1.0.0', instanceId: 'coat', required: true,
+      parameters: { factor: 1, roughness: 0.1, normal_texture: { index: 0 } },
+    }],
+    vertexBindings: [],
+  } } };
+  const built = createAdmWebGpuPbrMaterial(adm, source, maps);
+  if (!(built.material instanceof THREE.MeshPhysicalNodeMaterial)) {
+    throw new Error('Expected physical WebGPU material');
+  }
+  if (!built.clearcoatNormalNode) throw new Error('Expected composed clearcoat normal node');
+  const normal = built.clearcoatNormalNode;
+  const debug = new THREE.MeshBasicNodeMaterial({ toneMapped: false });
+  debug.colorNode = vec4(normal.mul(0.5).add(0.5), 1);
+  const scene = new THREE.Scene();
+  scene.add(new THREE.Mesh(geometry, debug));
+  const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+  camera.position.z = 2;
+  try {
+    renderer.setSize(8, 8, false);
+    renderer.setRenderTarget(target);
+    renderer.render(scene, camera);
+    const pixel = await renderer.readRenderTargetPixelsAsync(target, 4, 4, 1, 1);
+    if (!(pixel instanceof Uint8Array)) throw new Error('Expected RGBA8 render-target pixels');
+    return { available: true, pixels: [Array.from(pixel)] };
+  } finally {
+    built.material.dispose(); source.dispose(); normalMap.dispose(); debug.dispose();
+    geometry.dispose(); target.dispose(); await renderer.dispose();
+  }
+}
+
+export async function renderNativeWebGpuAlphaModesFixture(): Promise<
+  { available: false } | { available: true; pixels: number[][] }
+> {
+  const gpu = 'gpu' in navigator ? navigator.gpu as GPU : undefined;
+  const adapter = gpu ? await gpu.requestAdapter() : null;
+  if (!adapter) return { available: false };
+  const renderer = await createNativeWebGpuRenderer({ antialias: false });
+  const target = new THREE.RenderTarget(8, 8);
+  const geometry = new THREE.PlaneGeometry(2, 2);
+  const baseColor = new THREE.DataTexture(new Uint8Array([255, 0, 0, 128]), 1, 1);
+  baseColor.colorSpace = THREE.SRGBColorSpace;
+  baseColor.needsUpdate = true;
+  const source = new THREE.MeshStandardMaterial({ color: 0xffffff, map: baseColor });
+  const maps: AdmPbrTextureMaps = {
+    map: baseColor, roughnessMap: null, metalnessMap: null, normalMap: null, normalScale: 1,
+    clearcoatNormalMap: null, aoMap: null, aoMapIntensity: 1, emissiveMap: null,
+  };
+  const background = new THREE.MeshBasicNodeMaterial({ color: 0x0000ff, toneMapped: false });
+  const foreground = new THREE.MeshBasicNodeMaterial({ toneMapped: false });
+  const backMesh = new THREE.Mesh(geometry, background);
+  backMesh.position.z = -0.2;
+  const frontMesh = new THREE.Mesh(geometry, foreground);
+  const scene = new THREE.Scene();
+  scene.add(backMesh, frontMesh);
+  const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+  camera.position.z = 2;
+  const pixels: number[][] = [];
+  const sample = async (mode: 'OPAQUE' | 'MASK' | 'BLEND', cutoff = 0.5, alphaFactor = 1) => {
+    const built = createAdmWebGpuPbrMaterial({
+      baseColorFactor: [1, 1, 1, alphaFactor],
+      extensions: { ADM_material_system_v1: {
+        version: '1.0.0',
+        family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+        features: [{
+          id: 'adm.feature.alpha_modes', version: '1.0.0', instanceId: 'alpha',
+          required: true, parameters: { mode, cutoff },
+        }],
+        vertexBindings: [],
+      } },
+    }, source, maps);
+    if (!built.material.colorNode) throw new Error('Expected composed material color');
+    foreground.colorNode = built.material.colorNode;
+    foreground.color.copy(built.material.color);
+    foreground.map = built.material.map;
+    foreground.opacity = built.material.opacity;
+    foreground.transparent = built.material.transparent;
+    foreground.alphaTest = built.material.alphaTest;
+    foreground.depthWrite = built.material.depthWrite;
+    foreground.needsUpdate = true;
+    renderer.render(scene, camera);
+    const pixel = await renderer.readRenderTargetPixelsAsync(target, 4, 4, 1, 1);
+    built.material.dispose();
+    if (!(pixel instanceof Uint8Array)) throw new Error('Expected RGBA8 render-target pixels');
+    pixels.push(Array.from(pixel));
+  };
+  try {
+    renderer.setSize(8, 8, false);
+    renderer.setRenderTarget(target);
+    await sample('OPAQUE', 0.5, 0.1);
+    await sample('MASK', 0.75);
+    await sample('MASK', 0.25);
+    await sample('BLEND', 0.5, 0.5);
+    return { available: true, pixels };
+  } finally {
+    source.dispose(); baseColor.dispose(); background.dispose(); foreground.dispose();
+    geometry.dispose(); target.dispose(); await renderer.dispose();
   }
 }
 
@@ -386,6 +595,824 @@ export async function renderNativeWebGpuFixture(): Promise<
     geometry.dispose();
     material.dispose();
     await renderer.dispose();
+  }
+}
+
+export async function renderNativeWebGpuLegacyColor1Fixture(): Promise<
+  { available: false } | {
+    available: true; color: number[]; alpha: number[]; roughness: number[]; metalness: number[]; normal: number[];
+  }
+> {
+  const gpu = 'gpu' in navigator ? navigator.gpu as GPU : undefined;
+  const adapter = gpu ? await gpu.requestAdapter() : null;
+  if (!adapter) return { available: false };
+
+  const renderer = await createNativeWebGpuRenderer({ antialias: false });
+  const target = new THREE.RenderTarget(4, 4);
+  const geometry = new THREE.PlaneGeometry(2, 2);
+  const color1 = new THREE.Float32BufferAttribute(new Float32Array(geometry.getAttribute('position').count * 4), 4);
+  const missing = new THREE.Float32BufferAttribute(new Float32Array(color1.count * 4), 4);
+  for (let index = 0; index < color1.count; index++) color1.setXYZW(index, 0.5, 0, 0, 0);
+  geometry.setAttribute('aAdmColor1', color1);
+  geometry.setAttribute('aAdmMsMissingColors', missing);
+  const albedo = new THREE.DataTexture(new Uint8Array([255, 0, 0, 128]), 1, 1);
+  albedo.colorSpace = THREE.SRGBColorSpace;
+  albedo.magFilter = albedo.minFilter = THREE.NearestFilter;
+  albedo.needsUpdate = true;
+  const roughness = new THREE.DataTexture(new Uint8Array([64, 128, 192, 255]), 1, 1);
+  roughness.magFilter = roughness.minFilter = THREE.NearestFilter;
+  roughness.needsUpdate = true;
+  const normal = new THREE.DataTexture(new Uint8Array([255, 128, 128, 255]), 1, 1);
+  normal.magFilter = normal.minFilter = THREE.NearestFilter;
+  normal.needsUpdate = true;
+  const metallic = new THREE.DataTexture(new Uint8Array([64, 128, 192, 255]), 1, 1);
+  metallic.magFilter = metallic.minFilter = THREE.NearestFilter;
+  metallic.needsUpdate = true;
+  const source = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.8 });
+  const maps: AdmPbrTextureMaps = {
+    map: null, roughnessMap: null, metalnessMap: null, normalMap: null, normalScale: 1,
+    clearcoatNormalMap: null, aoMap: null, aoMapIntensity: 1, emissiveMap: null,
+    color1RAlbedoMap: albedo, color1RNormalMap: normal,
+    color1RRoughnessMap: roughness, color1RMetallicMap: metallic,
+  };
+  const built = createAdmWebGpuPbrMaterial({
+    shader: { id: 'adm.pbr.metallic_roughness', version: '2.1.0' },
+    extensions: { ADM_material_system_v1: {
+      version: '1.0.0', family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+      features: [{ id: 'adm.feature.uv_transform', version: '1.0.0', instanceId: 'legacy-test-uv',
+        required: true, parameters: {} }], vertexBindings: [],
+    } },
+    shaderParameters: {
+      color1_r_texture: { index: 0 },
+      color1_r_normal: { index: 2 },
+      color1_r_roughness_texture: { index: 1 },
+      color1_r_metallic: 0.8,
+      color1_r_metallic_texture: { index: 3 },
+    },
+  }, source, maps);
+  const debug = new THREE.MeshBasicNodeMaterial({ toneMapped: false });
+  const scene = new THREE.Scene();
+  scene.add(new THREE.Mesh(geometry, debug));
+  const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+  camera.position.z = 2;
+  const sample = async (setNode: () => void) => {
+    setNode();
+    debug.needsUpdate = true;
+    renderer.render(scene, camera);
+    const pixel = await renderer.readRenderTargetPixelsAsync(target, 1, 1, 1, 1);
+    if (!(pixel instanceof Uint8Array)) throw new Error('Expected RGBA8 render-target pixels');
+    return Array.from(pixel);
+  };
+  try {
+    renderer.setSize(4, 4, false);
+    renderer.setRenderTarget(target);
+    if (!built.material.colorNode || !built.material.roughnessNode) {
+      throw new Error('Expected composed WebGPU color and roughness nodes');
+    }
+    const color = await sample(() => { debug.colorNode = built.material.colorNode; });
+    const alpha = await sample(() => {
+      const alphaNode = built.colorNodes.color.a;
+      debug.colorNode = vec4(alphaNode, alphaNode, alphaNode, 1);
+    });
+    const roughnessPixel = await sample(() => {
+      debug.colorNode = vec4(built.composedRoughness, built.composedRoughness, built.composedRoughness, 1);
+    });
+    const metalnessPixel = await sample(() => {
+      debug.colorNode = vec4(built.composedMetalness, built.composedMetalness, built.composedMetalness, 1);
+    });
+    const normalPixel = await sample(() => {
+      debug.colorNode = vec4(built.composedNormal.mul(0.5).add(0.5), 1);
+    });
+    return { available: true, color, alpha, roughness: roughnessPixel, metalness: metalnessPixel, normal: normalPixel };
+  } finally {
+    target.dispose(); geometry.dispose(); source.dispose(); albedo.dispose(); roughness.dispose();
+    normal.dispose(); metallic.dispose();
+    built.material.dispose(); debug.dispose(); await renderer.dispose();
+  }
+}
+
+export async function renderNativeWebGpuStochasticSamplingFixture(): Promise<
+  { available: false } | { available: true; pixels: number[][] }
+> {
+  const gpu = 'gpu' in navigator ? navigator.gpu as GPU : undefined;
+  const adapter = gpu ? await gpu.requestAdapter() : null;
+  if (!adapter) return { available: false };
+  const renderer = await createNativeWebGpuRenderer({ antialias: false });
+  const target = new THREE.RenderTarget(4, 4);
+  const geometry = new THREE.PlaneGeometry(2, 2);
+  const coordinates = geometry.getAttribute('uv');
+  for (let index = 0; index < coordinates.count; index++) coordinates.setXY(index, 0.53125, 0.53125);
+  const map = new THREE.DataTexture(new Uint8Array([
+    255, 0, 0, 255, 0, 255, 0, 255,
+    0, 0, 255, 255, 255, 255, 0, 255,
+  ]), 2, 2, THREE.RGBAFormat, THREE.UnsignedByteType);
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.wrapS = map.wrapT = THREE.RepeatWrapping;
+  map.magFilter = map.minFilter = THREE.NearestFilter;
+  map.generateMipmaps = false;
+  map.needsUpdate = true;
+  const source = new THREE.MeshStandardMaterial({ color: 0xffffff, map });
+  const maps: AdmPbrTextureMaps = {
+    map, roughnessMap: null, metalnessMap: null, normalMap: null, normalScale: 1,
+    clearcoatNormalMap: null, aoMap: null, aoMapIntensity: 1, emissiveMap: null,
+  };
+  const build = (seed: number, variationStrength = 1) => createAdmWebGpuPbrMaterial({
+    extensions: { ADM_material_system_v1: {
+      version: '1.0.0',
+      family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+      features: [{
+        id: 'adm.feature.stochastic_sampling', version: '1.0.0', instanceId: 'stochastic',
+        required: true,
+        parameters: {
+          seed, cell_size: 1, offset_strength: 0.65,
+          blend_sharpness: 2, variation_strength: variationStrength,
+        },
+      }],
+      vertexBindings: [],
+    } },
+  }, source, maps);
+  const basic = new THREE.MeshBasicNodeMaterial({ toneMapped: false });
+  const scene = new THREE.Scene();
+  scene.add(new THREE.Mesh(geometry, basic));
+  const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+  camera.position.z = 2;
+  const pixels: number[][] = [];
+  const render = async (seed: number, variationStrength = 1) => {
+    const built = build(seed, variationStrength);
+    if (!built.material.colorNode) throw new Error('Expected composed WebGPU material color');
+    basic.colorNode = built.material.colorNode;
+    basic.needsUpdate = true;
+    renderer.render(scene, camera);
+    const pixel = await renderer.readRenderTargetPixelsAsync(target, 1, 1, 1, 1);
+    if (!(pixel instanceof Uint8Array)) throw new Error('Expected RGBA8 render-target pixels');
+    pixels.push(Array.from(pixel));
+    built.material.dispose();
+  };
+  try {
+    renderer.setSize(4, 4, false);
+    renderer.setRenderTarget(target);
+    await render(37);
+    await render(0xFFFFFFFF);
+    await render(37, 0);
+    return { available: true, pixels };
+  } finally {
+    target.dispose(); geometry.dispose(); source.dispose(); map.dispose(); basic.dispose();
+    await renderer.dispose();
+  }
+}
+
+export async function renderNativeWebGpuAntiTilingFixture(): Promise<
+  { available: false } | { available: true; pixels: number[][] }
+> {
+  const gpu = 'gpu' in navigator ? navigator.gpu as GPU : undefined;
+  const adapter = gpu ? await gpu.requestAdapter() : null;
+  if (!adapter) return { available: false };
+  const renderer = await createNativeWebGpuRenderer({ antialias: false });
+  const target = new THREE.RenderTarget(4, 4);
+  const geometry = new THREE.PlaneGeometry(2, 2);
+  const coordinates = geometry.getAttribute('uv');
+  for (let index = 0; index < coordinates.count; index++) coordinates.setXY(index, 0.53125, 0.53125);
+  const map = new THREE.DataTexture(new Uint8Array([
+    255, 0, 0, 255, 0, 255, 0, 255,
+    0, 0, 255, 255, 255, 255, 0, 255,
+  ]), 2, 2, THREE.RGBAFormat, THREE.UnsignedByteType);
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.wrapS = map.wrapT = THREE.RepeatWrapping;
+  map.magFilter = map.minFilter = THREE.NearestFilter;
+  map.generateMipmaps = false;
+  map.needsUpdate = true;
+  const source = new THREE.MeshStandardMaterial({ color: 0xffffff, map });
+  const maps: AdmPbrTextureMaps = {
+    map, roughnessMap: null, metalnessMap: null, normalMap: null, normalScale: 1,
+    clearcoatNormalMap: null, aoMap: null, aoMapIntensity: 1, emissiveMap: null,
+  };
+  const build = (seed: number, strength = 1) => createAdmWebGpuPbrMaterial({
+    extensions: { ADM_material_system_v1: {
+      version: '1.0.0',
+      family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+      features: [{
+        id: 'adm.feature.anti_tiling', version: '1.0.0', instanceId: 'anti-tiling',
+        required: true,
+        parameters: { seed, cell_size: 1, strength },
+      }],
+      vertexBindings: [],
+    } },
+  }, source, maps);
+  const basic = new THREE.MeshBasicNodeMaterial({ toneMapped: false });
+  const scene = new THREE.Scene();
+  scene.add(new THREE.Mesh(geometry, basic));
+  const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+  camera.position.z = 2;
+  const pixels: number[][] = [];
+  const render = async (seed: number, strength = 1) => {
+    const built = build(seed, strength);
+    if (!built.material.colorNode) throw new Error('Expected composed WebGPU material color');
+    basic.colorNode = built.material.colorNode;
+    basic.needsUpdate = true;
+    renderer.render(scene, camera);
+    const pixel = await renderer.readRenderTargetPixelsAsync(target, 1, 1, 1, 1);
+    if (!(pixel instanceof Uint8Array)) throw new Error('Expected RGBA8 render-target pixels');
+    pixels.push(Array.from(pixel));
+    built.material.dispose();
+  };
+  try {
+    renderer.setSize(4, 4, false);
+    renderer.setRenderTarget(target);
+    await render(37);
+    await render(0xFFFFFFFF);
+    await render(37, 0);
+    return { available: true, pixels };
+  } finally {
+    target.dispose(); geometry.dispose(); source.dispose(); map.dispose(); basic.dispose();
+    await renderer.dispose();
+  }
+}
+
+export async function renderNativeWebGpuCoreMapSamplingFixture(): Promise<
+  { available: false } | { available: true; pixels: number[][][] }
+> {
+  const gpu = 'gpu' in navigator ? navigator.gpu as GPU : undefined;
+  const adapter = gpu ? await gpu.requestAdapter() : null;
+  if (!adapter) return { available: false };
+  const renderer = await createNativeWebGpuRenderer({ antialias: false });
+  const target = new THREE.RenderTarget(4, 4);
+  const geometry = new THREE.PlaneGeometry(2, 2);
+  const coordinates = geometry.getAttribute('uv');
+  for (let index = 0; index < coordinates.count; index++) coordinates.setXY(index, 0.53125, 0.53125);
+  const dataMap = new THREE.DataTexture(new Uint8Array([
+    10, 20, 30, 255, 60, 80, 100, 255,
+    130, 150, 170, 255, 220, 240, 250, 255,
+  ]), 2, 2, THREE.RGBAFormat, THREE.UnsignedByteType);
+  const emissiveMap = new THREE.DataTexture(new Uint8Array([
+    10, 20, 30, 255, 60, 80, 100, 255,
+    130, 150, 170, 255, 220, 240, 250, 255,
+  ]), 2, 2, THREE.RGBAFormat, THREE.UnsignedByteType);
+  dataMap.wrapS = dataMap.wrapT = THREE.RepeatWrapping;
+  dataMap.magFilter = dataMap.minFilter = THREE.NearestFilter;
+  dataMap.generateMipmaps = false;
+  dataMap.needsUpdate = true;
+  emissiveMap.colorSpace = THREE.SRGBColorSpace;
+  emissiveMap.wrapS = emissiveMap.wrapT = THREE.RepeatWrapping;
+  emissiveMap.magFilter = emissiveMap.minFilter = THREE.NearestFilter;
+  emissiveMap.generateMipmaps = false;
+  emissiveMap.needsUpdate = true;
+  const source = new THREE.MeshStandardMaterial({
+    roughness: 1, roughnessMap: dataMap, metalness: 1, metalnessMap: dataMap,
+    aoMap: dataMap, aoMapIntensity: 1, emissive: 0xffffff, emissiveMap,
+  });
+  const maps: AdmPbrTextureMaps = {
+    map: null, roughnessMap: dataMap, metalnessMap: dataMap, normalMap: null, normalScale: 1,
+    clearcoatNormalMap: null, aoMap: dataMap, aoMapIntensity: 1, emissiveMap,
+  };
+  const debug = new THREE.MeshBasicNodeMaterial({ toneMapped: false });
+  const scene = new THREE.Scene();
+  scene.add(new THREE.Mesh(geometry, debug));
+  const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+  camera.position.z = 2;
+  const pixels: number[][][] = [];
+  const build = (algorithm: 'anti_tiling' | 'stochastic_sampling', amount: number) => {
+    const feature: AdmMaterialSystemFeature = {
+      id: `adm.feature.${algorithm}`,
+      version: '1.0.0',
+      instanceId: algorithm,
+      required: true,
+      parameters: algorithm === 'anti_tiling'
+        ? { seed: 37, cell_size: 1, strength: amount }
+        : {
+          seed: 37, cell_size: 1, offset_strength: 0.65,
+          blend_sharpness: 2, variation_strength: amount,
+        },
+    };
+    const system: AdmMaterialSystemExt = {
+      version: '1.0.0',
+      family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+      features: [feature],
+      vertexBindings: [],
+    };
+    return createAdmWebGpuPbrMaterial({ extensions: { ADM_material_system_v1: system } }, source, maps);
+  };
+  const readNode = async (node: THREE.Node<'float'>) => {
+    debug.colorNode = vec4(node, node, node, 1);
+    debug.needsUpdate = true;
+    renderer.render(scene, camera);
+    const pixel = await renderer.readRenderTargetPixelsAsync(target, 1, 1, 1, 1);
+    if (!(pixel instanceof Uint8Array)) throw new Error('Expected RGBA8 render-target pixels');
+    return Array.from(pixel);
+  };
+  try {
+    renderer.setSize(4, 4, false);
+    renderer.setRenderTarget(target);
+    for (const algorithm of ['anti_tiling', 'stochastic_sampling'] as const) {
+      for (const amount of [0, 1]) {
+        const built = build(algorithm, amount);
+        if (!built.composedRoughness || !built.composedMetalness || !built.coreAo || !built.coreEmission) {
+          throw new Error('Expected composed core Standard PBR texture nodes');
+        }
+        pixels.push([
+          await readNode(built.composedRoughness),
+          await readNode(built.composedMetalness),
+          await readNode(built.coreAo),
+          await readNode(built.coreEmission.x),
+        ]);
+        built.material.dispose();
+      }
+    }
+    return { available: true, pixels };
+  } finally {
+    target.dispose(); geometry.dispose(); source.dispose(); dataMap.dispose(); emissiveMap.dispose(); debug.dispose();
+    await renderer.dispose();
+  }
+}
+
+export async function renderNativeWebGpuAntiTilingNormalFixture(): Promise<
+  { available: false } | { available: true; pixels: number[][] }
+> {
+  const gpu = 'gpu' in navigator ? navigator.gpu as GPU : undefined;
+  const adapter = gpu ? await gpu.requestAdapter() : null;
+  if (!adapter) return { available: false };
+  const renderer = await createNativeWebGpuRenderer({ antialias: false });
+  const target = new THREE.RenderTarget(4, 4);
+  const geometry = new THREE.PlaneGeometry(2, 2);
+  const normalMap = new THREE.DataTexture(new Uint8Array([
+    200, 128, 250, 255, 128, 200, 250, 255,
+    64, 128, 230, 255, 128, 64, 230, 255,
+  ]), 2, 2, THREE.RGBAFormat, THREE.UnsignedByteType);
+  normalMap.wrapS = normalMap.wrapT = THREE.RepeatWrapping;
+  normalMap.magFilter = normalMap.minFilter = THREE.NearestFilter;
+  normalMap.generateMipmaps = false;
+  normalMap.needsUpdate = true;
+  const source = new THREE.MeshStandardMaterial({ normalMap, normalScale: new THREE.Vector2(1, 1) });
+  const maps: AdmPbrTextureMaps = {
+    map: null, roughnessMap: null, metalnessMap: null, normalMap, normalScale: 1,
+    clearcoatNormalMap: null, aoMap: null, aoMapIntensity: 1, emissiveMap: null,
+  };
+  const debug = new THREE.MeshBasicNodeMaterial({ toneMapped: false });
+  const scene = new THREE.Scene();
+  scene.add(new THREE.Mesh(geometry, debug));
+  const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+  camera.position.z = 2;
+  const pixels: number[][] = [];
+  const build = (algorithm: 'anti_tiling' | 'stochastic_sampling', amount: number) => {
+    const feature: AdmMaterialSystemFeature = {
+      id: `adm.feature.${algorithm}`,
+      version: '1.0.0',
+      instanceId: algorithm,
+      required: true,
+      parameters: algorithm === 'anti_tiling'
+        ? { seed: 37, cell_size: 1, strength: amount }
+        : {
+          seed: 37, cell_size: 1, offset_strength: 0.65,
+          blend_sharpness: 2, variation_strength: amount,
+        },
+    };
+    const system: AdmMaterialSystemExt = {
+      version: '1.0.0',
+      family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+      features: [feature],
+      vertexBindings: [],
+    };
+    return createAdmWebGpuPbrMaterial({ extensions: { ADM_material_system_v1: system } }, source, maps);
+  };
+  try {
+    renderer.setSize(4, 4, false);
+    renderer.setRenderTarget(target);
+    for (const algorithm of ['anti_tiling', 'stochastic_sampling'] as const) {
+      for (const amount of [0, 1]) {
+        const built = build(algorithm, amount);
+        debug.colorNode = vec4(built.composedNormal.mul(0.5).add(0.5), 1);
+        debug.needsUpdate = true;
+        renderer.render(scene, camera);
+        const pixel = await renderer.readRenderTargetPixelsAsync(target, 2, 2, 1, 1);
+        built.material.dispose();
+        if (!(pixel instanceof Uint8Array)) throw new Error('Expected RGBA8 render-target pixels');
+        pixels.push(Array.from(pixel));
+      }
+    }
+
+    return { available: true, pixels };
+  } finally {
+    target.dispose(); geometry.dispose(); source.dispose(); normalMap.dispose(); debug.dispose();
+    await renderer.dispose();
+  }
+}
+
+export async function renderNativeWebGpuBc5Uv1VariationNormalFixture(): Promise<
+  { available: false } | { available: true; pixels: number[][] }
+> {
+  const gpu = 'gpu' in navigator ? navigator.gpu as GPU : undefined;
+  const adapter = gpu ? await gpu.requestAdapter() : null;
+  if (!adapter) return { available: false };
+  const renderer = await createNativeWebGpuRenderer({ antialias: false });
+  const target = new THREE.RenderTarget(4, 4);
+  const geometry = new THREE.PlaneGeometry(2, 2);
+  const uv0 = geometry.getAttribute('uv');
+  const uv1 = uv0.clone();
+  for (let index = 0; index < uv1.count; index++) {
+    uv1.setXY(index, 0.6 + uv0.getX(index) * 0.1, uv0.getY(index));
+  }
+  geometry.setAttribute('uv1', uv1);
+  const normalMap = new THREE.DataTexture(new Uint8Array([
+    200, 128, 0, 255, 128, 200, 0, 255,
+    64, 128, 0, 255, 128, 64, 0, 255,
+  ]), 2, 2);
+  normalMap.channel = 1;
+  normalMap.userData.admIsBc5 = true;
+  normalMap.wrapS = normalMap.wrapT = THREE.RepeatWrapping;
+  normalMap.magFilter = normalMap.minFilter = THREE.NearestFilter;
+  normalMap.generateMipmaps = false;
+  normalMap.needsUpdate = true;
+  const source = new THREE.MeshStandardMaterial({ normalMap, normalScale: new THREE.Vector2(1, 1) });
+  const maps: AdmPbrTextureMaps = {
+    map: null, roughnessMap: null, metalnessMap: null, normalMap, normalScale: 1,
+    clearcoatNormalMap: null, aoMap: null, aoMapIntensity: 1, emissiveMap: null,
+  };
+  const debug = new THREE.MeshBasicNodeMaterial({ toneMapped: false });
+  const scene = new THREE.Scene();
+  scene.add(new THREE.Mesh(geometry, debug));
+  const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+  camera.position.z = 2;
+  const pixels: number[][] = [];
+  const build = (algorithm?: 'anti_tiling' | 'stochastic_sampling') => {
+    const feature: AdmMaterialSystemFeature | undefined = algorithm
+      ? {
+        id: `adm.feature.${algorithm}`,
+        version: '1.0.0',
+        instanceId: algorithm,
+        required: true,
+        parameters: algorithm === 'anti_tiling'
+          ? { seed: 37, cell_size: 1, strength: 1 }
+          : {
+            seed: 37, cell_size: 1, offset_strength: 0.65,
+            blend_sharpness: 2, variation_strength: 1,
+          },
+      }
+      : undefined;
+    const system: AdmMaterialSystemExt = {
+      version: '1.0.0',
+      family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+      features: feature ? [feature] : [],
+      vertexBindings: [],
+    };
+    return createAdmWebGpuPbrMaterial({ extensions: { ADM_material_system_v1: system } }, source, maps);
+  };
+  try {
+    renderer.setSize(4, 4, false);
+    renderer.setRenderTarget(target);
+    for (const algorithm of [undefined, 'anti_tiling', 'stochastic_sampling'] as const) {
+      const built = build(algorithm);
+      debug.colorNode = vec4(built.composedNormal.mul(0.5).add(0.5), 1);
+      debug.needsUpdate = true;
+      renderer.render(scene, camera);
+      const pixel = await renderer.readRenderTargetPixelsAsync(target, 2, 2, 1, 1);
+      built.material.dispose();
+      if (!(pixel instanceof Uint8Array)) throw new Error('Expected RGBA8 render-target pixels');
+      pixels.push(Array.from(pixel));
+    }
+    return { available: true, pixels };
+  } finally {
+    target.dispose(); geometry.dispose(); source.dispose(); normalMap.dispose(); debug.dispose();
+    await renderer.dispose();
+  }
+}
+
+export async function renderNativeWebGpuDetailSamplingFixture(): Promise<
+  { available: false } | { available: true; pixels: number[]; normalPixels: number[][] }
+> {
+  const gpu = 'gpu' in navigator ? navigator.gpu as GPU : undefined;
+  const adapter = gpu ? await gpu.requestAdapter() : null;
+  if (!adapter) return { available: false };
+  const renderer = await createNativeWebGpuRenderer({ antialias: false });
+  const target = new THREE.RenderTarget(4, 4);
+  const geometry = new THREE.PlaneGeometry(2, 2);
+  geometry.setAttribute('aAdmUv0', geometry.getAttribute('uv').clone());
+  const values = [60, 100, 150, 220];
+  const data = new Uint8Array(values.flatMap((value) => [value, value, value, 255]));
+  const detailRoughnessMap = new THREE.DataTexture(data, 2, 2);
+  detailRoughnessMap.magFilter = detailRoughnessMap.minFilter = THREE.NearestFilter;
+  detailRoughnessMap.wrapS = detailRoughnessMap.wrapT = THREE.RepeatWrapping;
+  detailRoughnessMap.generateMipmaps = false;
+  detailRoughnessMap.needsUpdate = true;
+  const detailNormalMap = new THREE.DataTexture(new Uint8Array([
+    200, 128, 250, 255, 128, 200, 250, 255,
+    64, 128, 230, 255, 128, 64, 230, 255,
+  ]), 2, 2);
+  detailNormalMap.magFilter = detailNormalMap.minFilter = THREE.NearestFilter;
+  detailNormalMap.wrapS = detailNormalMap.wrapT = THREE.RepeatWrapping;
+  detailNormalMap.generateMipmaps = false;
+  detailNormalMap.needsUpdate = true;
+  const source = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1 });
+  const maps: AdmPbrTextureMaps = {
+    map: null, roughnessMap: null, metalnessMap: null, normalMap: null, normalScale: 1,
+    clearcoatNormalMap: null, aoMap: null, aoMapIntensity: 1, emissiveMap: null,
+    detailRoughnessMap, detailNormalMap,
+  };
+  const debug = new THREE.MeshBasicNodeMaterial({ toneMapped: false });
+  const scene = new THREE.Scene();
+  scene.add(new THREE.Mesh(geometry, debug));
+  const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+  camera.position.z = 2;
+  const pixels: number[] = [];
+  const normalPixels: number[][] = [];
+  const build = (algorithm: 'anti_tiling' | 'stochastic_sampling', amount: number) => {
+    const features: AdmMaterialSystemFeature[] = [{
+      id: 'adm.feature.detail_maps',
+      version: '1.0.0',
+      instanceId: 'detail',
+      required: true,
+      parameters: {
+        strength: 1, scale: [1, 1], roughness_texture: { index: 0 },
+        normal_texture: { index: 1 },
+      },
+    }];
+    if (algorithm) {
+      features.push({
+        id: `adm.feature.${algorithm}`,
+        version: '1.0.0',
+        instanceId: algorithm,
+        required: true,
+        parameters: algorithm === 'anti_tiling'
+          ? { seed: 37, cell_size: 1, strength: amount }
+          : {
+            seed: 37, cell_size: 1, offset_strength: 0.65,
+            blend_sharpness: 2, variation_strength: amount,
+          },
+      });
+    }
+    const system: AdmMaterialSystemExt = {
+      version: '1.0.0',
+      family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+      features,
+      vertexBindings: [],
+    };
+    return createAdmWebGpuPbrMaterial({ extensions: { ADM_material_system_v1: system } }, source, maps);
+  };
+  try {
+    renderer.setSize(4, 4, false);
+    renderer.setRenderTarget(target);
+    for (const [algorithm, amount] of [
+      ['anti_tiling', 0], ['anti_tiling', 1], ['stochastic_sampling', 1],
+    ] as const) {
+      const built = build(algorithm, amount);
+      if (!built.detailNodes) throw new Error('Expected detail-map nodes');
+      debug.colorNode = vec4(vec3(built.detailNodes.roughness), 1);
+      debug.needsUpdate = true;
+      renderer.render(scene, camera);
+      const pixel = await renderer.readRenderTargetPixelsAsync(target, 2, 2, 1, 1);
+      if (!built.detailNodes.normal) throw new Error('Expected detail normal node');
+      debug.colorNode = vec4(built.detailNodes.normal.mul(0.5).add(0.5), 1);
+      debug.needsUpdate = true;
+      renderer.render(scene, camera);
+      const normalPixel = await renderer.readRenderTargetPixelsAsync(target, 2, 2, 1, 1);
+      built.material.dispose();
+      if (!(pixel instanceof Uint8Array)) throw new Error('Expected RGBA8 render-target pixels');
+      if (!(normalPixel instanceof Uint8Array)) throw new Error('Expected RGBA8 normal pixels');
+      pixels.push(pixel[0]);
+      normalPixels.push(Array.from(normalPixel));
+    }
+    return { available: true, pixels, normalPixels };
+  } finally {
+    target.dispose(); geometry.dispose(); source.dispose(); detailRoughnessMap.dispose();
+    detailNormalMap.dispose(); debug.dispose();
+    await renderer.dispose();
+  }
+}
+
+export async function renderNativeWebGpuMacroColorVariationFixture(): Promise<
+  { available: false } | {
+    available: true; pixels: number[][]; normalPixels: number[][]; overlayPixels: number[][];
+  }
+> {
+  const gpu = 'gpu' in navigator ? navigator.gpu as GPU : undefined;
+  const adapter = gpu ? await gpu.requestAdapter() : null;
+  if (!adapter) return { available: false };
+  const renderer = await createNativeWebGpuRenderer({ antialias: false });
+  const target = new THREE.RenderTarget(4, 4);
+  const geometry = new THREE.PlaneGeometry(2, 2);
+  geometry.setAttribute('aAdmUv0', geometry.getAttribute('uv').clone());
+  const macroColorMap = new THREE.DataTexture(new Uint8Array([
+    255, 0, 0, 255, 0, 255, 0, 255,
+    0, 0, 255, 255, 255, 255, 255, 255,
+  ]), 2, 2);
+  macroColorMap.colorSpace = THREE.SRGBColorSpace;
+  macroColorMap.magFilter = macroColorMap.minFilter = THREE.NearestFilter;
+  macroColorMap.wrapS = macroColorMap.wrapT = THREE.RepeatWrapping;
+  macroColorMap.generateMipmaps = false;
+  macroColorMap.needsUpdate = true;
+  const macroNormalMap = new THREE.DataTexture(new Uint8Array([
+    200, 128, 250, 255, 128, 200, 250, 255,
+    64, 128, 230, 255, 128, 64, 230, 255,
+  ]), 2, 2);
+  macroNormalMap.magFilter = macroNormalMap.minFilter = THREE.NearestFilter;
+  macroNormalMap.wrapS = macroNormalMap.wrapT = THREE.RepeatWrapping;
+  macroNormalMap.generateMipmaps = false;
+  macroNormalMap.needsUpdate = true;
+  const overlayColorMap = new THREE.DataTexture(new Uint8Array([0, 0, 255, 255]), 1, 1);
+  overlayColorMap.colorSpace = THREE.SRGBColorSpace;
+  overlayColorMap.needsUpdate = true;
+  const overlayMaskMap = new THREE.DataTexture(new Uint8Array([
+    0, 0, 0, 255, 64, 0, 0, 255,
+    128, 0, 0, 255, 255, 0, 0, 255,
+  ]), 2, 2);
+  overlayMaskMap.magFilter = overlayMaskMap.minFilter = THREE.NearestFilter;
+  overlayMaskMap.wrapS = overlayMaskMap.wrapT = THREE.RepeatWrapping;
+  overlayMaskMap.generateMipmaps = false;
+  overlayMaskMap.needsUpdate = true;
+  const source = new THREE.MeshStandardMaterial({ color: 0x000000 });
+  const maps: AdmPbrTextureMaps = {
+    map: null, roughnessMap: null, metalnessMap: null, normalMap: null, normalScale: 1,
+    clearcoatNormalMap: null, aoMap: null, aoMapIntensity: 1, emissiveMap: null,
+    macroColorMap, overlayColorMap, overlayMaskMap, macroNormalMap,
+  };
+  const debug = new THREE.MeshBasicNodeMaterial({ toneMapped: false });
+  const scene = new THREE.Scene();
+  scene.add(new THREE.Mesh(geometry, debug));
+  const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+  camera.position.z = 2;
+  const pixels: number[][] = [];
+  const normalPixels: number[][] = [];
+  const overlayPixels: number[][] = [];
+  const build = (algorithm: 'anti_tiling' | 'stochastic_sampling', amount: number) => {
+    const features: AdmMaterialSystemFeature[] = [{
+      id: 'adm.feature.macro_color',
+      version: '1.0.0',
+      instanceId: 'macro',
+      required: true,
+      parameters: {
+        texture: { index: 0 }, projection: 'LOCAL_UV', blend_mode: 'LERP', influence: 1,
+      },
+    }, {
+      id: 'adm.feature.surface_overlay',
+      version: '1.0.0',
+      instanceId: 'overlay',
+      required: true,
+      parameters: {
+        color_texture: { index: 1 }, mask_texture: { index: 2 }, opacity: 1,
+      },
+    }, {
+      id: 'adm.feature.macro_normal',
+      version: '1.0.0',
+      instanceId: 'macro_normal',
+      required: true,
+      parameters: { texture: { index: 3 }, projection: 'LOCAL_UV', strength: 1 },
+    }, {
+      id: `adm.feature.${algorithm}`,
+      version: '1.0.0',
+      instanceId: algorithm,
+      required: true,
+      parameters: algorithm === 'anti_tiling'
+        ? { seed: 37, cell_size: 1, strength: amount }
+        : {
+          seed: 37, cell_size: 1, offset_strength: 0.65,
+          blend_sharpness: 2, variation_strength: amount,
+        },
+    }];
+    const system: AdmMaterialSystemExt = {
+      version: '1.0.0',
+      family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+      features,
+      vertexBindings: [],
+    };
+    return createAdmWebGpuPbrMaterial({ extensions: { ADM_material_system_v1: system } }, source, maps);
+  };
+  try {
+    renderer.setSize(4, 4, false);
+    renderer.setRenderTarget(target);
+    for (const [algorithm, amount] of [
+      ['anti_tiling', 0], ['anti_tiling', 1], ['stochastic_sampling', 1],
+    ] as const) {
+      const built = build(algorithm, amount);
+      if (!built.colorNodes || !built.surfaceNodes) throw new Error('Expected composed feature colors');
+      debug.colorNode = built.colorNodes.color;
+      debug.needsUpdate = true;
+      renderer.render(scene, camera);
+      const pixel = await renderer.readRenderTargetPixelsAsync(target, 2, 2, 1, 1);
+      debug.colorNode = built.surfaceNodes.color;
+      debug.needsUpdate = true;
+      renderer.render(scene, camera);
+      const overlayPixel = await renderer.readRenderTargetPixelsAsync(target, 2, 2, 1, 1);
+      if (!built.macroNormalNode) throw new Error('Expected composed macro normal node');
+      debug.colorNode = vec4(built.macroNormalNode.normal.mul(0.5).add(0.5), 1);
+      debug.needsUpdate = true;
+      renderer.render(scene, camera);
+      const normalPixel = await renderer.readRenderTargetPixelsAsync(target, 2, 2, 1, 1);
+      built.material.dispose();
+      if (!(pixel instanceof Uint8Array)) throw new Error('Expected RGBA8 render-target pixels');
+      if (!(overlayPixel instanceof Uint8Array)) throw new Error('Expected RGBA8 overlay pixels');
+      if (!(normalPixel instanceof Uint8Array)) throw new Error('Expected RGBA8 normal pixels');
+      pixels.push(Array.from(pixel));
+      overlayPixels.push(Array.from(overlayPixel));
+      normalPixels.push(Array.from(normalPixel));
+    }
+    return { available: true, pixels, normalPixels, overlayPixels };
+  } finally {
+    target.dispose(); geometry.dispose(); source.dispose(); macroColorMap.dispose();
+    macroNormalMap.dispose(); overlayColorMap.dispose(); overlayMaskMap.dispose(); debug.dispose();
+    await renderer.dispose();
+  }
+}
+
+export async function renderNativeWebGpuVertexControlFixture(): Promise<
+  { available: false } | {
+    available: true; color: number[]; missingColor: number[]; normal: number[];
+    animatedColor: number[]; animatedNormal: number[]; animationRangeRejected: boolean; f0: number[];
+  }
+> {
+  const gpu = 'gpu' in navigator ? navigator.gpu as GPU : undefined;
+  const adapter = gpu ? await gpu.requestAdapter() : null;
+  if (!adapter) return { available: false };
+
+  const renderer = await createNativeWebGpuRenderer({ antialias: false });
+  const target = new THREE.RenderTarget(4, 4);
+  const geometry = new THREE.PlaneGeometry(2, 2);
+  const color0 = new THREE.Float32BufferAttribute(new Float32Array(geometry.getAttribute('position').count * 4), 4);
+  const missing = new THREE.Float32BufferAttribute(new Float32Array(color0.count * 4), 4);
+  for (let index = 0; index < color0.count; index++) color0.setXYZW(index, 0.75, 0.5, 0.25, 0.25);
+  geometry.setAttribute('aAdmColor0', color0);
+  geometry.setAttribute('aAdmMsMissingColors', missing);
+  const normal = new THREE.DataTexture(new Uint8Array([204, 128, 204, 255]), 1, 1);
+  normal.magFilter = normal.minFilter = THREE.NearestFilter;
+  normal.needsUpdate = true;
+  const palette = new THREE.DataTexture(new Uint8Array([
+    255, 0, 0, 255, 0, 255, 0, 255,
+    0, 0, 255, 255, 255, 255, 0, 255,
+  ]), 2, 2);
+  palette.colorSpace = THREE.SRGBColorSpace;
+  palette.magFilter = palette.minFilter = THREE.NearestFilter;
+  palette.wrapS = palette.wrapT = THREE.ClampToEdgeWrapping;
+  palette.needsUpdate = true;
+  const source = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.8, normalMap: normal });
+  const maps: AdmPbrTextureMaps = {
+    map: null, roughnessMap: null, metalnessMap: null, normalMap: normal, normalScale: 1,
+    clearcoatNormalMap: null, aoMap: null, aoMapIntensity: 1, emissiveMap: null,
+    vertexControlTintPaletteMap: palette,
+  };
+  const built = createAdmWebGpuPbrMaterial({
+    shader: { id: 'adm.pbr.metallic_roughness', version: '1.0.0' },
+    extensions: {
+      ADM_vertex_control_v1: {
+        tintPalette: { index: 0, texCoord: 0 },
+        tintMode: 'REPLACE',
+        parameters: { tintOffset: 0, normalMultiplier: 0.5, reflectionMultiplier: 0.75, wetnessOffset: 0.1 },
+      },
+      ADM_material_system_v1: {
+        version: '1.0.0', family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+        features: [{ id: 'adm.feature.uv_transform', version: '1.0.0', instanceId: 'control-test-uv',
+          required: true, parameters: {} }], vertexBindings: [],
+      },
+    },
+  }, source, maps);
+  const debug = new THREE.MeshBasicNodeMaterial({ toneMapped: false });
+  const scene = new THREE.Scene();
+  scene.add(new THREE.Mesh(geometry, debug));
+  const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+  camera.position.z = 2;
+  const sample = async (setNode: () => void) => {
+    setNode();
+    debug.needsUpdate = true;
+    renderer.render(scene, camera);
+    const pixel = await renderer.readRenderTargetPixelsAsync(target, 1, 1, 1, 1);
+    if (!(pixel instanceof Uint8Array)) throw new Error('Expected RGBA8 render-target pixels');
+    return Array.from(pixel);
+  };
+  try {
+    renderer.setSize(4, 4, false);
+    renderer.setRenderTarget(target);
+    if (!built.material.colorNode) throw new Error('Expected composed vertex-control color node');
+    const color = await sample(() => { debug.colorNode = built.material.colorNode; });
+    const normalPixel = await sample(() => {
+      debug.colorNode = vec4(built.composedNormal.mul(0.5).add(0.5), 1);
+    });
+    const animatedColor = await sample(() => {
+      built.applyVertexControlAnimation({ tintOffset: -1 });
+      debug.colorNode = built.material.colorNode;
+    });
+    const animatedNormal = await sample(() => {
+      built.applyVertexControlAnimation({ normalMultiplier: 0 });
+      debug.colorNode = vec4(built.composedNormal.mul(0.5).add(0.5), 1);
+    });
+    built.applyVertexControlAnimation();
+    let animationRangeRejected = false;
+    try {
+      built.applyVertexControlAnimation({ wetnessOffset: 2 });
+    } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      animationRangeRejected = /outside its registered range/.test(error.message);
+    }
+    const f0Node = createAdmVertexControlF0Node(
+      vec3(0.04, 0.04, 0.04), vec3(0.8, 0.4, 0.2), float(0.5),
+      vec4(0.25, 0.5, 0.75, 0.3), float(0.75), float(0.1),
+    );
+    const f0 = await sample(() => { debug.colorNode = vec4(f0Node, 1); });
+    for (let index = 0; index < missing.count; index++) missing.setXYZW(index, 1, 0, 0, 0);
+    missing.needsUpdate = true;
+    const missingColor = await sample(() => { debug.colorNode = built.material.colorNode; });
+    return {
+      available: true, color, missingColor, normal: normalPixel, animatedColor, animatedNormal,
+      animationRangeRejected, f0,
+    };
+  } finally {
+    target.dispose(); geometry.dispose(); source.dispose(); normal.dispose(); palette.dispose();
+    built.material.dispose(); debug.dispose(); await renderer.dispose();
   }
 }
 

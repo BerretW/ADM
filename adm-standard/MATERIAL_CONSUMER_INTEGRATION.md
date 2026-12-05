@@ -84,7 +84,7 @@ Measured via `python tools/measure_material_resource_budget.py` (output: `dist/m
 
 ## 7. Explicit Fallback Rules & Diagnostics
 
-- Missing vertex attributes (`COLOR_0`, `COLOR_1`) default to `(0, 0, 0, 0)`.
+- For material-system vertex bindings, a missing `COLOR_0` or `COLOR_1` value contributes zero. `ADM_vertex_control_v1` uses its own `COLOR_0` default of `(0, 1, 1, 0)`.
 - Zero-sum layer weights resolve via `FIRST_STABLE_LAYER` (`[1, 0, ...]`) or `UNWEIGHTED` (`[1/N, ...]`).
 - Missing optional feature textures skip only that slot and emit a diagnostic; missing **required** features (`required: true`) or blocking required runtime resources must fail validation/loading explicitly rather than silently substituting an unrelated effect.
 
@@ -94,7 +94,7 @@ Measured via `python tools/measure_material_resource_budget.py` (output: `dist/m
 
 Consumers should classify every resolved material using the 6-state capability model (`FULLY_IMPLEMENTED`, `REFERENCE_ONLY`, `PREVIEW_APPROXIMATION`, `RUNTIME_RESOURCE_UNAVAILABLE`, `UNSUPPORTED_CAPABILITY`, `UNVERIFIED_TARGET_PLATFORM`):
 
-- The generated `materials/compatibility_matrix.json` reports ADM Studio WebGL and WebGPU separately. WebGPU reports `PREVIEW_APPROXIMATION` for `standard_pbr` and the feature modules implemented by its preview path; other families and modules report `UNSUPPORTED_CAPABILITY`. The preview renders the core PBR portion of `adm.pbr.metallic_roughness@1.0.0` and parameter-free `@2.1.0` materials. For `@2.1.0`, runtime edge-wear and dirt intensities must remain zero because the preview does not implement its vertex-mask and curvature effects; the Studio viewport rejects WebGPU when either effect is active. Legacy shader parameters, including the default arena character's COLOR_1 texture maps, remain unsupported. Other profile versions and unsupported material families are rejected. In the arena, an unsupported material keeps WebGL active. Do not infer WebGPU support from the WebGL column.
+- The generated `materials/compatibility_matrix.json` reports ADM Studio WebGL and WebGPU separately. WebGPU reports `PREVIEW_APPROXIMATION` for `standard_pbr` and the feature modules implemented by its preview path; other families and modules report `UNSUPPORTED_CAPABILITY`. The preview renders the core PBR portion of `adm.pbr.metallic_roughness@1.0.0` and a subset of `@2.1.0`: the `COLOR_1.R` surface blend, albedo, normal, roughness, and metallic maps. It also supports `ADM_vertex_control_v1` `COLOR_0` controls, tint palettes, and animated extension parameters. Runtime edge-wear and dirt intensities must remain zero because the preview does not implement their vertex-mask and curvature effects; the Studio viewport rejects WebGPU when either effect is active. Other `@2.1.0` channel effects, other profile versions, and unsupported material families remain unsupported. An unsupported arena material keeps WebGL active. Do not infer WebGPU support from the WebGL column.
 - **Known unsupported / approximate items:**
   - Blender Cycles cannot isolate indirect-only AO in Layered Surface (base-color multiply approximation).
   - Geometric shell-based fur is not part of `adm.family.fiber` (surface anisotropy only).

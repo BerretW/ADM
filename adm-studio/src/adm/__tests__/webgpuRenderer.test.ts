@@ -5,8 +5,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium, type Browser, type Page } from 'playwright-core';
 import { createServer, type ViteDevServer } from 'vite';
-import { BackSide, DoubleSide, MeshPhysicalMaterial, MeshStandardMaterial, SRGBColorSpace, Texture } from 'three/webgpu';
+import { BackSide, DoubleSide, MeshPhysicalMaterial, MeshStandardMaterial, NoColorSpace, SRGBColorSpace, Texture } from 'three/webgpu';
 import { float, vec3, vec4 } from 'three/tsl';
+import {
+  materialSystemAntiTilingBlend, materialSystemAntiTilingBlendNormal, materialSystemAntiTilingTaps,
+  materialSystemStochasticBlend, materialSystemStochasticBlendNormal, materialSystemStochasticTaps,
+} from '../shaders';
 import { createAdmDetailSurfaceNodes, createAdmMacroColorNode, createAdmMacroNormalNode, createAdmTintPaletteNode, createAdmSurfaceEffectNodes } from '../webgpuMaterialNodes';
 import { createAdmWebGpuPbrMaterial } from '../webgpuPbrMaterial';
 import { observeNativeWebGpuDeviceLoss, syncAdmWebGpuPbrMaterial } from '../webgpuRenderer';
@@ -65,20 +69,73 @@ describe('Native WebGPU renderer', () => {
     built.material.dispose();
   });
 
-  it('builds a v2.1 base PBR node material when runtime wear and dirt are disabled', () => {
-    const source = new MeshStandardMaterial();
+  it('preserves ADM alpha-mode state during material synchronization', () => {
+    const source = new MeshStandardMaterial({ opacity: 0.4 });
     const maps: AdmPbrTextureMaps = {
       map: null, roughnessMap: null, metalnessMap: null, normalMap: null, normalScale: 1,
       clearcoatNormalMap: null, aoMap: null, aoMapIntensity: 1, emissiveMap: null,
     };
-    const built = createAdmWebGpuPbrMaterial(
-      { shader: { id: 'adm.pbr.metallic_roughness', version: '2.1.0' } },
-      source,
-      maps,
-    );
+    const feature: AdmMaterialSystemFeature = {
+      id: 'adm.feature.alpha_modes', version: '1.0.0', instanceId: 'alpha',
+      required: true, parameters: { mode: 'BLEND', cutoff: 0.3 },
+    };
+    const system: AdmMaterialSystemExt = {
+      version: '1.0.0', family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+      features: [feature], vertexBindings: [],
+    };
+    const build = () => createAdmWebGpuPbrMaterial({ extensions: { ADM_material_system_v1: system } }, source, maps);
+    const built = build();
+    assert.equal(built.material.opacity, 0.4);
+    assert.equal(built.material.transparent, true);
+    assert.equal(built.material.alphaTest, 0);
+    assert.equal(built.material.depthWrite, false);
+    source.opacity = 0.25;
+    syncAdmWebGpuPbrMaterial(built.material, source, built.alphaState);
+    assert.equal(built.material.opacity, 0.25);
+    assert.equal(built.material.transparent, true);
+    assert.equal(built.material.alphaTest, 0);
+    assert.equal(built.material.depthWrite, false);
+    feature.parameters = { mode: 'MASK', cutoff: 1.1 };
+    assert.throws(build, /Invalid WebGPU alpha cutoff/);
+    built.material.dispose();
+    source.dispose();
+  });
+
+  it('builds a v2.1 COLOR_1.R material and rejects unimplemented legacy channels', () => {
+    const source = new MeshStandardMaterial();
+    const albedo = new Texture();
+    albedo.colorSpace = SRGBColorSpace;
+    const roughness = new Texture();
+    const maps: AdmPbrTextureMaps = {
+      map: null, roughnessMap: null, metalnessMap: null, normalMap: null, normalScale: 1,
+      clearcoatNormalMap: null, aoMap: null, aoMapIntensity: 1, emissiveMap: null,
+      color1RAlbedoMap: albedo, color1RRoughnessMap: roughness,
+    };
+    const shaderParameters: Record<string, unknown> = {
+      color1_r_texture: { index: 0 },
+      color1_r_roughness_texture: { index: 1 },
+    };
+    const adm: AdmMaterial = {
+      shader: { id: 'adm.pbr.metallic_roughness', version: '2.1.0' },
+      shaderParameters,
+    };
+    const built = createAdmWebGpuPbrMaterial(adm, source, maps);
 
     assert.ok('isMeshStandardNodeMaterial' in built.material);
     built.material.dispose();
+    shaderParameters.color1_g_color = [0.18, 0.14, 0.1];
+    assert.throws(() => createAdmWebGpuPbrMaterial(adm, source, maps), /legacy shader parameters/);
+    delete shaderParameters.color1_g_color;
+    shaderParameters.color1_r_texture = { index: -1 };
+    assert.throws(() => createAdmWebGpuPbrMaterial(adm, source, maps), /Invalid WebGPU legacy texture reference/);
+    shaderParameters.color1_r_texture = { index: 0 };
+    shaderParameters.color1_r_roughness_channel = 1.5;
+    assert.throws(() => createAdmWebGpuPbrMaterial(adm, source, maps), /Invalid WebGPU legacy shader parameter/);
+    delete shaderParameters.color1_r_roughness_channel;
+    albedo.colorSpace = NoColorSpace;
+    assert.throws(() => createAdmWebGpuPbrMaterial(adm, source, maps), /must use the sRGB color space/);
+    albedo.dispose();
+    roughness.dispose();
     source.dispose();
   });
 
@@ -118,10 +175,13 @@ describe('Native WebGPU renderer', () => {
     assert.throws(() => createAdmWebGpuPbrMaterial(adm, source, maps), /does not match the source material/);
     source.clearcoatNormalMap = map;
     map.channel = 1;
-    assert.throws(() => createAdmWebGpuPbrMaterial(adm, source, maps), /UV set 0/);
-    map.channel = 0;
     map.userData.admIsBc5 = true;
-    assert.throws(() => createAdmWebGpuPbrMaterial(adm, source, maps), /non-BC5/);
+    const mapped = createAdmWebGpuPbrMaterial(adm, source, maps);
+    assert.ok('clearcoatNormalNode' in mapped.material);
+    mapped.material.dispose();
+    map.channel = 2;
+    assert.throws(() => createAdmWebGpuPbrMaterial(adm, source, maps), /UV sets 0 and 1/);
+    map.channel = 0;
     map.dispose();
     source.dispose();
   });
@@ -238,6 +298,10 @@ describe('Native WebGPU renderer', () => {
     assert.throws(build, /cannot render feature/);
     system.features = [{ ...feature, id: 'adm.feature.unsupported' }];
     assert.throws(build, /cannot render feature/);
+    system.features = [{ ...feature, id: 'adm.feature.stochastic_sampling' }];
+    assert.throws(build, /requires a supported texture map/);
+    system.features = [{ ...feature, id: 'adm.feature.anti_tiling' }];
+    assert.throws(build, /requires a supported texture map/);
     system.features = [{ ...feature, id: 'adm.feature.anisotropy', parameters: { direction_texture: { index: 0 } } }];
     assert.throws(build, /Unavailable.*direction_texture/);
     system.features = [{ ...feature, id: 'adm.feature.fiber_direction', parameters: { direction_texture: { index: 0 } } }];
@@ -462,6 +526,67 @@ describe('Native WebGPU renderer', () => {
     }
   });
 
+  it('renders legacy COLOR_1.R albedo, normal, roughness, and metallic blends on native WebGPU', async (test) => {
+    const result = await page.evaluate(async (url) => {
+      const fixture: typeof import('./webgpuFixture') = await import(url);
+      return fixture.renderNativeWebGpuLegacyColor1Fixture();
+    }, '/src/adm/__tests__/webgpuFixture.ts');
+    if (!result.available) {
+      if (process.env.ADM_REQUIRE_WEBGPU === '1') assert.fail('A WebGPU adapter is required for this test');
+      test.skip('No WebGPU adapter is available');
+      return;
+    }
+    for (const [channel, expected] of [219, 128, 128, 255].entries()) {
+      assert.ok(Math.abs(result.color[channel] - expected) <= 2,
+        `albedo channel ${channel}: ${result.color[channel]}`);
+    }
+    for (const channel of [0, 1, 2]) {
+      assert.ok(Math.abs(result.alpha[channel] - 192) <= 2,
+        `albedo alpha channel ${channel}: ${result.alpha[channel]}`);
+    }
+    for (const channel of [0, 1, 2]) {
+      assert.ok(Math.abs(result.roughness[channel] - 121) <= 2,
+        `roughness channel ${channel}: ${result.roughness[channel]}`);
+      assert.ok(Math.abs(result.metalness[channel] - 26) <= 2,
+        `metalness channel ${channel}: ${result.metalness[channel]}`);
+    }
+    for (const [channel, expected] of [218, 128, 218, 255].entries()) {
+      assert.ok(Math.abs(result.normal[channel] - expected) <= 3,
+        `normal channel ${channel}: ${result.normal[channel]}`);
+    }
+  });
+
+  it('renders ADM_vertex_control_v1 tint, normal strength, and exact F0 nodes on native WebGPU', async (test) => {
+    const result = await page.evaluate(async (url) => {
+      const fixture: typeof import('./webgpuFixture') = await import(url);
+      return fixture.renderNativeWebGpuVertexControlFixture();
+    }, '/src/adm/__tests__/webgpuFixture.ts');
+    if (!result.available) {
+      if (process.env.ADM_REQUIRE_WEBGPU === '1') assert.fail('A WebGPU adapter is required for this test');
+      test.skip('No WebGPU adapter is available');
+      return;
+    }
+    for (const [channel, expected] of [0, 242, 0, 255].entries()) {
+      assert.ok(Math.abs(result.color[channel] - expected) <= 2,
+        `tinted, wet color channel ${channel}: ${result.color[channel]}`);
+    }
+    for (const [channel, expected] of [158, 128, 251, 255].entries()) {
+      assert.ok(Math.abs(result.normal[channel] - expected) <= 3,
+        `normal strength channel ${channel}: ${result.normal[channel]}`);
+    }
+    assert.deepEqual(result.animatedColor, [242, 0, 0, 255],
+      'tintOffset shader animation changes the selected palette texel');
+    assert.deepEqual(result.animatedNormal, [127, 127, 255, 255],
+      'normalMultiplier shader animation updates the normal node');
+    assert.equal(result.animationRangeRejected, true, 'out-of-range shader animation is rejected');
+    for (const [channel, expected] of [61, 33, 19, 255].entries()) {
+      assert.ok(Math.abs(result.f0[channel] - expected) <= 2,
+        `effective F0 channel ${channel}: ${result.f0[channel]}`);
+    }
+    assert.deepEqual(result.missingColor, [251, 0, 0, 255],
+      'missing COLOR_0 uses the extension default before palette lookup');
+  });
+
   it('evaluates signed triplanar coordinates and weights on native WebGPU', async (test) => {
     const result = await page.evaluate(async (url) => {
       const fixture: typeof import('./webgpuFixture') = await import(url);
@@ -486,7 +611,7 @@ describe('Native WebGPU renderer', () => {
     assert.equal(result.pixels.length, expected.length);
     result.pixels.forEach((pixel, index) => pixel.forEach((value, channel) =>
       assert.ok(Math.abs(value - expected[index][channel]) <= 2,
-        `sample ${index}, channel ${channel}: ${value} vs ${expected[index][channel]}`)));
+        `sample ${index}, channel ${channel}: ${value} vs ${expected[index][channel]}; pixels=${JSON.stringify(result.pixels)}`)));
   });
 
   it('uses object and world triplanar coordinates in a lit Standard PBR material', async (test) => {
@@ -521,6 +646,493 @@ describe('Native WebGPU renderer', () => {
     ]) actual.forEach((value, channel) =>
       assert.ok(Math.abs(value - expected[channel]) <= 2, `${actual} vs ${expected}`));
     assert.deepEqual(resetNormal, originalRotatedNormal);
+  });
+
+  it('renders deterministic stochastic base-color samples on native WebGPU', async (test) => {
+    const result = await page.evaluate(async (url) => {
+      const fixture: typeof import('./webgpuFixture') = await import(url);
+      return fixture.renderNativeWebGpuStochasticSamplingFixture();
+    }, '/src/adm/__tests__/webgpuFixture.ts');
+    if (!result.available) {
+      if (process.env.ADM_REQUIRE_WEBGPU === '1') assert.fail('A WebGPU adapter is required for this test');
+      test.skip('No WebGPU adapter is available');
+      return;
+    }
+    const expected = [[193, 104, 62, 255], [132, 132, 123, 255], [255, 255, 0, 255]];
+    assert.equal(result.pixels.length, expected.length);
+    result.pixels.forEach((pixel, index) => pixel.forEach((value, channel) =>
+      assert.ok(Math.abs(value - expected[index][channel]) <= 2,
+        `sample ${index}, channel ${channel}: ${value} vs ${expected[index][channel]}`)));
+  });
+
+  it('renders deterministic anti-tiling base-color samples on native WebGPU', async (test) => {
+    const result = await page.evaluate(async (url) => {
+      const fixture: typeof import('./webgpuFixture') = await import(url);
+      return fixture.renderNativeWebGpuAntiTilingFixture();
+    }, '/src/adm/__tests__/webgpuFixture.ts');
+    if (!result.available) {
+      if (process.env.ADM_REQUIRE_WEBGPU === '1') assert.fail('A WebGPU adapter is required for this test');
+      test.skip('No WebGPU adapter is available');
+      return;
+    }
+    const expected = [[116, 116, 139, 255], [139, 129, 63, 255], [255, 255, 0, 255]];
+    assert.equal(result.pixels.length, expected.length);
+    result.pixels.forEach((pixel, index) => pixel.forEach((value, channel) =>
+      assert.ok(Math.abs(value - expected[index][channel]) <= 2,
+        `sample ${index}, channel ${channel}: ${value} vs ${expected[index][channel]}`)));
+  });
+
+  it('applies anti-tiling and stochastic sampling to core PBR data and emission maps', async (test) => {
+    const result = await page.evaluate(async (url) => {
+      const fixture: typeof import('./webgpuFixture') = await import(url);
+      return fixture.renderNativeWebGpuCoreMapSamplingFixture();
+    }, '/src/adm/__tests__/webgpuFixture.ts');
+    if (!result.available) {
+      if (process.env.ADM_REQUIRE_WEBGPU === '1') assert.fail('A WebGPU adapter is required for this test');
+      test.skip('No WebGPU adapter is available');
+      return;
+    }
+    assert.equal(result.pixels.length, 4);
+    const data = [
+      [10, 20, 30], [60, 80, 100],
+      [130, 150, 170], [220, 240, 250],
+    ];
+    const uv: [number, number] = [0.53125, 0.53125];
+    const srgbToLinear = (value: number) => value <= 0.04045
+      ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+    const mod1 = (value: number) => ((value % 1) + 1) % 1;
+    const sample = (coordinate: readonly [number, number], channel: number, srgb = false) => {
+      const x = Math.floor(mod1(coordinate[0]) * 2);
+      const y = Math.floor(mod1(coordinate[1]) * 2);
+      const value = data[y * 2 + x][channel] / 255;
+      return srgb ? srgbToLinear(value) : value;
+    };
+    const expected = [
+      materialSystemAntiTilingBlend(
+        [sample(uv, 1), sample(uv, 2), sample(uv, 0), sample(uv, 0, true)],
+        materialSystemAntiTilingTaps(uv, 37),
+        materialSystemAntiTilingTaps(uv, 37).map((tap) => [
+          sample(tap.uv, 1), sample(tap.uv, 2), sample(tap.uv, 0), sample(tap.uv, 0, true),
+        ]),
+        1,
+      ),
+      materialSystemStochasticBlend(
+        [sample(uv, 1), sample(uv, 2), sample(uv, 0), sample(uv, 0, true)],
+        materialSystemStochasticTaps(uv, 37, 1, 0.65, 2),
+        materialSystemStochasticTaps(uv, 37, 1, 0.65, 2).map((tap) => [
+          sample(tap.uv, 1), sample(tap.uv, 2), sample(tap.uv, 0), sample(tap.uv, 0, true),
+        ]),
+        1,
+      ),
+    ].map((channels) => channels.map((value) => Math.round(value * 255)));
+    [240, 250, 220, Math.round(srgbToLinear(220 / 255) * 255)]
+      .forEach((value, index) => assert.ok(Math.abs(result.pixels[0][index][0] - value) <= 2));
+    for (const [algorithmIndex, algorithm] of ['anti-tiling', 'stochastic sampling'].entries()) {
+      const baseline: number[][] = result.pixels[algorithmIndex * 2];
+      const sampled: number[][] = result.pixels[algorithmIndex * 2 + 1];
+      assert.equal(baseline.length, 4);
+      assert.equal(sampled.length, 4);
+      sampled.forEach((pixel: number[], channel: number) => {
+        assert.ok(Math.abs(pixel[0] - expected[algorithmIndex][channel]) <= 2,
+          `${algorithm} core map ${channel}: ${pixel[0]} vs ${expected[algorithmIndex][channel]}`);
+        assert.ok(Math.abs(pixel[0] - baseline[channel][0]) > 2,
+          `${algorithm} did not affect core map ${channel}`);
+        assert.deepEqual(pixel.slice(0, 3), [pixel[0], pixel[0], pixel[0]]);
+        assert.equal(pixel[3], 255);
+      });
+    }
+  });
+
+  it('rotates anti-tiled tangent-space normal samples on native WebGPU', async (test) => {
+    const result = await page.evaluate(async (url) => {
+      const fixture: typeof import('./webgpuFixture') = await import(url);
+      return fixture.renderNativeWebGpuAntiTilingNormalFixture();
+    }, '/src/adm/__tests__/webgpuFixture.ts');
+    if (!result.available) {
+      if (process.env.ADM_REQUIRE_WEBGPU === '1') assert.fail('A WebGPU adapter is required for this test');
+      test.skip('No WebGPU adapter is available');
+      return;
+    }
+    assert.equal(result.pixels.length, 4);
+    const data = [
+      [200, 128, 250], [128, 200, 250],
+      [64, 128, 230], [128, 64, 230],
+    ];
+    const uv: [number, number] = [0.625, 0.375];
+    const mod1 = (value: number) => ((value % 1) + 1) % 1;
+    const sampleNormal = (coordinate: readonly [number, number]): [number, number, number] => {
+      const x = Math.floor(mod1(coordinate[0]) * 2);
+      const y = Math.floor(mod1(coordinate[1]) * 2);
+      const packed = data[y * 2 + x].map((value) => value / 255 * 2 - 1);
+      const length = Math.hypot(...packed);
+      return packed.map((value) => value / length) as [number, number, number];
+    };
+    const antiTilingTaps = materialSystemAntiTilingTaps(uv, 37);
+    const stochasticTaps = materialSystemStochasticTaps(uv, 37, 1, 0.65, 2);
+    const expectedNormals = [
+      materialSystemAntiTilingBlendNormal(
+        sampleNormal(uv), antiTilingTaps, antiTilingTaps.map((tap) => sampleNormal(tap.uv)), 1,
+      ),
+      materialSystemStochasticBlendNormal(
+        sampleNormal(uv), stochasticTaps, stochasticTaps.map((tap) => sampleNormal(tap.uv)), 1,
+      ),
+    ];
+    expectedNormals.forEach((normal, index) => {
+      const baseline = result.pixels[index * 2];
+      const sampled = result.pixels[index * 2 + 1];
+      assert.notDeepEqual(baseline, sampled);
+      const baseExpected = sampleNormal(uv).map((value) => Math.round((value * 0.5 + 0.5) * 255));
+      baseline.slice(0, 3).forEach((value, channel) =>
+        assert.ok(Math.abs(value - baseExpected[channel]) <= 2,
+          `baseline normal ${index}, channel ${channel}: ${value} vs ${baseExpected[channel]}`));
+      const expected = normal.map((value) => Math.round((value * 0.5 + 0.5) * 255));
+      sampled.slice(0, 3).forEach((value, channel) =>
+        assert.ok(Math.abs(value - expected[channel]) <= 2,
+          `normal ${index}, channel ${channel}: ${value} vs ${expected[channel]}`));
+      assert.equal(baseline[3], 255);
+      assert.equal(sampled[3], 255);
+    });
+  });
+
+  it('samples anti-tiling and stochastic BC5 normals from UV1 on native WebGPU', async (test) => {
+    const result = await page.evaluate(async (url) => {
+      const fixture: typeof import('./webgpuFixture') = await import(url);
+      return fixture.renderNativeWebGpuBc5Uv1VariationNormalFixture();
+    }, '/src/adm/__tests__/webgpuFixture.ts');
+    if (!result.available) {
+      if (process.env.ADM_REQUIRE_WEBGPU === '1') assert.fail('A WebGPU adapter is required for this test');
+      test.skip('No WebGPU adapter is available');
+      return;
+    }
+    const data = [
+      [200, 128], [128, 200],
+      [64, 128], [128, 64],
+    ];
+    const uv: [number, number] = [0.6 + 0.625 * 0.1, 0.375];
+    const mod1 = (value: number) => ((value % 1) + 1) % 1;
+    const sampleNormal = (coordinate: readonly [number, number]): [number, number, number] => {
+      const x = Math.floor(mod1(coordinate[0]) * 2);
+      const y = Math.floor(mod1(coordinate[1]) * 2);
+      const packed = data[y * 2 + x].map((value) => value / 255 * 2 - 1);
+      const z = Math.sqrt(Math.max(0, 1 - packed[0] ** 2 - packed[1] ** 2));
+      const length = Math.hypot(packed[0], packed[1], z);
+      return [packed[0] / length, packed[1] / length, z / length];
+    };
+    const antiTilingTaps = materialSystemAntiTilingTaps(uv, 37);
+    const stochasticTaps = materialSystemStochasticTaps(uv, 37, 1, 0.65, 2);
+    const expectedNormals = [
+      sampleNormal(uv),
+      materialSystemAntiTilingBlendNormal(
+        sampleNormal(uv), antiTilingTaps, antiTilingTaps.map((tap) => sampleNormal(tap.uv)), 1,
+      ),
+      materialSystemStochasticBlendNormal(
+        sampleNormal(uv), stochasticTaps, stochasticTaps.map((tap) => sampleNormal(tap.uv)), 1,
+      ),
+    ];
+    assert.equal(result.pixels.length, expectedNormals.length);
+    expectedNormals.forEach((normal, index) => {
+      const expected = normal.map((value) => Math.round((value * 0.5 + 0.5) * 255));
+      result.pixels[index].forEach((value, channel) => {
+        const channelExpected = channel === 3 ? 255 : expected[channel];
+        assert.ok(Math.abs(value - channelExpected) <= 2,
+          `BC5 UV1 sample ${index}, channel ${channel}: ${value} vs ${channelExpected}`);
+      });
+    });
+  });
+
+  it('applies anti-tiling and stochastic sampling to WebGPU detail roughness maps', async (test) => {
+    const result = await page.evaluate(async (url) => {
+      const fixture: typeof import('./webgpuFixture') = await import(url);
+      return fixture.renderNativeWebGpuDetailSamplingFixture();
+    }, '/src/adm/__tests__/webgpuFixture.ts');
+    if (!result.available) {
+      if (process.env.ADM_REQUIRE_WEBGPU === '1') assert.fail('A WebGPU adapter is required for this test');
+      test.skip('No WebGPU adapter is available');
+      return;
+    }
+    const uv: [number, number] = [0.625, 0.375];
+    const values = [60, 100, 150, 220];
+    const mod1 = (value: number) => ((value % 1) + 1) % 1;
+    const sample = (coordinate: readonly [number, number]) => {
+      const x = Math.floor(mod1(coordinate[0]) * 2);
+      const y = Math.floor(mod1(coordinate[1]) * 2);
+      return values[y * 2 + x] / 255;
+    };
+    const antiTilingTaps = materialSystemAntiTilingTaps(uv, 37);
+    const stochasticTaps = materialSystemStochasticTaps(uv, 37, 1, 0.65, 2);
+    const expected = [
+      sample(uv),
+      materialSystemAntiTilingBlend(
+        [sample(uv)], antiTilingTaps, antiTilingTaps.map((tap) => [sample(tap.uv)]), 1,
+      )[0],
+      materialSystemStochasticBlend(
+        [sample(uv)], stochasticTaps, stochasticTaps.map((tap) => [sample(tap.uv)]), 1,
+      )[0],
+    ].map((value) => Math.round(Math.max(0.0525, value) * 255));
+    assert.equal(result.pixels.length, expected.length);
+    result.pixels.forEach((value, index) =>
+      assert.ok(Math.abs(value - expected[index]) <= 2,
+        `detail roughness sample ${index}: ${value} vs ${expected[index]}`));
+
+    const normalData = [
+      [200, 128, 250], [128, 200, 250],
+      [64, 128, 230], [128, 64, 230],
+    ];
+    const sampleNormal = (coordinate: readonly [number, number]): [number, number, number] => {
+      const x = Math.floor(mod1(coordinate[0]) * 2);
+      const y = Math.floor(mod1(coordinate[1]) * 2);
+      const packed = normalData[y * 2 + x].map((value) => value / 255 * 2 - 1);
+      const length = Math.hypot(...packed);
+      return packed.map((value) => value / length) as [number, number, number];
+    };
+    const expectedNormals = [
+      sampleNormal(uv),
+      materialSystemAntiTilingBlendNormal(
+        sampleNormal(uv), antiTilingTaps, antiTilingTaps.map((tap) => sampleNormal(tap.uv)), 1,
+      ),
+      materialSystemStochasticBlendNormal(
+        sampleNormal(uv), stochasticTaps, stochasticTaps.map((tap) => sampleNormal(tap.uv)), 1,
+      ),
+    ];
+    assert.equal(result.normalPixels.length, expectedNormals.length);
+    expectedNormals.forEach((normal, index) => {
+      const expectedNormal = normal.map((value) => Math.round((value * 0.5 + 0.5) * 255));
+      result.normalPixels[index].forEach((value, channel) => {
+        const channelExpected = channel === 3 ? 255 : expectedNormal[channel];
+        assert.ok(Math.abs(value - channelExpected) <= 2,
+          `detail normal sample ${index}, channel ${channel}: ${value} vs ${channelExpected}`);
+      });
+    });
+  });
+
+  it('renders a BC5 clearcoat normal texture from UV1 on native WebGPU', async (test) => {
+    const result = await page.evaluate(async (url) => {
+      const fixture: typeof import('./webgpuFixture') = await import(url);
+      return fixture.renderNativeWebGpuClearcoatNormalFixture();
+    }, '/src/adm/__tests__/webgpuFixture.ts');
+    if (!result.available) {
+      if (process.env.ADM_REQUIRE_WEBGPU === '1') assert.fail('A WebGPU adapter is required for this test');
+      test.skip('No WebGPU adapter is available');
+      return;
+    }
+    const expected = [255, 128, 128, 255];
+    assert.equal(result.pixels.length, 1);
+    result.pixels[0].forEach((value, channel) =>
+      assert.ok(Math.abs(value - expected[channel]) <= 2,
+        `channel ${channel}: ${value} vs ${expected[channel]}`));
+  });
+
+  it('renders opaque, masked, and blended alpha modes on native WebGPU', async (test) => {
+    const result = await page.evaluate(async (url) => {
+      const fixture: typeof import('./webgpuFixture') = await import(url);
+      return fixture.renderNativeWebGpuAlphaModesFixture();
+    }, '/src/adm/__tests__/webgpuFixture.ts');
+    if (!result.available) {
+      if (process.env.ADM_REQUIRE_WEBGPU === '1') assert.fail('A WebGPU adapter is required for this test');
+      test.skip('No WebGPU adapter is available');
+      return;
+    }
+    const expected = [
+      [255, 0, 0, 255], [0, 0, 255, 255], [255, 0, 0, 255], [64, 0, 191, 255],
+    ];
+    assert.equal(result.pixels.length, expected.length);
+    result.pixels.forEach((pixel, index) => pixel.forEach((value, channel) =>
+      assert.ok(Math.abs(value - expected[index][channel]) <= 2,
+        `sample ${index}, channel ${channel}: ${value} vs ${expected[index][channel]}`)));
+  });
+
+  it('applies anti-tiling and stochastic sampling to WebGPU macro color', async (test) => {
+    const result = await page.evaluate(async (url) => {
+      const fixture: typeof import('./webgpuFixture') = await import(url);
+      return fixture.renderNativeWebGpuMacroColorVariationFixture();
+    }, '/src/adm/__tests__/webgpuFixture.ts');
+    if (!result.available) {
+      if (process.env.ADM_REQUIRE_WEBGPU === '1') assert.fail('A WebGPU adapter is required for this test');
+      test.skip('No WebGPU adapter is available');
+      return;
+    }
+    const colors = [
+      [1, 0, 0], [0, 1, 0],
+      [0, 0, 1], [1, 1, 1],
+    ];
+    const uv: [number, number] = [0.625, 0.375];
+    const mod1 = (value: number) => ((value % 1) + 1) % 1;
+    const sample = (coordinate: readonly [number, number]) => {
+      const x = Math.floor(mod1(coordinate[0]) * 2);
+      const y = Math.floor(mod1(coordinate[1]) * 2);
+      return [...colors[y * 2 + x], 1];
+    };
+    const antiTilingTaps = materialSystemAntiTilingTaps(uv, 37);
+    const stochasticTaps = materialSystemStochasticTaps(uv, 37, 1, 0.65, 2);
+    const expected = [
+      sample(uv),
+      materialSystemAntiTilingBlend(
+        sample(uv), antiTilingTaps, antiTilingTaps.map((tap) => sample(tap.uv)), 1,
+      ),
+      materialSystemStochasticBlend(
+        sample(uv), stochasticTaps, stochasticTaps.map((tap) => sample(tap.uv)), 1,
+      ),
+    ];
+    assert.equal(result.pixels.length, expected.length);
+    result.pixels.forEach((pixel, index) => {
+      const reference = expected[index].map((value) => Math.round(value * 255));
+      pixel.forEach((value, channel) =>
+        assert.ok(Math.abs(value - reference[channel]) <= 2,
+          `macro color sample ${index}, channel ${channel}: ${value} vs ${reference[channel]}`));
+    });
+    assert.equal(result.overlayPixels.length, expected.length);
+    const maskValues = [0, 64, 128, 255];
+    const sampleMask = (coordinate: readonly [number, number]) => {
+      const x = Math.floor(mod1(coordinate[0]) * 2);
+      const y = Math.floor(mod1(coordinate[1]) * 2);
+      return maskValues[y * 2 + x] / 255;
+    };
+    const expectedMasks = [
+      sampleMask(uv),
+      materialSystemAntiTilingBlend(
+        [sampleMask(uv)], antiTilingTaps, antiTilingTaps.map((tap) => [sampleMask(tap.uv)]), 1,
+      )[0],
+      materialSystemStochasticBlend(
+        [sampleMask(uv)], stochasticTaps, stochasticTaps.map((tap) => [sampleMask(tap.uv)]), 1,
+      )[0],
+    ];
+    const expectedOverlay = expected.map((color, index) => {
+      const mask = expectedMasks[index];
+      return [
+        color[0] * (1 - mask),
+        color[1] * (1 - mask),
+        color[2] * (1 - mask) + mask,
+        1,
+      ].map((value) => Math.round(value * 255));
+    });
+    result.overlayPixels.forEach((pixel, index) => {
+      const reference = expectedOverlay[index];
+      pixel.forEach((value, channel) =>
+        assert.ok(Math.abs(value - reference[channel]) <= 2,
+          `overlay color sample ${index}, channel ${channel}: ${value} vs ${reference[channel]}`));
+    });
+
+    const normalData = [
+      [200, 128, 250], [128, 200, 250],
+      [64, 128, 230], [128, 64, 230],
+    ];
+    const sampleNormal = (coordinate: readonly [number, number]): [number, number, number] => {
+      const x = Math.floor(mod1(coordinate[0]) * 2);
+      const y = Math.floor(mod1(coordinate[1]) * 2);
+      const packed = normalData[y * 2 + x].map((value) => value / 255 * 2 - 1);
+      const length = Math.hypot(...packed);
+      return packed.map((value) => value / length) as [number, number, number];
+    };
+    const expectedNormals = [
+      sampleNormal(uv),
+      materialSystemAntiTilingBlendNormal(
+        sampleNormal(uv), antiTilingTaps, antiTilingTaps.map((tap) => sampleNormal(tap.uv)), 1,
+      ),
+      materialSystemStochasticBlendNormal(
+        sampleNormal(uv), stochasticTaps, stochasticTaps.map((tap) => sampleNormal(tap.uv)), 1,
+      ),
+    ];
+    assert.equal(result.normalPixels.length, expectedNormals.length);
+    expectedNormals.forEach((normal, index) => {
+      const reference = normal.map((value) => Math.round((value * 0.5 + 0.5) * 255));
+      result.normalPixels[index].forEach((value, channel) => {
+        const channelExpected = channel === 3 ? 255 : reference[channel];
+        assert.ok(Math.abs(value - channelExpected) <= 2,
+          `macro normal sample ${index}, channel ${channel}: ${value} vs ${channelExpected}`);
+      });
+    });
+  });
+
+  it('fades detail-map quality by camera distance on native WebGPU', async (test) => {
+    const result = await page.evaluate(async (url) => {
+      const fixture: typeof import('./webgpuFixture') = await import(url);
+      return fixture.renderNativeWebGpuDistanceLodFixture();
+    }, '/src/adm/__tests__/webgpuFixture.ts');
+    if (!result.available) {
+      if (process.env.ADM_REQUIRE_WEBGPU === '1') assert.fail('A WebGPU adapter is required for this test');
+      test.skip('No WebGPU adapter is available');
+      return;
+    }
+    const expected = [
+      [0, 0, 0, 255], [0, 0, 0, 255], [128, 128, 128, 255], [255, 255, 255, 255],
+      [0, 0, 0, 255], [255, 255, 255, 255],
+    ];
+    assert.equal(result.pixels.length, expected.length);
+    result.pixels.forEach((pixel, index) => pixel.forEach((value, channel) =>
+      assert.ok(Math.abs(value - expected[index][channel]) <= 2,
+        `sample ${index}, channel ${channel}: ${value} vs ${expected[index][channel]}`)));
+  });
+
+  it('validates WebGPU distance LOD parameters and requires detail maps', () => {
+    const source = new MeshStandardMaterial();
+    const maps: AdmPbrTextureMaps = {
+      map: null, roughnessMap: null, metalnessMap: null, normalMap: null, normalScale: 1,
+      clearcoatNormalMap: null, aoMap: null, aoMapIntensity: 1, emissiveMap: null,
+    };
+    const detail: AdmMaterialSystemFeature = {
+      id: 'adm.feature.detail_maps', version: '1.0.0', instanceId: 'detail', required: true,
+    };
+    const distance: AdmMaterialSystemFeature = {
+      id: 'adm.feature.material_distance_lod', version: '1.0.0', instanceId: 'distance',
+      required: true, parameters: {},
+    };
+    const system: AdmMaterialSystemExt = {
+      version: '1.0.0', family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+      features: [detail, distance], vertexBindings: [],
+    };
+    const build = () => createAdmWebGpuPbrMaterial({ extensions: { ADM_material_system_v1: system } }, source, maps);
+    system.features = [distance];
+    assert.throws(build, /requires a detail_maps feature/);
+    distance.required = false;
+    const neutralFallback = build();
+    neutralFallback.material.dispose();
+    distance.required = true;
+    system.features = [detail, distance];
+    const invalidParameters: NonNullable<AdmMaterialSystemFeature['parameters']>[] = [
+      { near_distance_m: -1 }, { far_distance_m: 1, near_distance_m: 1 },
+      { transition_width_m: 100001 }, { near_distance_m: 1000001 },
+    ];
+    for (const parameters of invalidParameters) {
+      distance.parameters = parameters;
+      assert.throws(build, /Invalid WebGPU material distance LOD parameters/);
+    }
+    source.dispose();
+  });
+
+  it('validates WebGPU anti-tiling parameters and coordinate conflicts', () => {
+    const source = new MeshStandardMaterial({ map: new Texture() });
+    const maps: AdmPbrTextureMaps = {
+      map: source.map, roughnessMap: null, metalnessMap: null, normalMap: null, normalScale: 1,
+      clearcoatNormalMap: null, aoMap: null, aoMapIntensity: 1, emissiveMap: null,
+    };
+    const feature: AdmMaterialSystemFeature = {
+      id: 'adm.feature.anti_tiling', version: '1.0.0', instanceId: 'anti-tiling',
+      required: true, parameters: {},
+    };
+    const system: AdmMaterialSystemExt = {
+      version: '1.0.0', family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+      features: [feature], vertexBindings: [],
+    };
+    const build = () => createAdmWebGpuPbrMaterial({ extensions: { ADM_material_system_v1: system } }, source, maps);
+    const invalidParameters: NonNullable<AdmMaterialSystemFeature['parameters']>[] = [
+      { seed: -1 }, { cell_size: 0 }, { strength: 1.1 },
+    ];
+    for (const parameters of invalidParameters) {
+      feature.parameters = parameters;
+      assert.throws(build, /Invalid WebGPU anti-tiling parameters/);
+    }
+    feature.parameters = {};
+    system.features = [feature, {
+      id: 'adm.feature.stochastic_sampling', version: '1.0.0',
+      instanceId: 'stochastic', required: false,
+    }];
+    assert.throws(build, /cannot be combined with triplanar projection or stochastic sampling/);
+    system.features = [feature, {
+      id: 'adm.feature.triplanar_projection', version: '1.0.0',
+      instanceId: 'triplanar', required: false,
+    }];
+    assert.throws(build, /cannot be combined with triplanar projection or stochastic sampling/);
+    source.dispose();
   });
 
   it('composes and independently animates up to 64 UV instances on WebGPU', async (test) => {
@@ -895,7 +1507,7 @@ describe('Native WebGPU renderer', () => {
     assert.match(message ?? '', /WebGL fallback is not a native WebGPU renderer/);
   });
 
-  it('renders supported viewport materials and visibly rejects unsupported profiles', async (test) => {
+  it('renders vertex-control viewport materials and rejects unsupported profiles', async (test) => {
     const adapterAvailable = await page.evaluate(async () => {
       const gpu = (navigator as Navigator & {
         gpu?: { requestAdapter: () => Promise<unknown> };
@@ -913,11 +1525,12 @@ describe('Native WebGPU renderer', () => {
     await page.goto(baseUrl, { waitUntil: 'domcontentloaded' });
     await page.getByText('humanoid.adm', { exact: true }).waitFor({ timeout: 30000 });
     await page.getByRole('button', { name: 'Vyzkoušet WebGPU' }).click();
-    const unsupportedAlert = page.getByRole('alert').filter({ hasText: 'WebGPU náhled odmítnut' });
-    await unsupportedAlert.waitFor();
-    assert.match(await unsupportedAlert.textContent() ?? '', /legacy shader parameters/);
-    assert.equal(await page.locator('canvas').count(), 1);
+    await page.getByRole('status').filter({ hasText: 'přímé osvětlení; PMREM' }).waitFor({ timeout: 90000 });
+    assert.equal(await page.locator('canvas').count(), 2,
+      `the default humanoid renders on native WebGPU: ${await page.locator('body').innerText()}`);
 
+    await page.getByRole('button', { name: 'WebGPU', exact: true }).click();
+    await page.waitForFunction(() => document.querySelectorAll('canvas').length === 1);
     await page.getByRole('combobox').nth(0)
       .selectOption({ label: 'PBR Texture Slots + KTX2 + DDS (slots.adm)' });
     await page.getByText('slots.adm', { exact: true }).waitFor({ timeout: 30000 });
@@ -932,7 +1545,7 @@ describe('Native WebGPU renderer', () => {
     assert.equal(await page.locator('canvas').count(), 1);
   });
 
-  it('rejects unsupported default arena shader maps and keeps the WebGL renderer active', async (test) => {
+  it('renders default arena vertex controls on native WebGPU', async (test) => {
     const adapterAvailable = await page.evaluate(async () => {
       const gpu = (navigator as Navigator & {
         gpu?: { requestAdapter: () => Promise<unknown> };
@@ -956,15 +1569,10 @@ describe('Native WebGPU renderer', () => {
     }, null, { timeout: 90000 });
     await toggle.click();
     const enabledStatus = page.getByRole('status').filter({ hasText: 'Nativní WebGPU · podporované materiály' });
-    const previewError = page.getByRole('alert').filter({ hasText: 'WebGPU náhled není aktivní' });
-    const result = await Promise.race([
-      enabledStatus.waitFor({ timeout: 30000 }).then(() => 'enabled'),
-      previewError.waitFor({ timeout: 30000 }).then(() => 'error'),
-    ]);
-    assert.equal(result, 'error');
-    assert.match(await previewError.textContent() ?? '', /legacy shader parameters/);
-    assert.equal(await page.locator('canvas').count(), 1);
-    assert.equal(await page.getByRole('button', { name: 'WebGPU', exact: true }).getAttribute('aria-pressed'), 'false');
+    await enabledStatus.waitFor({ timeout: 30000 });
+    await page.waitForFunction(() => document.querySelectorAll('canvas').length === 2);
+    assert.equal(await page.locator('canvas').count(), 2, 'the arena displays both native WebGPU viewports');
+    assert.equal(await page.getByRole('button', { name: 'WebGPU ON', exact: true }).getAttribute('aria-pressed'), 'true');
   });
 
   it('renders a supported Standard PBR arena through native WebGPU and restores WebGL on disable', async (test) => {

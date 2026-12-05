@@ -1286,6 +1286,367 @@ export function triplanarCoordinates(
   };
 }
 
+export interface MaterialSystemAntiTilingTap {
+  uv: [number, number];
+  weight: number;
+  transform: [[number, number], [number, number]];
+}
+
+export interface MaterialSystemStochasticTap {
+  uv: [number, number];
+  weight: number;
+}
+
+function materialSystemCellHash(cellX: number, cellY: number, seed: number): number {
+  let value = (
+    Math.imul(cellX >>> 0, 0x9E3779B1)
+    ^ Math.imul(cellY >>> 0, 0x85EBCA77)
+    ^ seed
+  ) >>> 0;
+  value = (value ^ (value >>> 16)) >>> 0;
+  value = Math.imul(value, 0x7FEB352D) >>> 0;
+  value = (value ^ (value >>> 15)) >>> 0;
+  value = Math.imul(value, 0x846CA68B) >>> 0;
+  return (value ^ (value >>> 16)) >>> 0;
+}
+
+function materialSystemAntiTilingTransform(
+  cellX: number,
+  cellY: number,
+  seed: number,
+): [[number, number], [number, number]] {
+  const hash = materialSystemCellHash(cellX, cellY, seed);
+  const rotations: [[number, number], [number, number]][] = [
+    [[1, 0], [0, 1]],
+    [[0, -1], [1, 0]],
+    [[-1, 0], [0, -1]],
+    [[0, 1], [-1, 0]],
+  ];
+  const rotated = rotations[hash & 3];
+  const negate = (value: number) => value === 0 ? 0 : -value;
+  return (hash & 4) === 0
+    ? rotated
+    : [[negate(rotated[0][0]), rotated[0][1]], [negate(rotated[1][0]), rotated[1][1]]];
+}
+
+export function materialSystemAntiTilingTaps(
+  uv: readonly [number, number],
+  seed = 0,
+  cellSize = 1,
+): [MaterialSystemAntiTilingTap, MaterialSystemAntiTilingTap, MaterialSystemAntiTilingTap, MaterialSystemAntiTilingTap] {
+  if (uv.some((value) => !Number.isFinite(value))
+    || !Number.isInteger(seed) || seed < 0 || seed > 0xFFFFFFFF
+    || !Number.isFinite(cellSize) || cellSize < 1e-6 || cellSize > 1e6) {
+    throw new Error('Invalid material-system anti-tiling inputs');
+  }
+  const x = uv[0] / cellSize;
+  const y = uv[1] / cellSize;
+  const baseX = Math.floor(x);
+  const baseY = Math.floor(y);
+  if (![baseX, baseX + 1, baseY, baseY + 1].every(
+    (value) => value >= -0x80000000 && value <= 0x7FFFFFFF,
+  )) {
+    throw new Error('Material-system anti-tiling cell coordinates exceed the signed 32-bit range');
+  }
+
+  const fx = x - baseX;
+  const fy = y - baseY;
+  const blendX = fx * fx * (3 - 2 * fx);
+  const blendY = fy * fy * (3 - 2 * fy);
+  const cells: [number, number, number][] = [
+    [baseX, baseY, (1 - blendX) * (1 - blendY)],
+    [baseX + 1, baseY, blendX * (1 - blendY)],
+    [baseX, baseY + 1, (1 - blendX) * blendY],
+    [baseX + 1, baseY + 1, blendX * blendY],
+  ];
+
+  return cells.map(([cellX, cellY, weight]) => {
+    const transform = materialSystemAntiTilingTransform(cellX, cellY, seed);
+    const hash = materialSystemCellHash(
+      cellX ^ 0xA511E9B3,
+      cellY ^ 0x63D83595,
+      (seed ^ 0x9E3779B9) >>> 0,
+    );
+    const offsetX = (hash & 0xFFFF) / 65536;
+    const offsetY = ((hash >>> 16) & 0xFFFF) / 65536;
+    const localX = x - cellX;
+    const localY = y - cellY;
+    return {
+      uv: [
+        transform[0][0] * localX + transform[0][1] * localY + offsetX,
+        transform[1][0] * localX + transform[1][1] * localY + offsetY,
+      ],
+      weight,
+      transform,
+    };
+  }) as [MaterialSystemAntiTilingTap, MaterialSystemAntiTilingTap, MaterialSystemAntiTilingTap, MaterialSystemAntiTilingTap];
+}
+
+export function materialSystemStochasticTaps(
+  uv: readonly [number, number],
+  seed = 0,
+  cellSize = 1,
+  offsetStrength = 0.65,
+  blendSharpness = 2,
+): [MaterialSystemStochasticTap, MaterialSystemStochasticTap, MaterialSystemStochasticTap, MaterialSystemStochasticTap] {
+  if (uv.some((value) => !Number.isFinite(value))
+    || !Number.isInteger(seed) || seed < 0 || seed > 0xFFFFFFFF
+    || !Number.isFinite(cellSize) || cellSize < 1e-6 || cellSize > 1e6
+    || !Number.isFinite(offsetStrength) || offsetStrength < 0 || offsetStrength > 1
+    || !Number.isFinite(blendSharpness) || blendSharpness < 1 || blendSharpness > 8) {
+    throw new Error('Invalid material-system stochastic sampling inputs');
+  }
+  const qx = uv[0] / cellSize;
+  const qy = uv[1] / cellSize;
+  const baseX = Math.floor(qx);
+  const baseY = Math.floor(qy);
+  if (![baseX, baseX + 1, baseY, baseY + 1].every(
+    (value) => value >= -0x80000000 && value <= 0x7FFFFFFF,
+  )) {
+    throw new Error('Material-system stochastic cell coordinates exceed the signed 32-bit range');
+  }
+
+  const shape = (fraction: number) => {
+    const smooth = fraction * fraction * (3 - 2 * fraction);
+    const rise = smooth ** blendSharpness;
+    const fall = (1 - smooth) ** blendSharpness;
+    return rise / (rise + fall);
+  };
+  const tx = shape(qx - baseX);
+  const ty = shape(qy - baseY);
+  const cells: [number, number, number][] = [
+    [baseX, baseY, (1 - tx) * (1 - ty)],
+    [baseX + 1, baseY, tx * (1 - ty)],
+    [baseX, baseY + 1, (1 - tx) * ty],
+    [baseX + 1, baseY + 1, tx * ty],
+  ];
+
+  return cells.map(([cellX, cellY, weight]) => {
+    const hash = materialSystemCellHash(
+      cellX ^ 0xA511E9B3,
+      cellY ^ 0x63D83595,
+      (seed ^ 0x9E3779B9) >>> 0,
+    );
+    const offsetX = ((hash & 0xFFFF) / 65536) * offsetStrength;
+    const offsetY = (((hash >>> 16) & 0xFFFF) / 65536) * offsetStrength;
+    return {
+      uv: [qx - cellX + offsetX, qy - cellY + offsetY],
+      weight,
+    };
+  }) as [MaterialSystemStochasticTap, MaterialSystemStochasticTap, MaterialSystemStochasticTap, MaterialSystemStochasticTap];
+}
+
+export function materialSystemStochasticDerivatives(
+  duvdx: readonly [number, number],
+  duvdy: readonly [number, number],
+  cellSize: number,
+): [[number, number], [number, number]] {
+  if ([...duvdx, ...duvdy, cellSize].some((value) => !Number.isFinite(value))
+    || cellSize < 1e-6 || cellSize > 1e6) {
+    throw new Error('Invalid material-system stochastic derivatives');
+  }
+  return [
+    [duvdx[0] / cellSize, duvdx[1] / cellSize],
+    [duvdy[0] / cellSize, duvdy[1] / cellSize],
+  ];
+}
+
+export function materialSystemStochasticBlend(
+  baseSample: readonly number[],
+  taps: readonly MaterialSystemStochasticTap[],
+  tapSamples: readonly (readonly number[])[],
+  variationStrength: number,
+): number[] {
+  if (taps.length !== 4 || tapSamples.length !== 4
+    || baseSample.length === 0
+    || !Number.isFinite(variationStrength) || variationStrength < 0 || variationStrength > 1
+    || baseSample.some((value) => !Number.isFinite(value))
+    || tapSamples.some((sample) => sample.length !== baseSample.length
+      || sample.some((value) => !Number.isFinite(value)))
+    || taps.some((tap) => !Number.isFinite(tap.weight) || tap.weight < 0)) {
+    throw new Error('Invalid material-system stochastic blend inputs');
+  }
+  const weightSum = taps.reduce((sum, tap) => sum + tap.weight, 0);
+  if (!Number.isFinite(weightSum) || Math.abs(weightSum - 1) > 1e-12) {
+    throw new Error('Material-system stochastic tap weights must sum to one');
+  }
+  return baseSample.map((base, channel) => {
+    const stochastic = taps.reduce(
+      (sum, tap, index) => sum + tap.weight * tapSamples[index][channel],
+      0,
+    );
+    return base * (1 - variationStrength) + stochastic * variationStrength;
+  });
+}
+
+export function materialSystemStochasticBlendNormal(
+  baseNormal: readonly [number, number, number],
+  taps: readonly MaterialSystemStochasticTap[],
+  tapNormals: readonly (readonly [number, number, number])[],
+  variationStrength: number,
+): [number, number, number] {
+  if (taps.length !== 4 || tapNormals.length !== 4
+    || !Number.isFinite(variationStrength) || variationStrength < 0 || variationStrength > 1
+    || [...baseNormal, ...tapNormals.flat()].some((value) => !Number.isFinite(value))) {
+    throw new Error('Invalid material-system stochastic normal blend inputs');
+  }
+  const tapWeightSum = taps.reduce((sum, tap) => sum + tap.weight, 0);
+  if (taps.some((tap) => !Number.isFinite(tap.weight) || tap.weight < 0)
+    || Math.abs(tapWeightSum - 1) > 1e-12) {
+    throw new Error('Material-system stochastic tap weights must sum to one');
+  }
+  const normalize = (normal: readonly [number, number, number]) => {
+    const length = Math.hypot(...normal);
+    if (length <= 1e-12) throw new Error('Material-system stochastic normal is degenerate');
+    return normal.map((value) => value / length) as [number, number, number];
+  };
+  const normalizedBase = normalize(baseNormal);
+  const blended = tapNormals.map(normalize).reduce<[number, number, number]>((sum, normal, index) => [
+    sum[0] + taps[index].weight * normal[0],
+    sum[1] + taps[index].weight * normal[1],
+    sum[2] + taps[index].weight * normal[2],
+  ], [0, 0, 0]);
+  const normalizedBlend = normalize(blended);
+  return normalize(normalizedBase.map((value, index) => (
+    value * (1 - variationStrength) + normalizedBlend[index] * variationStrength
+  )) as [number, number, number]);
+}
+
+export function materialSystemAntiTilingBlend(
+  baseSample: readonly number[],
+  taps: readonly MaterialSystemAntiTilingTap[],
+  tapSamples: readonly (readonly number[])[],
+  strength: number,
+): number[] {
+  if (taps.length !== 4 || tapSamples.length !== 4
+    || baseSample.length === 0
+    || !Number.isFinite(strength) || strength < 0 || strength > 1
+    || baseSample.some((value) => !Number.isFinite(value))
+    || tapSamples.some((sample) => sample.length !== baseSample.length
+      || sample.some((value) => !Number.isFinite(value)))
+    || taps.some((tap) => !Number.isFinite(tap.weight) || tap.weight < 0)) {
+    throw new Error('Invalid material-system anti-tiling blend inputs');
+  }
+  const weightSum = taps.reduce((sum, tap) => sum + tap.weight, 0);
+  if (!Number.isFinite(weightSum) || Math.abs(weightSum - 1) > 1e-12) {
+    throw new Error('Material-system anti-tiling tap weights must sum to one');
+  }
+  return baseSample.map((base, channel) => {
+    const antiTiled = taps.reduce(
+      (sum, tap, index) => sum + tap.weight * tapSamples[index][channel],
+      0,
+    );
+    return base * (1 - strength) + antiTiled * strength;
+  });
+}
+
+export function materialSystemAntiTilingDerivatives(
+  duvdx: readonly [number, number],
+  duvdy: readonly [number, number],
+  transform: readonly [readonly [number, number], readonly [number, number]],
+  cellSize: number,
+): [[number, number], [number, number]] {
+  const values = [...duvdx, ...duvdy, ...transform[0], ...transform[1], cellSize];
+  if (values.some((value) => !Number.isFinite(value)) || cellSize < 1e-6 || cellSize > 1e6) {
+    throw new Error('Invalid material-system anti-tiling derivatives');
+  }
+  const row0Length = Math.hypot(...transform[0]);
+  const row1Length = Math.hypot(...transform[1]);
+  const dot = transform[0][0] * transform[1][0] + transform[0][1] * transform[1][1];
+  if (Math.abs(row0Length - 1) > 1e-12 || Math.abs(row1Length - 1) > 1e-12 || Math.abs(dot) > 1e-12) {
+    throw new Error('Material-system anti-tiling derivative transform must be orthogonal');
+  }
+  const transformDerivative = (derivative: readonly [number, number]): [number, number] => [
+    (transform[0][0] * derivative[0] + transform[0][1] * derivative[1]) / cellSize,
+    (transform[1][0] * derivative[0] + transform[1][1] * derivative[1]) / cellSize,
+  ];
+  return [transformDerivative(duvdx), transformDerivative(duvdy)];
+}
+
+export function materialSystemAntiTilingNormal(
+  sample: readonly [number, number, number],
+  transform: readonly [readonly [number, number], readonly [number, number]],
+): [number, number, number] {
+  const values = [...sample, ...transform[0], ...transform[1]];
+  if (values.some((value) => !Number.isFinite(value))) {
+    throw new Error('Invalid material-system anti-tiling normal inputs');
+  }
+  const row0Length = Math.hypot(...transform[0]);
+  const row1Length = Math.hypot(...transform[1]);
+  const dot = transform[0][0] * transform[1][0] + transform[0][1] * transform[1][1];
+  if (Math.abs(row0Length - 1) > 1e-12 || Math.abs(row1Length - 1) > 1e-12 || Math.abs(dot) > 1e-12) {
+    throw new Error('Material-system anti-tiling normal transform must be orthogonal');
+  }
+  const x = transform[0][0] * sample[0] + transform[1][0] * sample[1];
+  const y = transform[0][1] * sample[0] + transform[1][1] * sample[1];
+  const length = Math.hypot(x, y, sample[2]);
+  if (length <= 1e-12) throw new Error('Material-system anti-tiling normal is degenerate');
+  return [x / length, y / length, sample[2] / length];
+}
+
+export function materialSystemAntiTilingBlendNormal(
+  baseNormal: readonly [number, number, number],
+  taps: readonly MaterialSystemAntiTilingTap[],
+  tapNormals: readonly (readonly [number, number, number])[],
+  strength: number,
+): [number, number, number] {
+  if (taps.length !== 4 || tapNormals.length !== 4
+    || !Number.isFinite(strength) || strength < 0 || strength > 1
+    || [...baseNormal, ...tapNormals.flat()].some((value) => !Number.isFinite(value))) {
+    throw new Error('Invalid material-system anti-tiling normal blend inputs');
+  }
+  const tapWeightSum = taps.reduce((sum, tap) => sum + tap.weight, 0);
+  if (taps.some((tap) => !Number.isFinite(tap.weight) || tap.weight < 0)
+    || Math.abs(tapWeightSum - 1) > 1e-12) {
+    throw new Error('Material-system anti-tiling tap weights must sum to one');
+  }
+  const transformed = tapNormals.map((normal, index) => (
+    materialSystemAntiTilingNormal(normal, taps[index].transform)
+  ));
+  const blended = transformed.reduce<[number, number, number]>((sum, normal, index) => [
+    sum[0] + taps[index].weight * normal[0],
+    sum[1] + taps[index].weight * normal[1],
+    sum[2] + taps[index].weight * normal[2],
+  ], [0, 0, 0]);
+  const baseLength = Math.hypot(...baseNormal);
+  const blendedLength = Math.hypot(...blended);
+  if (baseLength <= 1e-12 || blendedLength <= 1e-12) {
+    throw new Error('Material-system anti-tiling normal blend is degenerate');
+  }
+  const normalizedBase = baseNormal.map((value) => value / baseLength);
+  const normalizedBlend = blended.map((value) => value / blendedLength);
+  const result = normalizedBase.map((value, index) => (
+    value * (1 - strength) + normalizedBlend[index] * strength
+  ));
+  const resultLength = Math.hypot(...result);
+  if (resultLength <= 1e-12) throw new Error('Material-system anti-tiling normal blend is degenerate');
+  return result.map((value) => value / resultLength) as [number, number, number];
+}
+
+export function materialDistanceLodFactor(
+  distanceMeters: number,
+  nearDistanceMeters: number,
+  farDistanceMeters: number,
+  transitionWidthMeters: number,
+): number {
+  const values = [distanceMeters, nearDistanceMeters, farDistanceMeters, transitionWidthMeters];
+  if (values.some((value) => !Number.isFinite(value))
+    || distanceMeters < 0 || distanceMeters > 1e9
+    || nearDistanceMeters < 0 || nearDistanceMeters > 1e6
+    || farDistanceMeters < 0 || farDistanceMeters > 1e6
+    || transitionWidthMeters < 0 || transitionWidthMeters > 1e5
+    || farDistanceMeters <= nearDistanceMeters) {
+    throw new Error('Invalid material distance LOD inputs');
+  }
+  if (distanceMeters >= farDistanceMeters) return 0;
+  if (transitionWidthMeters === 0) return 1;
+  const transitionStart = Math.max(nearDistanceMeters, farDistanceMeters - transitionWidthMeters);
+  if (distanceMeters <= transitionStart) return 1;
+  const t = (distanceMeters - transitionStart) / (farDistanceMeters - transitionStart);
+  const smooth = t * t * (3 - 2 * t);
+  return 1 - smooth;
+}
+
 /**
  * Returns linearly weighted PBR factors for layers in the same order as their weights.
  */

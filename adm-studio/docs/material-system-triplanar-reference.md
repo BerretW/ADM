@@ -28,23 +28,35 @@ axis normal `A` to the geometric normal `N` before blending. With
 `c >= 0`, so the denominator is nonzero. Position derivatives must use the
 same frame and scale.
 
-The isolated WebGPU Standard PBR builder uses these coordinates for base color,
-metallic, roughness, occlusion, emission, and normal textures. It supports
-linear RGB and BC5 normal maps, applies the normal scale, and uses a flat
-normal when a decoded sample has squared length at most `1e-12`. A weighted
-normal with squared length at most `1e-12` falls back to the geometric
-normal. A UV transform placed after the projection transforms each projected
-UV independently. For a sequence of UV transforms after projection, obtain
-the normal-map tangent by applying the inverse scale and rotation of each
-transform in reverse order to `(1, 0)`. Normalize the result between stages,
-then use its components to combine `T` and `B`. Use `cross(A, T)` for the
-corresponding bitangent. Offset and rotation support animation and reset.
+## WebGL preview
 
-The builder rejects flipped normal textures, a UV transform placed before
-the projection, and combinations with other coordinate or surface features.
-It is not connected to the viewport or arena, and this subset does not
-establish complete triplanar support.
+The WebGL preview applies triplanar projection to the base-color texture of
+Standard PBR materials. It supports object-space and world-space projection,
+the feature's `scale` and `blend_power`, and the base-color texture's sampler
+and UV transform. Other material maps remain UV-mapped. The preview does not
+triplanar-sample normal maps, Layered Surface materials, or other material
+families. The material-system capability report marks this implementation as
+`PREVIEW_APPROXIMATION`; it does not indicate complete triplanar support.
+
+## WebGPU builder
+
+The isolated WebGPU Standard PBR builder uses these coordinates for base
+color, metallic, roughness, occlusion, emission, and normal textures. It
+supports linear RGB and BC5 normal maps, applies the normal scale, and uses a
+flat normal when a decoded sample has squared length at most `1e-12`. A
+weighted normal with squared length at most `1e-12` falls back to the
+geometric normal. A UV transform placed after the projection transforms each
+projected UV independently. For a sequence of UV transforms after projection,
+obtain the normal-map tangent by applying the inverse scale and rotation of
+each transform in reverse order to `(1, 0)`. Normalize the result between
+stages, then use its components to combine `T` and `B`. Use `cross(A, T)` for
+the corresponding bitangent. Offset and rotation support animation and reset.
+
+The WebGPU builder rejects flipped normal textures, a UV transform placed
+before the projection, and combinations with other coordinate or surface
+features. It is not connected to the viewport or arena, and this subset does
+not establish complete triplanar support.
 
 The Studio reference does not change `ADM_terrain_triplanar_v1` or establish
-compatibility with it. Parallax, layered materials, and the WebGL renderer are
-not implemented by this reference.
+compatibility with it. Parallax and layered materials are not implemented by
+either preview.

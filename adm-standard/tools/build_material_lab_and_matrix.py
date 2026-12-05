@@ -372,12 +372,12 @@ def build_compatibility_matrix() -> dict:
         "adm.feature.interactive_runtime_surface": "FULLY_IMPLEMENTED",
         "adm.feature.macro_color": "PREVIEW_APPROXIMATION",
         "adm.feature.macro_normal": "PREVIEW_APPROXIMATION",
-        "adm.feature.triplanar_projection": "REFERENCE_ONLY",
-        "adm.feature.anti_tiling": "REFERENCE_ONLY",
-        "adm.feature.stochastic_sampling": "REFERENCE_ONLY",
+        "adm.feature.triplanar_projection": "PREVIEW_APPROXIMATION",
+        "adm.feature.anti_tiling": "PREVIEW_APPROXIMATION",
+        "adm.feature.stochastic_sampling": "PREVIEW_APPROXIMATION",
         "adm.feature.parallax_self_shadow": "REFERENCE_ONLY",
         "adm.feature.material_displacement": "REFERENCE_ONLY",
-        "adm.feature.material_distance_lod": "REFERENCE_ONLY",
+        "adm.feature.material_distance_lod": "PREVIEW_APPROXIMATION",
         "adm.feature.edge_wear": "PREVIEW_APPROXIMATION",
         "adm.feature.surface_overlay": "PREVIEW_APPROXIMATION",
         "adm.feature.tint_palette": "PREVIEW_APPROXIMATION",
@@ -401,6 +401,9 @@ def build_compatibility_matrix() -> dict:
             "adm.feature.fiber_direction",
             "adm.feature.uv_transform",
             "adm.feature.triplanar_projection",
+            "adm.feature.anti_tiling",
+            "adm.feature.stochastic_sampling",
+            "adm.feature.material_distance_lod",
         )
     }
 

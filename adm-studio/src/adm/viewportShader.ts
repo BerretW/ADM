@@ -1973,6 +1973,18 @@ vec3 admGetLayerEmissive(int idx) {
 }`
     );
 
+    const layeredDetailStartMarker = '/* ADM_LAYERED_DETAIL_HOOK_START */';
+    const layeredDetailEndMarker = '/* ADM_LAYERED_DETAIL_HOOK_END */';
+    const layeredDetailStart = shader.fragmentShader.indexOf(layeredDetailStartMarker);
+    const layeredDetailEnd = shader.fragmentShader.indexOf(layeredDetailEndMarker, layeredDetailStart);
+    const layeredDetailGlsl = layeredDetailStart >= 0 && layeredDetailEnd >= 0
+      ? shader.fragmentShader.slice(layeredDetailStart + layeredDetailStartMarker.length, layeredDetailEnd)
+      : '';
+    if (layeredDetailStart >= 0 && layeredDetailEnd >= 0) {
+      shader.fragmentShader = shader.fragmentShader.slice(0, layeredDetailStart)
+        + shader.fragmentShader.slice(layeredDetailEnd + layeredDetailEndMarker.length);
+    }
+
     shader.fragmentShader = shader.fragmentShader.replace(
       '#include <lights_physical_fragment>',
       `// --- ADM 1.0 Normative Per-Pixel Shader & Vertex Mask Evaluation ---
@@ -2865,6 +2877,7 @@ vec3 admGetLayerEmissive(int idx) {
           }
         }
       }
+      ${layeredDetailGlsl}
       #include <lights_physical_fragment>
       if (uShaderKind == 15) {
         float admScalesF0Value = mix(0.04, 0.08, clamp(uProfileParams0.y, 0.0, 1.0));

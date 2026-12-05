@@ -17,8 +17,14 @@ import {
 } from '../materialSystemAnimation';
 import { createAdmMaterialShaderUniforms, updateAdmMaterialShaderUniforms } from '../viewportShader';
 import { applyAdmPbrMaterialSystemAnimation, buildAdmPbrMaterial, layeredExtendedUvSets } from '../pbrMaterial';
+import { getBuiltInSamples } from '../fixtures';
 import type { DecodedTextureInfo } from '../textures';
-import type { AdmMaterial, AdmMaterialSystemExt, AdmModelDocument } from '../types';
+import type {
+  AdmMaterial,
+  AdmMaterialSystemExt,
+  AdmMaterialSystemParameter,
+  AdmModelDocument,
+} from '../types';
 
 interface TestPayload {
   version: string;
@@ -169,9 +175,9 @@ describe('ADM material-system validation', () => {
   it('rejects unrendered required features and reports optional fallback and repeated instances', () => {
     const system: AdmMaterialSystemExt = {
       version: '1.0.0',
-      family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+      family: { id: 'adm.family.layered_surface', version: '1.0.0', parameters: {} },
       features: [
-        { id: 'adm.feature.anti_tiling', version: '1.0.0', instanceId: 'anti', required: false },
+        { id: 'adm.feature.stochastic_sampling', version: '1.0.0', instanceId: 'stochastic', required: false },
         { id: 'adm.feature.clearcoat', version: '1.0.0', instanceId: 'first', required: false },
         { id: 'adm.feature.clearcoat', version: '1.0.0', instanceId: 'second', required: true },
       ],
@@ -185,12 +191,12 @@ describe('ADM material-system validation', () => {
     assert.equal(result.required.length, 1);
     assert.match(result.required[0], /clearcoat@1\.0\.0\/second/);
     assert.equal(result.optional.length, 1);
-    assert.match(result.optional[0], /MATERIAL_ANTI_TILING_OMITTED/);
+    assert.match(result.optional[0], /MATERIAL_STOCHASTIC_SAMPLING_OMITTED/);
 
     system.features[0].required = true;
     system.features[2].required = false;
     result = materialSystemPreviewSupport(doc);
-    assert.match(result.required[0], /anti_tiling@1\.0\.0\/anti/);
+    assert.match(result.required[0], /stochastic_sampling@1\.0\.0\/stochastic/);
     assert.match(result.optional[0], /clearcoat@1\.0\.0\/second/);
 
     system.features = [
@@ -244,6 +250,7 @@ describe('ADM material-system validation', () => {
     assert.match(materialSystemPreviewSupport(doc).required[0], /exactly one TINT binding/);
 
     system.vertexBindings = [];
+    system.family.id = 'adm.family.standard_pbr';
     system.features = [{
       id: 'adm.feature.parallax_mapping', version: '1.0.0', instanceId: 'parallax', required: true,
     }];
@@ -859,6 +866,229 @@ describe('ADM material-system validation', () => {
     assert.equal(unsupportedReport.overallStatus, 'UNSUPPORTED_CAPABILITY');
   });
 
+  it('reports the detail-map-only distance LOD preview and rejects a missing detail feature', () => {
+    const family = { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} };
+    const report = evaluateMaterialSystemCapabilities({
+      family,
+      features: [
+        { id: 'adm.feature.detail_maps', version: '1.0.0', instanceId: 'detail', parameters: {} },
+        { id: 'adm.feature.material_distance_lod', version: '1.0.0', instanceId: 'distance', parameters: {} },
+      ],
+      vertexBindings: [],
+    });
+    const distanceEntry = report.entries.find((entry) => entry.instanceId === 'distance');
+    assert.equal(distanceEntry?.status, 'PREVIEW_APPROXIMATION');
+    assert.match(distanceEntry?.reason ?? '', /fades detail maps by camera distance/);
+
+    const doc: AdmModelDocument = {
+      asset: {}, scene: 0, scenes: [], nodes: [], meshes: [], accessors: [], bufferViews: [],
+      materials: [{ extensions: { ADM_material_system_v1: {
+        version: '1.0.0',
+        family,
+        features: [{
+          id: 'adm.feature.material_distance_lod', version: '1.0.0', instanceId: 'distance',
+          required: true, parameters: {},
+        }],
+        vertexBindings: [],
+      } } }],
+    };
+    assert.match(materialSystemPreviewSupport(doc).required[0], /add a detail_maps feature/);
+  });
+
+  it('limits the WebGL triplanar preview to Standard PBR base-color textures', () => {
+    const standard = evaluateMaterialSystemCapabilities({
+      family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+      features: [{
+        id: 'adm.feature.triplanar_projection', version: '1.0.0', instanceId: 'projection',
+        required: false, parameters: {},
+      }],
+      vertexBindings: [],
+    });
+    const standardEntry = standard.entries.find((entry) => entry.instanceId === 'projection');
+    assert.equal(standardEntry?.status, 'PREVIEW_APPROXIMATION');
+    assert.match(standardEntry?.reason ?? '', /base-color textures; other material maps remain UV-mapped/);
+
+    const unsupported = evaluateMaterialSystemCapabilities({
+      family: { id: 'adm.family.layered_surface', version: '1.0.0', parameters: {} },
+      features: [{
+        id: 'adm.feature.triplanar_projection', version: '1.0.0', instanceId: 'projection',
+        required: true, parameters: {},
+      }],
+      vertexBindings: [],
+    });
+    const unsupportedEntry = unsupported.entries.find((entry) => entry.instanceId === 'projection');
+    assert.equal(unsupportedEntry?.status, 'UNSUPPORTED_CAPABILITY');
+    assert.match(unsupportedEntry?.reason ?? '', /only projects Standard PBR base-color textures/);
+  });
+
+  it('limits WebGL anti-tiling to Standard PBR base color without triplanar projection', () => {
+    const makeReport = (
+      familyId: string,
+      features: AdmMaterialSystemExt['features'],
+    ) => evaluateMaterialSystemCapabilities({
+      family: { id: familyId, version: '1.0.0', parameters: {} },
+      features,
+      vertexBindings: [],
+    });
+    const supported = makeReport('adm.family.standard_pbr', [{
+      id: 'adm.feature.anti_tiling', version: '1.0.0', instanceId: 'anti',
+      required: false, parameters: {},
+    }]);
+    const supportedEntry = supported.entries.find((entry) => entry.instanceId === 'anti');
+    assert.equal(supportedEntry?.status, 'PREVIEW_APPROXIMATION');
+    assert.match(supportedEntry?.reason ?? '', /base-color textures only/);
+
+    const unsupported = makeReport('adm.family.layered_surface', [{
+      id: 'adm.feature.anti_tiling', version: '1.0.0', instanceId: 'anti',
+      required: true, parameters: {},
+    }]);
+    const unsupportedEntry = unsupported.entries.find((entry) => entry.instanceId === 'anti');
+    assert.equal(unsupportedEntry?.status, 'UNSUPPORTED_CAPABILITY');
+    assert.match(unsupportedEntry?.reason ?? '', /only samples Standard PBR base-color/);
+
+    const combined = makeReport('adm.family.standard_pbr', [
+      { id: 'adm.feature.anti_tiling', version: '1.0.0', instanceId: 'anti', required: true },
+      { id: 'adm.feature.triplanar_projection', version: '1.0.0', instanceId: 'tri', required: false },
+    ]);
+    assert.equal(combined.entries.find((entry) => entry.instanceId === 'anti')?.status, 'UNSUPPORTED_CAPABILITY');
+  });
+
+  it('limits WebGL stochastic sampling to Standard PBR base color without coordinate conflicts', () => {
+    const makeReport = (
+      familyId: string,
+      features: AdmMaterialSystemExt['features'],
+    ) => evaluateMaterialSystemCapabilities({
+      family: { id: familyId, version: '1.0.0', parameters: {} },
+      features,
+      vertexBindings: [],
+    });
+    const supported = makeReport('adm.family.standard_pbr', [{
+      id: 'adm.feature.stochastic_sampling', version: '1.0.0', instanceId: 'stochastic',
+      required: false, parameters: {},
+    }]);
+    const supportedEntry = supported.entries.find((entry) => entry.instanceId === 'stochastic');
+    assert.equal(supportedEntry?.status, 'PREVIEW_APPROXIMATION');
+    assert.match(supportedEntry?.reason ?? '', /translated four-tap stochastic sampling/);
+
+    const unsupported = makeReport('adm.family.layered_surface', [{
+      id: 'adm.feature.stochastic_sampling', version: '1.0.0', instanceId: 'stochastic',
+      required: true, parameters: {},
+    }]);
+    const unsupportedEntry = unsupported.entries.find((entry) => entry.instanceId === 'stochastic');
+    assert.equal(unsupportedEntry?.status, 'UNSUPPORTED_CAPABILITY');
+    assert.match(unsupportedEntry?.reason ?? '', /only samples Standard PBR base-color/);
+
+    const combined = makeReport('adm.family.standard_pbr', [
+      { id: 'adm.feature.stochastic_sampling', version: '1.0.0', instanceId: 'stochastic', required: true },
+      { id: 'adm.feature.anti_tiling', version: '1.0.0', instanceId: 'anti', required: false },
+    ]);
+    assert.equal(combined.entries.find((entry) => entry.instanceId === 'stochastic')?.status,
+      'UNSUPPORTED_CAPABILITY');
+  });
+
+  it('validates stochastic-sampling parameter bounds and preserves the full unsigned seed', () => {
+    const doc: AdmModelDocument = {
+      asset: {}, scene: 0, scenes: [], nodes: [], meshes: [], accessors: [], bufferViews: [], textures: [],
+    };
+    const build = (parameters: Record<string, AdmMaterialSystemParameter>) => buildAdmPbrMaterial({
+      extensions: { ADM_material_system_v1: {
+        version: '1.0.0',
+        family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+        features: [{
+          id: 'adm.feature.stochastic_sampling', version: '1.0.0', instanceId: 'stochastic',
+          required: false, parameters,
+        }],
+        vertexBindings: [],
+      } },
+    }, doc, []);
+    const lower = build({
+      seed: 0, cell_size: 1e-6, offset_strength: 0, blend_sharpness: 1, variation_strength: 0,
+    });
+    const upper = build({
+      seed: 0xFFFFFFFF, cell_size: 1e6, offset_strength: 1, blend_sharpness: 8, variation_strength: 1,
+    });
+    try {
+      const uniforms = upper.material.userData.admMaterialSystemUniforms;
+      assert.deepEqual(uniforms.uAdmStochasticSeed.value.toArray(), [0xFFFF, 0xFFFF]);
+      assert.deepEqual(uniforms.uAdmStochasticParams.value.toArray(), [1e6, 1, 8, 1]);
+      assert.equal(uniforms.uAdmStochasticEnabled.value, 1);
+      assert.equal(lower.material.userData.admMaterialSystemUniforms.uAdmStochasticEnabled.value, 1);
+    } finally {
+      lower.material.dispose();
+      upper.material.dispose();
+    }
+
+    assert.throws(() => build({ seed: -1 }), /Invalid.*stochastic_sampling/);
+    assert.throws(() => build({ cell_size: 0 }), /Invalid.*stochastic_sampling/);
+    assert.throws(() => build({ offset_strength: 1.1 }), /Invalid.*stochastic_sampling/);
+    assert.throws(() => build({ blend_sharpness: 9 }), /Invalid.*stochastic_sampling/);
+    assert.throws(() => build({ variation_strength: -0.1 }), /Invalid.*stochastic_sampling/);
+  });
+
+  it('accepts anti-tiling parameter bounds and preserves the full unsigned seed', () => {
+    const doc: AdmModelDocument = {
+      asset: {}, scene: 0, scenes: [], nodes: [], meshes: [], accessors: [], bufferViews: [], textures: [],
+    };
+    const build = (parameters: Record<string, AdmMaterialSystemParameter>) => buildAdmPbrMaterial({
+      extensions: { ADM_material_system_v1: {
+        version: '1.0.0',
+        family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+        features: [{
+          id: 'adm.feature.anti_tiling', version: '1.0.0', instanceId: 'anti',
+          required: false, parameters,
+        }],
+        vertexBindings: [],
+      } },
+    }, doc, []);
+    const lower = build({ seed: 0, cell_size: 1e-6, strength: 0 });
+    const upper = build({ seed: 0xFFFFFFFF, cell_size: 1e6, strength: 1 });
+    try {
+      assert.deepEqual(lower.material.userData.admMaterialSystemUniforms.uAdmAntiTilingSeed.value.toArray(), [0, 0]);
+      assert.deepEqual(upper.material.userData.admMaterialSystemUniforms.uAdmAntiTilingSeed.value.toArray(),
+        [0xFFFF, 0xFFFF]);
+      assert.deepEqual(upper.material.userData.admMaterialSystemUniforms.uAdmAntiTilingParams.value.toArray(),
+        [1e6, 1, 1]);
+    } finally {
+      lower.material.dispose();
+      upper.material.dispose();
+    }
+
+    assert.throws(() => build({ seed: -1, cell_size: 1, strength: 1 }), /Invalid.*anti_tiling/);
+    assert.throws(() => build({ seed: 0, cell_size: 0, strength: 1 }), /Invalid.*anti_tiling/);
+    assert.throws(() => build({ seed: 0, cell_size: 1, strength: 1.1 }), /Invalid.*anti_tiling/);
+  });
+
+  it('accepts triplanar parameter limits and rejects values outside the supported range', () => {
+    const doc: AdmModelDocument = {
+      asset: {}, scene: 0, scenes: [], nodes: [], meshes: [], accessors: [], bufferViews: [], textures: [],
+    };
+    const build = (parameters: Record<string, AdmMaterialSystemParameter>) => buildAdmPbrMaterial({
+      extensions: { ADM_material_system_v1: {
+        version: '1.0.0',
+        family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+        features: [{
+          id: 'adm.feature.triplanar_projection', version: '1.0.0', instanceId: 'projection',
+          required: false, parameters,
+        }],
+        vertexBindings: [],
+      } },
+    }, doc, []);
+
+    const lower = build({ space: 'OBJECT', scale: 0.001, blend_power: 1 });
+    const upper = build({ space: 'WORLD', scale: 1000, blend_power: 16 });
+    try {
+      assert.equal(lower.material.userData.admMaterialSystemUniforms.uAdmTriplanarParams.value.y, 0.001);
+      assert.equal(upper.material.userData.admMaterialSystemUniforms.uAdmTriplanarParams.value.y, 1000);
+    } finally {
+      lower.material.dispose();
+      upper.material.dispose();
+    }
+
+    assert.throws(() => build({ space: 'LOCAL', scale: 1, blend_power: 4 }), /Invalid.*triplanar/);
+    assert.throws(() => build({ space: 'OBJECT', scale: 0, blend_power: 4 }), /Invalid.*triplanar/);
+    assert.throws(() => build({ space: 'OBJECT', scale: 1, blend_power: 17 }), /Invalid.*triplanar/);
+  });
+
   it('does not report omitted feature instances or unbound tint palettes as fully supported', () => {
     const family = { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} };
     const duplicate = evaluateMaterialSystemCapabilities({
@@ -900,6 +1130,13 @@ describe('ADM material-system validation', () => {
     const repoRoot = resolve(import.meta.dirname, '../../../../');
     const matrix = JSON.parse(
       readFileSync(resolve(repoRoot, 'adm-standard/materials/compatibility_matrix.json'), 'utf-8')
+    );
+    const waterSample = getBuiltInSamples().find((sample) => sample.id === 'material_system_water');
+    assert.equal(waterSample?.admFileName, 'lab_water.adm');
+    assert.deepEqual(
+      readFileSync(resolve(repoRoot, 'adm-studio/public/assets/adm/lab_water.adm')),
+      readFileSync(resolve(repoRoot, 'adm-standard/fixtures/materials/lab_water.adm')),
+      'Studio serves the same generated water scene that the material fixture suite validates',
     );
     assert.equal(matrix.families.length, 7);
     assert.equal(matrix.modules.length, 33);

@@ -520,12 +520,12 @@ const STUDIO_FEATURE_STATUS: Record<string, MaterialCapabilityStatus> = {
   'adm.feature.interactive_runtime_surface': 'FULLY_IMPLEMENTED',
   'adm.feature.macro_color': 'PREVIEW_APPROXIMATION',
   'adm.feature.macro_normal': 'PREVIEW_APPROXIMATION',
-  'adm.feature.triplanar_projection': 'REFERENCE_ONLY',
-  'adm.feature.anti_tiling': 'REFERENCE_ONLY',
-  'adm.feature.stochastic_sampling': 'REFERENCE_ONLY',
+  'adm.feature.triplanar_projection': 'PREVIEW_APPROXIMATION',
+  'adm.feature.anti_tiling': 'PREVIEW_APPROXIMATION',
+  'adm.feature.stochastic_sampling': 'PREVIEW_APPROXIMATION',
   'adm.feature.parallax_self_shadow': 'REFERENCE_ONLY',
   'adm.feature.material_displacement': 'REFERENCE_ONLY',
-  'adm.feature.material_distance_lod': 'REFERENCE_ONLY',
+  'adm.feature.material_distance_lod': 'PREVIEW_APPROXIMATION',
   'adm.feature.edge_wear': 'PREVIEW_APPROXIMATION',
   'adm.feature.surface_overlay': 'PREVIEW_APPROXIMATION',
   'adm.feature.tint_palette': 'PREVIEW_APPROXIMATION',
@@ -555,6 +555,9 @@ export function omitUnsupportedOptionalSurfaceFeatures(
   const features = payload.features.filter((feature) => {
     const duplicate = seen.has(feature.id);
     seen.add(feature.id);
+    if (feature.id === 'adm.feature.material_distance_lod' && feature.required === false
+      && (payload.family.id !== 'adm.family.standard_pbr'
+        || !payload.features.some((item) => item.id === 'adm.feature.detail_maps'))) return false;
     if (feature.required !== false || !OMITTABLE_MASKED_SURFACE_FEATURES.has(feature.id)) return true;
     if (duplicate && omittedFirstInstances.has(feature.id)) return false;
     if (!isObject(feature) || !unsupportedEffectMaskBinding(payload, feature)) return true;
@@ -574,6 +577,38 @@ function featurePreviewLimitation(
   if (feature.id === 'adm.feature.parallax_mapping'
     && (!isObject(payload.family) || payload.family.id !== 'adm.family.layered_surface')) {
     return 'parallax mapping is rendered only for the Layered Surface family';
+  }
+  if (feature.id === 'adm.feature.material_distance_lod'
+    && (!isObject(payload.family) || payload.family.id !== 'adm.family.standard_pbr')) {
+    return 'the Studio distance LOD preview currently supports Standard PBR only';
+  }
+  if (feature.id === 'adm.feature.material_distance_lod'
+    && (!Array.isArray(payload.features)
+      || !payload.features.some((item) => isObject(item) && item.id === 'adm.feature.detail_maps'))) {
+    return 'the Studio distance LOD preview only fades detail maps; add a detail_maps feature';
+  }
+  if (feature.id === 'adm.feature.triplanar_projection'
+    && (!isObject(payload.family) || payload.family.id !== 'adm.family.standard_pbr')) {
+    return 'the Studio triplanar preview only projects Standard PBR base-color textures';
+  }
+  if (feature.id === 'adm.feature.anti_tiling'
+    && (!isObject(payload.family) || payload.family.id !== 'adm.family.standard_pbr')) {
+    return 'the Studio anti-tiling preview only samples Standard PBR base-color textures';
+  }
+  if (feature.id === 'adm.feature.anti_tiling'
+    && Array.isArray(payload.features)
+    && payload.features.some((item) => isObject(item) && item.id === 'adm.feature.triplanar_projection')) {
+    return 'the Studio anti-tiling preview cannot be combined with triplanar projection';
+  }
+  if (feature.id === 'adm.feature.stochastic_sampling'
+    && (!isObject(payload.family) || payload.family.id !== 'adm.family.standard_pbr')) {
+    return 'the Studio stochastic-sampling preview only samples Standard PBR base-color textures';
+  }
+  if (feature.id === 'adm.feature.stochastic_sampling'
+    && Array.isArray(payload.features)
+    && payload.features.some((item) => isObject(item)
+      && (item.id === 'adm.feature.anti_tiling' || item.id === 'adm.feature.triplanar_projection'))) {
+    return 'the Studio stochastic-sampling preview cannot be combined with anti-tiling or triplanar projection';
   }
   if ((feature.id === 'adm.feature.fiber_direction' || feature.id === 'adm.feature.anisotropy')
     && isObject(feature.parameters) && isObject(feature.parameters.direction_texture)) {
@@ -705,6 +740,14 @@ export function evaluateMaterialSystemCapabilities(
       status,
       reason: limitation ?? (feat.id === 'adm.feature.detail_maps'
         ? 'Detail maps use the Studio WebGL reference; backend and resource coverage remain limited.'
+        : feat.id === 'adm.feature.material_distance_lod'
+          ? 'The Studio preview smoothly fades detail maps by camera distance; other feature-set and layered-weight crossfades are not implemented.'
+        : feat.id === 'adm.feature.triplanar_projection'
+          ? 'WebGL triplanar preview projects Standard PBR base-color textures; other material maps remain UV-mapped.'
+        : feat.id === 'adm.feature.anti_tiling'
+          ? 'WebGL uses deterministic four-tap anti-tiling for Standard PBR base-color textures only; other maps and families remain unchanged.'
+        : feat.id === 'adm.feature.stochastic_sampling'
+          ? 'WebGL uses deterministic translated four-tap stochastic sampling for Standard PBR base-color textures only; other maps and families remain unchanged.'
         : feat.id === 'adm.feature.uv_transform'
           ? 'UV transforms cover supported texture paths; arena animation does not support interactive surfaces.'
           : feat.id === 'adm.feature.parallax_mapping'

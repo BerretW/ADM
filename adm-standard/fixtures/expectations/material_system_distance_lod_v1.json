@@ -1,0 +1,15 @@
+{
+  "reference": "adm-studio-detail-distance-lod-reference-v1",
+  "parameters": {
+    "near_distance_m": 0.0,
+    "far_distance_m": 100.0,
+    "transition_width_m": 20.0
+  },
+  "vectors": [
+    { "name": "near range", "distanceMeters": 0.0, "detailQuality": 1.0 },
+    { "name": "transition start", "distanceMeters": 80.0, "detailQuality": 1.0 },
+    { "name": "transition midpoint", "distanceMeters": 90.0, "detailQuality": 0.5 },
+    { "name": "far boundary", "distanceMeters": 100.0, "detailQuality": 0.0 },
+    { "name": "beyond far boundary", "distanceMeters": 250.0, "detailQuality": 0.0 }
+  ]
+}

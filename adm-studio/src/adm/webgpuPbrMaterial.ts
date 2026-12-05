@@ -1,10 +1,15 @@
 import * as THREE from 'three/webgpu';
-import { cameraViewMatrix, cos, materialClearcoat, materialColor, materialMetalness, materialNormal, materialReference, materialRoughness, negateOnBackSide, normalLocal, normalMap, normalViewGeometry, normalWorldGeometry, positionLocal, positionWorld, reference, sin, texture, transformNormalToView, uniform, uv, vec2, vec3, vec4 } from 'three/tsl';
+import { attribute, cameraViewMatrix, cos, diffuseColor, float, materialClearcoat, materialColor, materialIOR, materialMetalness, materialNormal, materialReference, materialRoughness, materialSpecularColor, materialSpecularIntensity, metalness, min, mix, negateOnBackSide, normalLocal, normalMap, normalViewGeometry, normalWorldGeometry, positionLocal, positionWorld, pow2, reference, select, sin, specularColor, specularColorBlended, specularF90, texture, transformNormalToView, uniform, uv, vec2, vec3, vec4 } from 'three/tsl';
 import { isPhysicalMaterial, type AdmPbrTextureMaps } from './pbrMaterial';
-import type { AdmMaterial, AdmMaterialSystemFeature } from './types';
+import type { AdmMaterial, AdmMaterialSystemFeature, AdmVertexControlExt } from './types';
+import { OFFICIAL_SHADERS_MAP } from './shaders';
 import { decodeMaterialSystemAnimationValue, type MaterialSystemAnimationOverride } from './materialSystemAnimation';
+import type { AdmWebGpuAlphaState } from './webgpuRenderer';
 import {
-  createAdmCoreUv1NormalNode, createAdmDetailSurfaceNodes, createAdmDirectionNode, createAdmMacroNormalNode, createAdmMappedNormalNode, createAdmMaterialSystemColorNode,
+  createAdmAntiTilingNormalNode, createAdmCoreUv1NormalNode, createAdmDetailSurfaceNodes,
+  createAdmDirectionNode, createAdmDistanceLodQualityNode, createAdmMacroNormalNode,
+  createAdmMappedNormalNode, createAdmMaterialSystemColorNode, createAdmTangentNormalNode,
+  createAdmAntiTilingSampleNode, createAdmStochasticNormalNode, createAdmStochasticSampleNode,
   createAdmSurfaceEffectNodes, createAdmTriplanarCoordinates, createAdmTriplanarNormal,
 } from './webgpuMaterialNodes';
 
@@ -15,10 +20,68 @@ export const ADM_WEBGPU_SUPPORTED_FEATURES = [
   'adm.feature.emission',
   'adm.feature.clearcoat', 'adm.feature.sheen', 'adm.feature.alpha_modes', 'adm.feature.anisotropy',
   'adm.feature.fiber_direction',
-  'adm.feature.uv_transform', 'adm.feature.triplanar_projection',
+  'adm.feature.uv_transform', 'adm.feature.triplanar_projection', 'adm.feature.anti_tiling',
+  'adm.feature.stochastic_sampling',
+  'adm.feature.material_distance_lod',
 ] as const;
 
 const supportedFeatures = new Set<string>(ADM_WEBGPU_SUPPORTED_FEATURES);
+
+type AdmVertexControlNodes = {
+  color: THREE.Node<'vec4'>;
+  normalMultiplier: THREE.Node<'float'>;
+  reflectionMultiplier: THREE.Node<'float'>;
+  wetnessOffset: THREE.Node<'float'>;
+  tintOffset: THREE.Node<'float'>;
+};
+
+export type AdmVertexControlAnimationValues = Partial<Record<
+  'tintOffset' | 'normalMultiplier' | 'reflectionMultiplier' | 'wetnessOffset',
+  number
+>>;
+
+export function createAdmVertexControlF0Node(
+  baseF0: THREE.Node<'vec3'>,
+  baseColor: THREE.Node<'vec3'>,
+  metalnessFactor: THREE.Node<'float'>,
+  color0: THREE.Node<'vec4'>,
+  reflectionMultiplier: THREE.Node<'float'>,
+  wetnessOffset: THREE.Node<'float'>,
+): THREE.Node<'vec3'> {
+  const reflectivity = color0.b.mul(reflectionMultiplier).clamp(0, 1);
+  const wetness = color0.a.add(wetnessOffset).clamp(0, 1);
+  const baseF0WithMetalness = mix(baseF0, baseColor, metalnessFactor).mul(reflectivity);
+  return mix(
+    baseF0WithMetalness,
+    baseF0WithMetalness.mul(0.96028294).add(0.020059312),
+    wetness,
+  );
+}
+
+class AdmVertexControlNodeMaterial extends THREE.MeshPhysicalNodeMaterial {
+  readonly vertexControls: AdmVertexControlNodes;
+
+  constructor(parameters: THREE.MeshPhysicalNodeMaterialParameters, vertexControls: AdmVertexControlNodes) {
+    super(parameters);
+    this.vertexControls = vertexControls;
+  }
+
+  override setupSpecular(): void {
+    const wetness = this.vertexControls.color.a.add(this.vertexControls.wetnessOffset).clamp(0, 1);
+    const baseF0 = min(
+      pow2(materialIOR.sub(1).div(materialIOR.add(1))).mul(materialSpecularColor),
+      vec3(1),
+    ).mul(materialSpecularIntensity);
+
+    specularColor.assign(baseF0);
+    specularColorBlended.assign(createAdmVertexControlF0Node(
+      baseF0, diffuseColor.rgb, metalness, this.vertexControls.color,
+      this.vertexControls.reflectionMultiplier, this.vertexControls.wetnessOffset,
+    ));
+    specularF90.assign(mix(materialSpecularIntensity, float(1), metalness));
+    diffuseColor.assign(vec4(diffuseColor.rgb.mul(float(1).sub(wetness.mul(0.15))), diffuseColor.a));
+  }
+}
 
 function numberParameter(feature: AdmMaterialSystemFeature, key: string, fallback: number): number {
   const value = feature.parameters?.[key];
@@ -77,22 +140,41 @@ function effectTexture(
   return { map: resolved, uvSet };
 }
 
+function imageDimensions(textureMap: THREE.Texture): [number, number] {
+  const image = textureMap.image as {
+    width?: number; height?: number; naturalWidth?: number; naturalHeight?: number;
+  } | undefined;
+  return [image?.width ?? image?.naturalWidth ?? 0, image?.height ?? image?.naturalHeight ?? 0];
+}
+
 export function createAdmWebGpuPbrMaterial(
   adm: AdmMaterial, source: THREE.MeshStandardMaterial, maps: AdmPbrTextureMaps,
 ) {
-  // v2.1 uses runtime-controlled wear and dirt effects; this builder renders its base PBR
-  // only. Callers must reject v2.1 materials whenever either runtime intensity is nonzero.
+  const isCoreV21 = adm.shader?.id === 'adm.pbr.metallic_roughness' && adm.shader.version === '2.1.0';
   if (adm.shader && (adm.shader.id !== 'adm.pbr.metallic_roughness'
     || !['1.0.0', '2.1.0'].includes(adm.shader.version))) {
     throw new Error('WebGPU preview does not support this shader profile');
   }
-  if (adm.shaderParameters && Object.keys(adm.shaderParameters).length > 0) {
+  const supportedLegacyParameters = new Set([
+    'color1_r_strength', 'color1_r_color', 'color1_r_metallic', 'color1_r_roughness',
+    'color1_r_texture', 'color1_r_normal', 'color1_r_metallic_texture',
+    'color1_r_metallic_channel', 'color1_r_metallic_invert',
+    'color1_r_roughness_texture', 'color1_r_roughness_channel', 'color1_r_roughness_invert',
+  ]);
+  if (adm.shaderParameters && Object.keys(adm.shaderParameters).some((key) =>
+    !isCoreV21 || !supportedLegacyParameters.has(key))) {
     throw new Error('WebGPU preview does not support legacy shader parameters');
   }
   for (const key of Object.keys(adm.extensions ?? {})) {
-    if (key !== 'ADM_material_system_v1' && key !== 'ADM_terrain_surface_v1') {
+    if (key !== 'ADM_material_system_v1' && key !== 'ADM_terrain_surface_v1'
+      && key !== 'ADM_vertex_control_v1') {
       throw new Error(`WebGPU preview does not support material extension ${key}`);
     }
+  }
+  const vertexControl = adm.extensions?.ADM_vertex_control_v1;
+  const tintMode = vertexControl?.tintMode ?? 'MULTIPLY';
+  if (tintMode !== 'MULTIPLY' && tintMode !== 'REPLACE') {
+    throw new Error('Invalid ADM_vertex_control_v1.tintMode');
   }
   const system = adm.extensions?.ADM_material_system_v1;
   if (system && (system.version !== '1.0.0' || system.family.id !== 'adm.family.standard_pbr'
@@ -103,7 +185,8 @@ export function createAdmWebGpuPbrMaterial(
     throw new Error('WebGPU preview supports front-sided or double-sided surfaces only');
   }
   for (const map of [source.map, source.roughnessMap, source.metalnessMap, source.normalMap,
-    source.aoMap, source.emissiveMap]) {
+    source.aoMap, source.emissiveMap, maps.color1RAlbedoMap, maps.color1RNormalMap,
+    maps.color1RRoughnessMap, maps.color1RMetallicMap]) {
     if (map && (!Number.isInteger(map.channel) || map.channel < 0 || map.channel > 1)) {
       throw new Error('WebGPU preview supports core texture UV sets 0 and 1 only');
     }
@@ -123,6 +206,21 @@ export function createAdmWebGpuPbrMaterial(
     instanceIds.add(feature.instanceId);
   }
   const detail = features.get('adm.feature.detail_maps');
+  const distanceLod = features.get('adm.feature.material_distance_lod');
+  if (distanceLod && !detail && distanceLod.required !== false) {
+    throw new Error('WebGPU material distance LOD requires a detail_maps feature');
+  }
+  const activeDistanceLod = detail ? distanceLod : undefined;
+  const distanceLodNear = activeDistanceLod ? numberParameter(activeDistanceLod, 'near_distance_m', 0) : 0;
+  const distanceLodFar = activeDistanceLod ? numberParameter(activeDistanceLod, 'far_distance_m', 100) : 100;
+  const distanceLodTransition = activeDistanceLod
+    ? numberParameter(activeDistanceLod, 'transition_width_m', 0) : 0;
+  if (activeDistanceLod && (distanceLodNear < 0 || distanceLodNear > 1e6
+    || distanceLodFar < 0 || distanceLodFar > 1e6
+    || distanceLodTransition < 0 || distanceLodTransition > 1e5
+    || distanceLodFar <= distanceLodNear)) {
+    throw new Error('Invalid WebGPU material distance LOD parameters');
+  }
   const macroColor = features.get('adm.feature.macro_color');
   const macroNormal = features.get('adm.feature.macro_normal');
   const tint = features.get('adm.feature.tint_palette');
@@ -138,6 +236,8 @@ export function createAdmWebGpuPbrMaterial(
   const fiberDirection = features.get('adm.feature.fiber_direction');
   const uvFeature = features.get('adm.feature.uv_transform');
   const triplanar = features.get('adm.feature.triplanar_projection');
+  const antiTiling = features.get('adm.feature.anti_tiling');
+  const stochastic = features.get('adm.feature.stochastic_sampling');
   const triplanarSpace = triplanar?.parameters?.space ?? 'OBJECT';
   const triplanarScale = triplanar ? numberParameter(triplanar, 'scale', 1) : 1;
   const triplanarPower = triplanar ? numberParameter(triplanar, 'blend_power', 4) : 4;
@@ -152,12 +252,69 @@ export function createAdmWebGpuPbrMaterial(
     || [...features.keys()].some((id) => ![
       'adm.feature.triplanar_projection', 'adm.feature.alpha_modes', 'adm.feature.emission',
       'adm.feature.clearcoat', 'adm.feature.sheen', 'adm.feature.anisotropy', 'adm.feature.fiber_direction',
-      'adm.feature.uv_transform',
+      'adm.feature.uv_transform', 'adm.feature.anti_tiling',
     ].includes(id))
     || (uvFeature && [...features.keys()].indexOf(uvFeature.id) < [...features.keys()].indexOf(triplanar.id))
     || anisotropy?.parameters?.direction_texture || fiberDirection?.parameters?.direction_texture)) {
     throw new Error('WebGPU triplanar prototype does not support this material combination');
   }
+  if (antiTiling && (triplanar || stochastic)) {
+    throw new Error('WebGPU anti-tiling cannot be combined with triplanar projection or stochastic sampling');
+  }
+  if (stochastic && triplanar) {
+    throw new Error('WebGPU stochastic sampling cannot be combined with triplanar projection');
+  }
+  const hasFeatureTexture = (
+    feature: AdmMaterialSystemFeature | undefined, key: string, map: THREE.Texture | null | undefined,
+  ) => {
+    const reference = feature?.parameters?.[key];
+    return reference !== undefined && reference !== null && !!map;
+  };
+  const hasSupportedTextureMap = [
+    source.map, source.roughnessMap, source.metalnessMap, source.aoMap,
+    source.emissiveMap, source.normalMap,
+  ].some(Boolean)
+    || hasFeatureTexture(detail, 'albedo_texture', maps.detailAlbedoMap)
+    || hasFeatureTexture(detail, 'roughness_texture', maps.detailRoughnessMap)
+    || hasFeatureTexture(detail, 'normal_texture', maps.detailNormalMap)
+    || hasFeatureTexture(macroColor, 'texture', maps.macroColorMap)
+    || hasFeatureTexture(macroNormal, 'texture', maps.macroNormalMap)
+    || hasFeatureTexture(dirt, 'mask_texture', maps.dirtMaskMap)
+    || hasFeatureTexture(weathering, 'mask_texture', maps.weatheringMaskMap)
+    || hasFeatureTexture(overlay, 'color_texture', maps.overlayColorMap)
+    || hasFeatureTexture(overlay, 'mask_texture', maps.overlayMaskMap)
+    || hasFeatureTexture(edgeWear, 'mask_texture', maps.edgeWearMaskMap);
+  const antiTilingOptions = antiTiling ? (() => {
+    const seed = antiTiling.parameters?.seed ?? 0;
+    const cellSize = numberParameter(antiTiling, 'cell_size', 1);
+    const strength = numberParameter(antiTiling, 'strength', 1);
+    if (typeof seed !== 'number' || !Number.isInteger(seed) || seed < 0 || seed > 0xFFFFFFFF
+      || cellSize < 1e-6 || cellSize > 1e6 || strength < 0 || strength > 1) {
+      throw new Error('Invalid WebGPU anti-tiling parameters');
+    }
+    if (!hasSupportedTextureMap && antiTiling.required !== false) {
+      throw new Error('WebGPU anti-tiling requires a supported texture map');
+    }
+    return { seed, cellSize, strength };
+  })() : undefined;
+  const stochasticOptions = stochastic ? (() => {
+    const seed = stochastic.parameters?.seed ?? 0;
+    const cellSize = numberParameter(stochastic, 'cell_size', 1);
+    const offsetStrength = numberParameter(stochastic, 'offset_strength', 0.65);
+    const blendSharpness = numberParameter(stochastic, 'blend_sharpness', 2);
+    const variationStrength = numberParameter(stochastic, 'variation_strength', 1);
+    if (typeof seed !== 'number' || !Number.isInteger(seed) || seed < 0 || seed > 0xFFFFFFFF
+      || cellSize < 1e-6 || cellSize > 1e6
+      || offsetStrength < 0 || offsetStrength > 1
+      || blendSharpness < 1 || blendSharpness > 8
+      || variationStrength < 0 || variationStrength > 1) {
+      throw new Error('Invalid WebGPU stochastic-sampling parameters');
+    }
+    if (!hasSupportedTextureMap && stochastic.required !== false) {
+      throw new Error('WebGPU stochastic sampling requires a supported texture map');
+    }
+    return { seed, cellSize, offsetStrength, blendSharpness, variationStrength };
+  })() : undefined;
   const uvStates = uvFeatures.map((feature) => {
     const scale = vec2Parameter(feature, 'scale', [1, 1], 0.001, 1000);
     const offset = vec2Parameter(feature, 'offset', [0, 0], -1000000, 1000000);
@@ -204,18 +361,29 @@ export function createAdmWebGpuPbrMaterial(
   if (alphaMode !== 'OPAQUE' && alphaMode !== 'MASK' && alphaMode !== 'BLEND') {
     throw new Error('Invalid WebGPU alpha mode');
   }
+  const alphaCutoff = alphaFeature
+    ? numberParameter(alphaFeature, 'cutoff', 0.5) : adm.alphaCutoff ?? 0.5;
+  if (!Number.isFinite(alphaCutoff) || alphaCutoff < 0 || alphaCutoff > 1) {
+    throw new Error('Invalid WebGPU alpha cutoff');
+  }
+  const alphaState: AdmWebGpuAlphaState = { mode: alphaMode, cutoff: alphaCutoff };
+  const alphaOpacity = alphaMode === 'OPAQUE' ? 1 : (adm.baseColorFactor?.[3] ?? source.opacity);
   const physicalSource = (clearcoat || sheen || anisotropy || fiberDirection) && isPhysicalMaterial(source) ? source : undefined;
   if ((clearcoat || sheen || anisotropy || fiberDirection) && !physicalSource) {
     throw new Error('WebGPU physical features require a physical source material');
   }
+  const clearcoatNormalTexture = clearcoat
+    ? requireMap(clearcoat, 'normal_texture', maps.clearcoatNormalMap) : undefined;
   if (clearcoat) {
-    const normalMap = requireMap(clearcoat, 'normal_texture', maps.clearcoatNormalMap);
-    if (normalMap && normalMap !== physicalSource?.clearcoatNormalMap) {
+    if (clearcoatNormalTexture && clearcoatNormalTexture !== physicalSource?.clearcoatNormalMap) {
       throw new Error('WebGPU clearcoat normal texture does not match the source material');
     }
-    if (normalMap && (normalMap.channel !== 0
-      || normalMap.userData.admIsBc5 === true)) {
-      throw new Error('WebGPU clearcoat normal texture supports UV set 0 and non-BC5 encoding only');
+    if (clearcoatNormalTexture && (!Number.isInteger(clearcoatNormalTexture.channel)
+      || clearcoatNormalTexture.channel < 0 || clearcoatNormalTexture.channel > 1)) {
+      throw new Error('WebGPU clearcoat normal texture supports UV sets 0 and 1 only');
+    }
+    if (clearcoatNormalTexture && clearcoatNormalTexture.colorSpace !== THREE.NoColorSpace) {
+      throw new Error('WebGPU clearcoat normal texture must use the linear color space');
     }
   }
   const bindings = system?.vertexBindings ?? [];
@@ -255,24 +423,51 @@ export function createAdmWebGpuPbrMaterial(
     aoMap: source.aoMap,
     aoMapIntensity: source.aoMapIntensity,
     emissiveMap: source.emissiveMap,
-    opacity: source.opacity,
-    transparent: source.transparent,
-    alphaTest: source.alphaTest,
-    depthWrite: source.depthWrite,
+    opacity: alphaOpacity,
+    transparent: alphaMode === 'BLEND',
+    alphaTest: alphaMode === 'MASK' ? alphaCutoff : 0,
+    depthWrite: alphaMode !== 'BLEND',
     side: source.side,
     vertexColors: source.vertexColors,
   };
-  const physical = physicalSource ? new THREE.MeshPhysicalNodeMaterial({
+  const vertexParameters = vertexControl?.parameters ?? {};
+  const vertexNumber = (name: keyof NonNullable<AdmVertexControlExt['parameters']>, fallback: number, min: number, max: number) => {
+    const value = vertexParameters[name] ?? fallback;
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) {
+      throw new Error(`Invalid ADM_vertex_control_v1.parameters.${name}`);
+    }
+    return value;
+  };
+  const vertexControlParameters = vertexControl ? {
+    normalMultiplier: vertexNumber('normalMultiplier', 1, 0, 4),
+    reflectionMultiplier: vertexNumber('reflectionMultiplier', 1, 0, 4),
+    wetnessOffset: vertexNumber('wetnessOffset', 0, -1, 1),
+    tintOffset: vertexNumber('tintOffset', 0, -1024, 1024),
+  } : undefined;
+  const vertexControls = vertexControl ? {
+    color: select(attribute('aAdmMsMissingColors', 'vec4').x.greaterThan(0.5),
+      vec4(0, 1, 1, 0), attribute('aAdmColor0', 'vec4')).clamp(0, 1),
+    normalMultiplier: uniform(vertexControlParameters!.normalMultiplier),
+    reflectionMultiplier: uniform(vertexControlParameters!.reflectionMultiplier),
+    wetnessOffset: uniform(vertexControlParameters!.wetnessOffset),
+    tintOffset: uniform(vertexControlParameters!.tintOffset),
+  } : undefined;
+  const physical = (physicalSource || vertexControls) ? new AdmVertexControlNodeMaterial({
     ...parameters,
-    clearcoat: physicalSource.clearcoat,
-    clearcoatRoughness: physicalSource.clearcoatRoughness,
-    clearcoatNormalMap: physicalSource.clearcoatNormalMap,
-    clearcoatNormalScale: physicalSource.clearcoatNormalScale.clone(),
-    sheen: physicalSource.sheen,
-    sheenColor: physicalSource.sheenColor.clone(),
-    sheenRoughness: physicalSource.sheenRoughness,
-    anisotropy: physicalSource.anisotropy,
-    anisotropyRotation: physicalSource.anisotropyRotation,
+    ...(physicalSource ? {
+      clearcoat: physicalSource.clearcoat,
+      clearcoatRoughness: physicalSource.clearcoatRoughness,
+      clearcoatNormalMap: clearcoatNormalTexture ? null : physicalSource.clearcoatNormalMap,
+      clearcoatNormalScale: physicalSource.clearcoatNormalScale.clone(),
+      sheen: physicalSource.sheen,
+      sheenColor: physicalSource.sheenColor.clone(),
+      sheenRoughness: physicalSource.sheenRoughness,
+      anisotropy: physicalSource.anisotropy,
+      anisotropyRotation: physicalSource.anisotropyRotation,
+    } : {}),
+  }, vertexControls ?? {
+    color: vec4(0, 1, 1, 0), normalMultiplier: float(1),
+    reflectionMultiplier: float(1), wetnessOffset: float(0), tintOffset: float(0),
   }) : undefined;
   if (physical && clearcoat) physical.clearcoatNode = materialClearcoat;
   const material = physical ?? new THREE.MeshStandardNodeMaterial(parameters);
@@ -301,48 +496,202 @@ export function createAdmWebGpuPbrMaterial(
     }
     return texture(map, transformUv ? transformUv(uv(map.channel)) : uv(map.channel));
   };
-  const customCoreSampling = Boolean(transformUv || triplanarCoords);
+  const coreSampleCache = new Map<THREE.Texture, THREE.Node<'vec4'>>();
+  const sampleCoreMap = (map: THREE.Texture) => {
+    const cached = coreSampleCache.get(map);
+    if (cached) return cached;
+    const coordinates = transformUv ? transformUv(uv(map.channel)) : uv(map.channel);
+    const sampled = maps.texturesEnabled === false
+      ? coreSample(map)
+      : stochastic && stochasticOptions
+        ? createAdmStochasticSampleNode(map, coordinates, stochasticOptions)
+        : antiTiling && antiTilingOptions
+          ? createAdmAntiTilingSampleNode(map, coordinates, antiTilingOptions)
+          : coreSample(map);
+    coreSampleCache.set(map, sampled);
+    return sampled;
+  };
+  const customCoreSampling = Boolean(transformUv || triplanarCoords || antiTiling || stochastic);
   const baseColor = customCoreSampling
-    ? reference('color', 'color', material).rgb.mul(source.map ? coreSample(source.map).rgb : vec3(1))
+    ? reference('color', 'color', material).rgb.mul(source.map
+      ? sampleCoreMap(source.map).rgb : vec3(1))
     : materialColor.rgb;
   const base = vec4(baseColor,
-    alphaMode === 'OPAQUE' || !source.map ? 1 : customCoreSampling ? coreSample(source.map).a : texture(source.map).a);
+    alphaMode === 'OPAQUE' || !source.map ? 1 : customCoreSampling
+      ? sampleCoreMap(source.map).a : texture(source.map).a);
   const coreRoughness = customCoreSampling
-    ? reference('roughness', 'float', material).mul(source.roughnessMap ? coreSample(source.roughnessMap).g : 1)
+    ? reference('roughness', 'float', material).mul(source.roughnessMap ? sampleCoreMap(source.roughnessMap).g : 1)
     : materialRoughness;
   const coreMetalness = customCoreSampling
-    ? reference('metalness', 'float', material).mul(source.metalnessMap ? coreSample(source.metalnessMap).b : 1)
+    ? reference('metalness', 'float', material).mul(source.metalnessMap ? sampleCoreMap(source.metalnessMap).b : 1)
     : materialMetalness;
+  let composedRoughness = coreRoughness;
+  let composedMetalness = coreMetalness;
   const coreEmission = customCoreSampling && source.emissiveMap
     ? reference('emissive', 'color', material)
-      .mul(reference('emissiveIntensity', 'float', material)).mul(coreSample(source.emissiveMap).rgb)
+      .mul(reference('emissiveIntensity', 'float', material)).mul(sampleCoreMap(source.emissiveMap).rgb)
     : undefined;
   if (coreEmission) material.emissiveNode = coreEmission;
   const coreAo = customCoreSampling && source.aoMap
-    ? coreSample(source.aoMap).r.sub(1).mul(reference('aoMapIntensity', 'float', material)).add(1) : undefined;
+    ? sampleCoreMap(source.aoMap).r.sub(1).mul(reference('aoMapIntensity', 'float', material)).add(1) : undefined;
   if (coreAo) material.aoNode = coreAo;
   const geometricNormal = negateOnBackSide(normalViewGeometry);
+  let composedClearcoatNormal: THREE.Node<'vec3'> | undefined;
+  if (physical && clearcoatNormalTexture) {
+    const coordinates = attribute(clearcoatNormalTexture.channel === 0 ? 'aAdmUv0' : 'aAdmUv1', 'vec2');
+    composedClearcoatNormal = createAdmMappedNormalNode(
+      clearcoatNormalTexture, geometricNormal, reference('clearcoatNormalScale', 'vec2', material),
+      clearcoatNormalTexture.userData.admIsBc5 === true,
+      transformUv ? transformUv(coordinates) : coordinates,
+    );
+    physical.clearcoatNormalNode = composedClearcoatNormal;
+  }
   let color = base;
+  let legacyColor1Normal = false;
   const coreBc5 = source.normalMap?.userData.admIsBc5 === true;
   const coreUv1 = source.normalMap?.channel === 1;
+  const normalScale = reference('normalScale', 'vec2', material);
+  const controlNormalStrength = vertexControls
+    ? vertexControls.color.g.mul(vertexControls.normalMultiplier).clamp(0, 1)
+    : undefined;
+  const effectiveNormalScale = controlNormalStrength ? normalScale.mul(controlNormalStrength) : normalScale;
+  const coreNormalCoordinates = source.normalMap
+    ? transformUv ? transformUv(uv(source.normalMap.channel)) : uv(source.normalMap.channel)
+    : undefined;
+  const antiTilingNormal = antiTiling && source.normalMap && antiTilingOptions
+    && maps.texturesEnabled !== false && coreNormalCoordinates
+    ? createAdmAntiTilingNormalNode(
+      source.normalMap, coreNormalCoordinates, effectiveNormalScale, coreBc5, antiTilingOptions,
+    )
+    : undefined;
+  const stochasticNormal = stochastic && source.normalMap && stochasticOptions
+    && maps.texturesEnabled !== false && coreNormalCoordinates
+    ? createAdmStochasticNormalNode(
+      source.normalMap, coreNormalCoordinates, effectiveNormalScale, coreBc5, stochasticOptions,
+    )
+    : undefined;
   if (coreUv1 && source.normalMap?.flipY) {
     throw new Error('WebGPU preview does not support flipped UV1 core normal textures');
   }
   const coreNormal = coreBc5 && source.normalMap && !coreUv1
-    ? normalMap(texture(source.normalMap).rgb, materialReference('normalScale', 'vec2')) : undefined;
+    ? normalMap(texture(source.normalMap).rgb, effectiveNormalScale) : undefined;
   if (coreNormal) coreNormal.unpackNormalMode = THREE.NormalRGPacking;
   const triplanarNormal = triplanarCoords && source.normalMap
     ? createAdmTriplanarNormal(source.normalMap, triplanarCoords,
-      reference('normalScale', 'vec2', material), coreBc5) : undefined;
+      effectiveNormalScale, coreBc5) : undefined;
   let normal: THREE.Node<'vec3'> = triplanarNormal
     ? negateOnBackSide(triplanarSpace === 'WORLD'
       ? triplanarNormal.transformNormalByViewMatrix(cameraViewMatrix) : transformNormalToView(triplanarNormal))
+    : antiTilingNormal && coreNormalCoordinates
+    ? createAdmTangentNormalNode(geometricNormal, antiTilingNormal, coreNormalCoordinates)
+    : stochasticNormal && coreNormalCoordinates
+    ? createAdmTangentNormalNode(geometricNormal, stochasticNormal, coreNormalCoordinates)
     : transformUv && source.normalMap
-    ? createAdmMappedNormalNode(source.normalMap, geometricNormal, reference('normalScale', 'vec2', material),
+    ? createAdmMappedNormalNode(source.normalMap, geometricNormal, effectiveNormalScale,
       coreBc5, transformUv(uv(source.normalMap.channel)))
     : coreUv1 && source.normalMap
-    ? createAdmCoreUv1NormalNode(source.normalMap, geometricNormal, reference('normalScale', 'vec2', material), coreBc5)
+    ? createAdmCoreUv1NormalNode(source.normalMap, geometricNormal, effectiveNormalScale, coreBc5)
+    : vertexControls && source.normalMap
+    ? createAdmMappedNormalNode(source.normalMap, geometricNormal, effectiveNormalScale,
+      coreBc5, uv(source.normalMap.channel))
     : coreNormal ?? materialNormal;
+  if (isCoreV21) {
+    const profile = OFFICIAL_SHADERS_MAP.get('adm.pbr.metallic_roughness@2.1.0');
+    const legacyParam = (name: string): unknown => adm.shaderParameters?.[name]
+      ?? profile?.parameters.find((parameter) => parameter.name === name)?.default;
+    const legacyNumber = (name: string, fallback: number, min: number, max: number) => {
+      const value = legacyParam(name) ?? fallback;
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) {
+        throw new Error(`Invalid WebGPU legacy shader parameter ${name}`);
+      }
+      return value;
+    };
+    const legacyColor = legacyParam('color1_r_color') ?? [0.72, 0.72, 0.72];
+    if (!Array.isArray(legacyColor) || legacyColor.length !== 3
+      || legacyColor.some((value) => typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1)) {
+      throw new Error('Invalid WebGPU legacy shader parameter color1_r_color');
+    }
+    const albedo = maps.color1RAlbedoMap ?? undefined;
+    const normalMap = maps.color1RNormalMap ?? undefined;
+    const roughnessMap = maps.color1RRoughnessMap ?? undefined;
+    const metallicMap = maps.color1RMetallicMap ?? undefined;
+    const requireLegacyMap = (name: string, map: THREE.Texture | undefined) => {
+      const ref = legacyParam(name);
+      if (ref === undefined || ref === null) return undefined;
+      if (typeof ref !== 'object' || Array.isArray(ref) || !('index' in ref)
+        || !Number.isInteger(ref.index) || Number(ref.index) < 0) {
+        throw new Error(`Invalid WebGPU legacy texture reference ${name}`);
+      }
+      if (maps.texturesEnabled === false) return undefined;
+      if (!map) throw new Error(`Unavailable WebGPU legacy texture ${name}`);
+      return map;
+    };
+    const albedoMap = requireLegacyMap('color1_r_texture', albedo);
+    const tangentNormalMap = requireLegacyMap('color1_r_normal', normalMap);
+    const roughnessTexture = requireLegacyMap('color1_r_roughness_texture', roughnessMap);
+    const metallicTexture = requireLegacyMap('color1_r_metallic_texture', metallicMap);
+    if (albedoMap && albedoMap.colorSpace !== THREE.SRGBColorSpace) {
+      throw new Error('WebGPU legacy albedo texture must use the sRGB color space');
+    }
+    if ([tangentNormalMap, roughnessTexture, metallicTexture].some((map) =>
+      map && map.colorSpace !== THREE.NoColorSpace)) {
+      throw new Error('WebGPU legacy data textures must use a linear color space');
+    }
+    const missing = attribute('aAdmMsMissingColors', 'vec4');
+    const vertexColor1 = attribute('aAdmColor1', 'vec4');
+    const color1Red = select(missing.z.greaterThan(0.5), missing.w, vertexColor1.r).clamp(0, 1);
+    const mask = color1Red.mul(legacyNumber('color1_r_strength', 1, 0, 1)).clamp(0, 1);
+    const sampleChannel = (map: THREE.Texture, parameter: string) => {
+      const sample = coreSample(map);
+      const channel = legacyNumber(parameter, 0, 0, 3);
+      if (!Number.isInteger(channel)) throw new Error(`Invalid WebGPU legacy shader parameter ${parameter}`);
+      let value = channel === 0 ? sample.r : channel === 1 ? sample.g : channel === 2 ? sample.b : sample.a;
+      const invert = legacyParam(parameter.replace('_channel', '_invert'));
+      if (invert !== undefined && typeof invert !== 'boolean') {
+        throw new Error(`Invalid WebGPU legacy shader parameter ${parameter.replace('_channel', '_invert')}`);
+      }
+      if (invert === true) value = float(1).sub(value);
+      return value;
+    };
+    let surfaceColor: THREE.Node<'vec3'> = vec3(legacyColor[0], legacyColor[1], legacyColor[2]);
+    if (albedoMap) surfaceColor = surfaceColor.mul(coreSample(albedoMap).rgb);
+    const surfaceAlpha = albedoMap ? coreSample(albedoMap).a : color.a;
+    color = vec4(mix(color.rgb, surfaceColor, mask), mix(color.a, surfaceAlpha, mask));
+    const normalDetail = tangentNormalMap
+      ? createAdmMappedNormalNode(tangentNormalMap, geometricNormal, reference('normalScale', 'vec2', material),
+        tangentNormalMap.userData.admIsBc5 === true,
+        transformUv ? transformUv(uv(tangentNormalMap.channel)) : uv(tangentNormalMap.channel))
+      : undefined;
+    if (normalDetail) {
+      normal = mix(normal, normalDetail, mask).normalize();
+      legacyColor1Normal = true;
+    }
+    const roughnessFactor = legacyNumber('color1_r_roughness', 0.6, 0, 1);
+    const metallicFactor = legacyNumber('color1_r_metallic', 0, 0, 1);
+    const normalSample = tangentNormalMap ? coreSample(tangentNormalMap) : undefined;
+    const targetRoughness = roughnessTexture
+      ? sampleChannel(roughnessTexture, 'color1_r_roughness_channel').mul(roughnessFactor)
+      : normalSample ? normalSample.b.mul(roughnessFactor) : float(roughnessFactor);
+    const targetMetalness = metallicTexture
+      ? sampleChannel(metallicTexture, 'color1_r_metallic_channel').mul(metallicFactor)
+      : normalSample ? normalSample.a.mul(metallicFactor) : float(metallicFactor);
+    composedRoughness = mix(composedRoughness, targetRoughness, mask);
+    composedMetalness = mix(composedMetalness, targetMetalness, mask);
+  }
+  const sampleFeatureTexture = antiTilingOptions
+    ? (map: THREE.Texture, coordinates: THREE.Node<'vec2'>) =>
+      createAdmAntiTilingSampleNode(map, coordinates, antiTilingOptions)
+    : stochasticOptions
+    ? (map: THREE.Texture, coordinates: THREE.Node<'vec2'>) =>
+      createAdmStochasticSampleNode(map, coordinates, stochasticOptions)
+    : undefined;
+  const sampleFeatureNormal = antiTilingOptions
+    ? (map: THREE.Texture, coordinates: THREE.Node<'vec2'>, bc5: boolean) =>
+      createAdmAntiTilingNormalNode(map, coordinates, vec2(1), bc5, antiTilingOptions)
+    : stochasticOptions
+    ? (map: THREE.Texture, coordinates: THREE.Node<'vec2'>, bc5: boolean) =>
+      createAdmStochasticNormalNode(map, coordinates, vec2(1), bc5, stochasticOptions)
+    : undefined;
   let detailNodes: ReturnType<typeof createAdmDetailSurfaceNodes> | undefined;
   let detailRoughnessEnabled = false;
   let detailNormalEnabled = false;
@@ -356,10 +705,15 @@ export function createAdmWebGpuPbrMaterial(
     }
     detailNodes = createAdmDetailSurfaceNodes(color, coreRoughness, {
       scale: [scale[0], scale[1]], strength: numberParameter(detail, 'strength', 1),
+      quality: activeDistanceLod
+        ? createAdmDistanceLodQualityNode(distanceLodNear, distanceLodFar, distanceLodTransition)
+        : undefined,
       albedo: albedo ? { map: albedo, uvSet: albedo.channel } : undefined,
       roughness: roughness ? { map: roughness, uvSet: roughness.channel } : undefined,
       normal: normalMap ? { map: normalMap, uvSet: normalMap.channel, bc5: normalMap.userData.admIsBc5 === true } : undefined,
       baseNormal: normal, geometricNormal, transform: transformUv,
+      sampleTexture: sampleFeatureTexture,
+      sampleNormal: sampleFeatureNormal,
     });
     color = detailNodes.color;
     detailRoughnessEnabled = !!roughness;
@@ -368,6 +722,29 @@ export function createAdmWebGpuPbrMaterial(
   }
   const palette = tint && requireMap(tint, 'palette_texture', maps.tintPaletteMap);
   if (tint && !palette) throw new Error('WebGPU tint palette requires an available texture');
+  let vertexPalette: THREE.Texture | undefined;
+  let vertexPaletteSize = 0;
+  let vertexPaletteHeight = 0;
+  if (vertexControl?.tintPalette && maps.texturesEnabled !== false) {
+    const ref = vertexControl.tintPalette;
+    if (!Number.isInteger(ref.index) || ref.index < 0) {
+      throw new Error('Invalid ADM_vertex_control_v1.tintPalette texture reference');
+    }
+    vertexPalette = maps.vertexControlTintPaletteMap ?? undefined;
+    if (!vertexPalette) throw new Error('Unavailable ADM_vertex_control_v1.tintPalette texture');
+    if (vertexPalette.colorSpace !== THREE.SRGBColorSpace) {
+      throw new Error('ADM_vertex_control_v1.tintPalette must use the sRGB color space');
+    }
+    [vertexPaletteSize, vertexPaletteHeight] = imageDimensions(vertexPalette);
+    if (!Number.isInteger(vertexPaletteSize) || vertexPaletteSize < 1
+      || !Number.isInteger(vertexPaletteHeight) || vertexPaletteHeight < 1 || vertexPaletteHeight > 5) {
+      throw new Error('ADM_vertex_control_v1.tintPalette must be 1 to 5 texels high');
+    }
+    vertexPalette.magFilter = THREE.NearestFilter;
+    vertexPalette.minFilter = THREE.NearestFilter;
+    vertexPalette.wrapS = THREE.ClampToEdgeWrapping;
+    vertexPalette.wrapT = THREE.ClampToEdgeWrapping;
+  }
   const macro = macroColor && requireMap(macroColor, 'texture', maps.macroColorMap);
   const blend = macroColor?.parameters?.blend_mode ?? 'MULTIPLY';
   const projection = macroColor?.parameters?.projection ?? 'LOCAL_UV';
@@ -381,11 +758,12 @@ export function createAdmWebGpuPbrMaterial(
     macro: macroColor && macro ? {
       map: macro, projection, blend, uvSet: macro.channel,
       influence: numberParameter(macroColor, 'influence', 0.25), transform: transformUv,
+      sample: sampleFeatureTexture,
     } : undefined,
   });
   const surfaceNodes = dirt || weathering || overlay || edgeWear
     ? createAdmSurfaceEffectNodes(colorNodes.color, detailRoughnessEnabled && detailNodes
-      ? detailNodes.roughness : coreRoughness, coreMetalness, {
+      ? detailNodes.roughness : composedRoughness, composedMetalness, {
       dirt: dirt ? {
         tint: tintParameter(dirt, [0.18, 0.14, 0.1]), strength: numberParameter(dirt, 'strength', 0),
         mask: effectTexture(dirt, 'mask_texture', maps.dirtMaskMap),
@@ -408,6 +786,7 @@ export function createAdmWebGpuPbrMaterial(
         binding: effectBinding(edgeWear, 'strength'),
       } : undefined,
       transform: transformUv,
+      sampleTexture: sampleFeatureTexture,
     }) : undefined;
   const macroNormalMap = macroNormal && requireMap(macroNormal, 'texture', maps.macroNormalMap);
   let macroNormalNode: ReturnType<typeof createAdmMacroNormalNode> | undefined;
@@ -419,16 +798,44 @@ export function createAdmWebGpuPbrMaterial(
     macroNormalNode = createAdmMacroNormalNode(
       normal, geometricNormal, macroNormalMap, normalProjection, macroNormalMap.channel,
       numberParameter(macroNormal, 'strength', 1), macroNormalMap.userData.admIsBc5 === true, transformUv,
+      sampleFeatureNormal,
     );
     normal = macroNormalNode.normal;
   }
-  material.colorNode = surfaceNodes?.color ?? colorNodes.color;
-  if (surfaceNodes) material.roughnessNode = surfaceNodes.roughness;
+  let finalColor = surfaceNodes?.color ?? colorNodes.color;
+  const wetness = vertexControls
+    ? vertexControls.color.a.add(vertexControls.wetnessOffset).clamp(0, 1)
+    : undefined;
+  if (vertexControls && vertexPalette) {
+    const paletteIndex = vertexControls.color.r.clamp(0, 1).mul(vertexPaletteSize)
+      .add(vertexControls.tintOffset).floor().clamp(0, vertexPaletteSize - 1);
+    const paletteColor = texture(vertexPalette,
+      vec2(paletteIndex.add(0.5).div(vertexPaletteSize), 0.5 / vertexPaletteHeight));
+    finalColor = vec4(
+      tintMode === 'REPLACE' ? paletteColor.rgb : finalColor.rgb.mul(paletteColor.rgb),
+      tintMode === 'REPLACE' ? finalColor.a : finalColor.a.mul(paletteColor.a),
+    );
+  }
+  if (wetness) {
+    finalColor = vec4(finalColor.rgb.mul(float(1).sub(wetness.mul(0.15))), finalColor.a);
+  }
+  material.colorNode = finalColor;
+  const baseRoughness = surfaceNodes?.roughness
+    ?? (detailRoughnessEnabled && detailNodes ? detailNodes.roughness
+      : (customCoreSampling || isCoreV21) ? composedRoughness : materialRoughness);
+  if (wetness) {
+    material.roughnessNode = mix(baseRoughness, min(baseRoughness, float(0.10)), wetness);
+  } else if (surfaceNodes) material.roughnessNode = surfaceNodes.roughness;
   else if (detailRoughnessEnabled && detailNodes) material.roughnessNode = detailNodes.roughness;
-  else if (customCoreSampling) material.roughnessNode = coreRoughness;
+  else if (customCoreSampling || isCoreV21) {
+    material.roughnessNode = composedRoughness;
+  }
   if (edgeWear && surfaceNodes) material.metalnessNode = surfaceNodes.metalness;
-  else if (customCoreSampling) material.metalnessNode = coreMetalness;
-  if (triplanarNormal || coreBc5 || coreUv1 || detailNormalEnabled || macroNormalMap || (transformUv && source.normalMap)) {
+  else if (customCoreSampling || isCoreV21) {
+    material.metalnessNode = composedMetalness;
+  }
+  if (triplanarNormal || coreBc5 || coreUv1 || detailNormalEnabled || macroNormalMap || legacyColor1Normal
+    || (transformUv && source.normalMap)) {
     material.normalNode = normal;
   }
   if (transformUv && physical && physicalSource?.clearcoatNormalMap) {
@@ -439,6 +846,39 @@ export function createAdmWebGpuPbrMaterial(
   }
   const authoredEmission = material.emissive.clone();
   const authoredClearcoat = physical?.clearcoat;
+  const applyVertexControlAnimation = (values: AdmVertexControlAnimationValues = {}) => {
+    if (!vertexControls || !vertexControlParameters) {
+      if (Object.keys(values).length > 0) {
+        throw new Error('WebGPU preview cannot animate vertex controls without ADM_vertex_control_v1');
+      }
+      return;
+    }
+    const next = { ...vertexControlParameters };
+    const bounds = {
+      tintOffset: [-1024, 1024],
+      normalMultiplier: [0, 4],
+      reflectionMultiplier: [0, 4],
+      wetnessOffset: [-1, 1],
+    } as const;
+    for (const [name, value] of Object.entries(values)) {
+      if (!(name in bounds) || typeof value !== 'number' || !Number.isFinite(value)) {
+        throw new Error(`Invalid WebGPU vertex-control animation parameter ${name}`);
+      }
+      const [minimum, maximum] = bounds[name as keyof typeof bounds];
+      if (value < minimum || value > maximum) {
+        throw new Error(`WebGPU vertex-control animation parameter ${name} is outside its registered range`);
+      }
+      next[name as keyof typeof next] = value;
+    }
+    vertexControlParameters.tintOffset = next.tintOffset;
+    vertexControlParameters.normalMultiplier = next.normalMultiplier;
+    vertexControlParameters.reflectionMultiplier = next.reflectionMultiplier;
+    vertexControlParameters.wetnessOffset = next.wetnessOffset;
+    vertexControls.tintOffset.value = next.tintOffset;
+    vertexControls.normalMultiplier.value = next.normalMultiplier;
+    vertexControls.reflectionMultiplier.value = next.reflectionMultiplier;
+    vertexControls.wetnessOffset.value = next.wetnessOffset;
+  };
   const applyAnimation = (overrides: readonly MaterialSystemAnimationOverride[] = []) => {
     let dirtStrength = dirt ? numberParameter(dirt, 'strength', 0) : undefined;
     let emissionFactor = authoredEmission;
@@ -496,5 +936,7 @@ export function createAdmWebGpuPbrMaterial(
     });
   };
   return { material, detailNodes, colorNodes, macroNormalNode, surfaceNodes,
-    coreRoughness, coreMetalness, coreAo, coreEmission, composedNormal: normal, applyAnimation };
+    clearcoatNormalNode: composedClearcoatNormal, alphaState,
+    coreRoughness, coreMetalness, composedRoughness, composedMetalness, coreAo, coreEmission,
+    composedNormal: normal, applyAnimation, applyVertexControlAnimation };
 }

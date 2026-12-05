@@ -31,6 +31,7 @@ import {
   ArenaAdmInstance,
   ArenaHitboxBinding,
   ArenaSharedImagePool,
+  ArenaVertexControlAnimationValues,
   PredecodedAnimClip,
   createSharedArenaImagePool,
   disposeArenaAdmInstance,
@@ -967,6 +968,7 @@ export const AdmCombatArena: React.FC<AdmCombatArenaProps> = ({
       applyAnimation: (
         overrides?: readonly import('../adm/materialSystemAnimation').MaterialSystemAnimationOverride[],
       ) => void;
+      applyVertexControlAnimation: (values?: ArenaVertexControlAnimationValues) => void;
     }> = [];
 
     const disableWebGpu = async () => {
@@ -1023,8 +1025,9 @@ export const AdmCombatArena: React.FC<AdmCombatArenaProps> = ({
               webgpuBindings.push({
                 instance,
                 index,
-                syncFromSource: () => syncAdmWebGpuPbrMaterial(built.material, source),
+                syncFromSource: () => syncAdmWebGpuPbrMaterial(built.material, source, built.alphaState),
                 applyAnimation: built.applyAnimation,
+                applyVertexControlAnimation: built.applyVertexControlAnimation,
               });
             }
           }
@@ -2973,6 +2976,9 @@ export const AdmCombatArena: React.FC<AdmCombatArenaProps> = ({
           for (const binding of webgpuBindings) {
             binding.syncFromSource();
             binding.applyAnimation(binding.instance.materialSystemOverrides.get(binding.index));
+            binding.applyVertexControlAnimation(
+              binding.instance.vertexControlAnimationOverrides.get(binding.index),
+            );
           }
           webgpuRenderer.render(scene, camera);
         } catch (error) {

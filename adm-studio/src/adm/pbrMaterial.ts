@@ -33,6 +33,11 @@ export interface AdmPbrTextureMaps {
   thicknessMap?: THREE.Texture | null;
   anisotropyDirectionMap?: THREE.Texture | null;
   fiberDirectionMap?: THREE.Texture | null;
+  color1RAlbedoMap?: THREE.Texture | null;
+  color1RNormalMap?: THREE.Texture | null;
+  color1RRoughnessMap?: THREE.Texture | null;
+  color1RMetallicMap?: THREE.Texture | null;
+  vertexControlTintPaletteMap?: THREE.Texture | null;
   waterNormalMap?: THREE.Texture | null;
   waterFoamMaskMap?: THREE.Texture | null;
   waterFlowMap?: THREE.Texture | null;
@@ -353,6 +358,14 @@ interface AdmMaterialSystemShaderUniforms {
   uAdmDetailRoughnessMap: { value: THREE.Texture | null };
   uAdmDetailEnabled: { value: THREE.Vector2 }; // normal, roughness
   uAdmDetailNormalBc5: { value: number };
+  uAdmDistanceLodParams: { value: THREE.Vector4 }; // near, far, transition width, enabled
+  uAdmTriplanarParams: { value: THREE.Vector4 }; // world space, scale, blend power, enabled
+  uAdmTriplanarMapTransform: { value: THREE.Matrix3 };
+  uAdmAntiTilingParams: { value: THREE.Vector3 }; // cell size, strength, enabled
+  uAdmAntiTilingSeed: { value: THREE.Vector2 }; // low/high unsigned 16-bit halves
+  uAdmStochasticParams: { value: THREE.Vector4 }; // cell size, offset strength, blend sharpness, variation strength
+  uAdmStochasticSeed: { value: THREE.Vector2 }; // low/high unsigned 16-bit halves
+  uAdmStochasticEnabled: { value: number };
   uAdmMacroColorMap: { value: THREE.Texture | null };
   uAdmMacroColorParams: { value: THREE.Vector4 }; // enabled, UV set, world projection, influence
   uAdmMacroColorBlend: { value: number };
@@ -503,6 +516,14 @@ function createDefaultSystemUniforms(): AdmMaterialSystemShaderUniforms {
     uAdmDetailRoughnessMap: { value: null },
     uAdmDetailEnabled: { value: new THREE.Vector2() },
     uAdmDetailNormalBc5: { value: 0 },
+    uAdmDistanceLodParams: { value: new THREE.Vector4(0, 100, 0, 0) },
+    uAdmTriplanarParams: { value: new THREE.Vector4(0, 1, 4, 0) },
+    uAdmTriplanarMapTransform: { value: new THREE.Matrix3() },
+    uAdmAntiTilingParams: { value: new THREE.Vector3(1, 1, 0) },
+    uAdmAntiTilingSeed: { value: new THREE.Vector2() },
+    uAdmStochasticParams: { value: new THREE.Vector4(1, 0.65, 2, 1) },
+    uAdmStochasticSeed: { value: new THREE.Vector2() },
+    uAdmStochasticEnabled: { value: 0 },
     uAdmMacroColorMap: { value: null },
     uAdmMacroColorParams: { value: new THREE.Vector4(0, 0, 0, 0) },
     uAdmMacroColorBlend: { value: 0 },
@@ -577,6 +598,57 @@ function attachMaterialSystemShaderHook(
   const waterUv = (map: THREE.Texture | null | undefined, uniform: string) => featureUv(
     map && map.channel > 1 ? `vAdmUvSet${map.channel}` : `${uniform} > 0.5 ? vAdmWaterUv1 : vAdmMsUv`,
   );
+  const layeredDetailStage = cacheTag.startsWith('adm.family.layered_surface');
+  const detailQualityGlsl = `
+        float admDetailQuality = 1.0;
+        if (uAdmDistanceLodParams.w > 0.5) {
+          float admCameraDistance = length(vViewPosition);
+          float admTransitionStart = max(
+            uAdmDistanceLodParams.x,
+            uAdmDistanceLodParams.y - uAdmDistanceLodParams.z
+          );
+          if (uAdmDistanceLodParams.z > 0.0) {
+            admDetailQuality = 1.0 - smoothstep(
+              admTransitionStart, uAdmDistanceLodParams.y, admCameraDistance
+            );
+          } else if (admCameraDistance >= uAdmDistanceLodParams.y) {
+            admDetailQuality = 0.0;
+          }
+        }
+        float admDetailStrength = uAdmDetailParams.z * admDetailQuality;`;
+  const detailAlbedoGlsl = `
+        #ifdef ADM_MS_DETAIL_ALBEDO
+        if (uAdmDetailParams.w > 0.5 && admDetailStrength > 0.0) {
+          vec2 detailAlbedoUv = ${textureFeatureUv(maps.detailAlbedoMap)};
+          vec3 detailColor = texture2D(uAdmDetailAlbedoMap, detailAlbedoUv * uAdmDetailParams.xy).rgb;
+          diffuseColor.rgb *= mix(vec3(1.0), detailColor, admDetailStrength);
+        }
+        #endif`;
+  const detailRoughnessGlsl = `
+        #ifdef ADM_MS_DETAIL_ROUGHNESS
+        if (uAdmDetailEnabled.y > 0.5 && admDetailStrength > 0.0) {
+          vec2 detailRoughnessUv = ${textureFeatureUv(maps.detailRoughnessMap)};
+          float detailRoughness = texture2D(uAdmDetailRoughnessMap, detailRoughnessUv * uAdmDetailParams.xy).r;
+          roughnessFactor = max(0.0525, roughnessFactor * mix(1.0, detailRoughness, admDetailStrength));
+        }
+        #endif`;
+  const detailNormalGlsl = `
+        #ifdef ADM_MS_DETAIL_NORMAL
+        if (uAdmDetailEnabled.x > 0.5 && admDetailStrength > 0.0) {
+          vec2 detailUv = ${textureFeatureUv(maps.detailNormalMap)} * uAdmDetailParams.xy;
+          vec3 detailNormal = texture2D(uAdmDetailNormalMap, detailUv).xyz * 2.0 - 1.0;
+          if (uAdmDetailNormalBc5 > 0.5) {
+            detailNormal.z = sqrt(max(0.0, 1.0 - dot(detailNormal.xy, detailNormal.xy)));
+          }
+          detailNormal = mix(vec3(0.0, 0.0, 1.0), detailNormal, admDetailStrength);
+          detailNormal = dot(detailNormal, detailNormal) > 1e-12
+            ? normalize(detailNormal) : vec3(0.0, 0.0, 1.0);
+          normal = admBlendTangentNormal(normal, normalize(nonPerturbedNormal), detailNormal, detailUv);
+        }
+        #endif`;
+  const layeredDetailGlsl = layeredDetailStage
+    ? `/* ADM_LAYERED_DETAIL_HOOK_START */${detailQualityGlsl}${detailAlbedoGlsl}${detailRoughnessGlsl}${detailNormalGlsl}/* ADM_LAYERED_DETAIL_HOOK_END */`
+    : '';
   const extendedUvSets = [...new Set([
     maps.macroColorMap, maps.macroNormalMap, maps.thicknessMap,
     ...detailSlots.map(([, texture]) => texture),
@@ -604,7 +676,10 @@ function attachMaterialSystemShaderHook(
         uniform vec4 uAdmWaterFlowParams;
         varying vec2 vAdmMsUv;
         varying vec2 vAdmWaterUv1;
+        varying vec3 vAdmMsLocalPos;
+        varying vec3 vAdmMsLocalNormal;
         varying vec3 vAdmMsWorldPos;
+        varying vec3 vAdmMsWorldNormal;
         varying vec4 vAdmMsColor0;
         varying vec4 vAdmMsColor1;
         #ifndef ADM_MS_MISSING_COLOR_VERTEX
@@ -637,11 +712,14 @@ function attachMaterialSystemShaderHook(
       .replace(
         '#include <worldpos_vertex>',
         `#include <worldpos_vertex>
+        vAdmMsLocalPos = transformed;
+        vAdmMsLocalNormal = objectNormal;
         vec4 admMsWorldPosition = vec4(transformed, 1.0);
         #ifdef USE_INSTANCING
           admMsWorldPosition = instanceMatrix * admMsWorldPosition;
         #endif
-        vAdmMsWorldPos = (modelMatrix * admMsWorldPosition).xyz;`
+        vAdmMsWorldPos = (modelMatrix * admMsWorldPosition).xyz;
+        vAdmMsWorldNormal = normalize(transpose(mat3(viewMatrix)) * transformedNormal);`
       );
 
     shader.fragmentShader = shader.fragmentShader
@@ -649,6 +727,142 @@ function attachMaterialSystemShaderHook(
         '#include <common>',
         `#include <common>
         ${samplerDefines}
+        varying vec3 vAdmMsLocalPos;
+        varying vec3 vAdmMsLocalNormal;
+        varying vec3 vAdmMsWorldNormal;
+        uniform vec4 uAdmTriplanarParams;
+        uniform mat3 uAdmTriplanarMapTransform;
+        uniform vec3 uAdmAntiTilingParams;
+        uniform vec2 uAdmAntiTilingSeed;
+        uniform vec4 uAdmStochasticParams;
+        uniform vec2 uAdmStochasticSeed;
+        uniform float uAdmStochasticEnabled;
+        uint admCellHash(uint x, uint y, uint seed) {
+          uint h = (x * 0x9E3779B1u) ^ (y * 0x85EBCA77u) ^ seed;
+          h ^= h >> 16;
+          h *= 0x7FEB352Du;
+          h ^= h >> 15;
+          h *= 0x846CA68Bu;
+          return h ^ (h >> 16);
+        }
+        mat2 admAntiTilingTransform(ivec2 cell, uint seed, out vec2 offset) {
+          uint h = admCellHash(uint(cell.x), uint(cell.y), seed);
+          mat2 transform;
+          uint rotation = h & 3u;
+          if (rotation == 0u) transform = mat2(1.0, 0.0, 0.0, 1.0);
+          else if (rotation == 1u) transform = mat2(0.0, 1.0, -1.0, 0.0);
+          else if (rotation == 2u) transform = mat2(-1.0, 0.0, 0.0, -1.0);
+          else transform = mat2(0.0, -1.0, 1.0, 0.0);
+          if ((h & 4u) != 0u) transform[0] = -transform[0];
+          uint offsetHash = admCellHash(
+            uint(cell.x) ^ 0xA511E9B3u,
+            uint(cell.y) ^ 0x63D83595u,
+            seed ^ 0x9E3779B9u
+          );
+          offset = vec2(
+            float(offsetHash & 0xFFFFu),
+            float((offsetHash >> 16) & 0xFFFFu)
+          ) / 65536.0;
+          return transform;
+        }
+        vec4 admAntiTilingTap(
+          sampler2D sourceMap, vec2 q, ivec2 cell, uint seed, vec2 uvDx, vec2 uvDy
+        ) {
+          vec2 offset;
+          mat2 transform = admAntiTilingTransform(cell, seed, offset);
+          vec2 sampleUv = transform * (q - vec2(cell)) + offset;
+          return textureGrad(sourceMap, sampleUv, transform * uvDx, transform * uvDy);
+        }
+        vec4 admSampleAntiTiled(
+          sampler2D sourceMap, vec2 uv, float cellSize, float strength, vec2 seedHalves
+        ) {
+          vec4 baseSample = texture(sourceMap, uv);
+          vec2 q = uv / cellSize;
+          vec2 baseCell = floor(q);
+          if (any(isnan(q)) || any(isinf(q))
+            || any(lessThan(baseCell, vec2(-2147483648.0)))
+            || any(greaterThanEqual(baseCell, vec2(2147483648.0)))) {
+            return vec4(1.0, 0.0, 1.0, 1.0);
+          }
+          ivec2 cell = ivec2(baseCell);
+          vec2 fraction = q - baseCell;
+          vec2 smoothFraction = fraction * fraction * (3.0 - 2.0 * fraction);
+          float w00 = (1.0 - smoothFraction.x) * (1.0 - smoothFraction.y);
+          float w10 = smoothFraction.x * (1.0 - smoothFraction.y);
+          float w01 = (1.0 - smoothFraction.x) * smoothFraction.y;
+          float w11 = smoothFraction.x * smoothFraction.y;
+          uint seed = uint(seedHalves.x) | (uint(seedHalves.y) << 16);
+          vec2 uvDx = dFdx(uv) / cellSize;
+          vec2 uvDy = dFdy(uv) / cellSize;
+          vec4 tiled =
+            admAntiTilingTap(sourceMap, q, cell, seed, uvDx, uvDy) * w00
+            + admAntiTilingTap(sourceMap, q, cell + ivec2(1, 0), seed, uvDx, uvDy) * w10
+            + admAntiTilingTap(sourceMap, q, cell + ivec2(0, 1), seed, uvDx, uvDy) * w01
+            + admAntiTilingTap(sourceMap, q, cell + ivec2(1, 1), seed, uvDx, uvDy) * w11;
+          return mix(baseSample, tiled, strength);
+        }
+        float admStochasticShape(float fraction, float sharpness) {
+          float smoothFraction = fraction * fraction * (3.0 - 2.0 * fraction);
+          float rising = pow(smoothFraction, sharpness);
+          float falling = pow(1.0 - smoothFraction, sharpness);
+          return rising / max(rising + falling, 1e-12);
+        }
+        vec4 admSampleStochastic(
+          sampler2D sourceMap, vec2 uv, vec4 parameters, vec2 seedHalves
+        ) {
+          vec4 baseSample = texture(sourceMap, uv);
+          float cellSize = parameters.x;
+          vec2 q = uv / cellSize;
+          vec2 baseCell = floor(q);
+          if (any(isnan(q)) || any(isinf(q))
+            || any(lessThan(baseCell, vec2(-2147483648.0)))
+            || any(greaterThanEqual(baseCell, vec2(2147483648.0)))) {
+            return vec4(1.0, 0.0, 1.0, 1.0);
+          }
+          ivec2 cell = ivec2(baseCell);
+          vec2 fraction = q - baseCell;
+          float tx = admStochasticShape(fraction.x, parameters.z);
+          float ty = admStochasticShape(fraction.y, parameters.z);
+          float w00 = (1.0 - tx) * (1.0 - ty);
+          float w10 = tx * (1.0 - ty);
+          float w01 = (1.0 - tx) * ty;
+          float w11 = tx * ty;
+          uint seed = uint(seedHalves.x) | (uint(seedHalves.y) << 16);
+          vec2 uvDx = dFdx(uv) / cellSize;
+          vec2 uvDy = dFdy(uv) / cellSize;
+          vec4 stochastic = vec4(0.0);
+          for (int tap = 0; tap < 4; tap++) {
+            ivec2 offsetCell = ivec2(tap & 1, tap >> 1);
+            ivec2 targetCell = cell + offsetCell;
+            uint offsetHash = admCellHash(
+              uint(targetCell.x) ^ 0xA511E9B3u,
+              uint(targetCell.y) ^ 0x63D83595u,
+              seed ^ 0x9E3779B9u
+            );
+            vec2 randomOffset = vec2(
+              float(offsetHash & 0xFFFFu),
+              float((offsetHash >> 16) & 0xFFFFu)
+            ) / 65536.0;
+            vec2 sampleUv = q - vec2(targetCell) + randomOffset * parameters.y;
+            float weight = tap == 0 ? w00 : tap == 1 ? w10 : tap == 2 ? w01 : w11;
+            stochastic += textureGrad(sourceMap, sampleUv, uvDx, uvDy) * weight;
+          }
+          return mix(baseSample, stochastic, parameters.w);
+        }
+        void admGetTriplanarCoordinates(
+          vec3 position, vec3 surfaceNormal, float scale, float blendPower,
+          out vec2 uvX, out vec2 uvY, out vec2 uvZ, out vec3 weights
+        ) {
+          float maximum = max(abs(surfaceNormal.x), max(abs(surfaceNormal.y), abs(surfaceNormal.z)));
+          vec3 n = maximum > 0.0 ? surfaceNormal / maximum : vec3(0.0, 1.0, 0.0);
+          vec3 signs = mix(vec3(1.0), vec3(-1.0), lessThan(n, vec3(0.0)));
+          vec3 weighted = pow(abs(n), vec3(blendPower));
+          weights = weighted / max(weighted.x + weighted.y + weighted.z, 1e-12);
+          vec3 p = position * scale;
+          uvX = vec2(-signs.x * p.z, p.y);
+          uvY = vec2(p.x, -signs.y * p.z);
+          uvZ = vec2(signs.z * p.x, p.y);
+        }
         uniform int uAdmFamilyKind;
         uniform vec4 uAdmOrganicParams;
         uniform vec3 uAdmOrganicColor;
@@ -690,6 +904,7 @@ function attachMaterialSystemShaderHook(
         uniform sampler2D uAdmDetailRoughnessMap;
         uniform vec2 uAdmDetailEnabled;
         uniform float uAdmDetailNormalBc5;
+        uniform vec4 uAdmDistanceLodParams;
         uniform sampler2D uAdmMacroColorMap;
         uniform vec4 uAdmMacroColorParams;
         uniform float uAdmMacroColorBlend;
@@ -777,8 +992,43 @@ function attachMaterialSystemShaderHook(
         }`
       )
       .replace(
+        '#include <map_fragment>',
+        `#ifdef USE_MAP
+        if (uAdmStochasticEnabled > 0.5) {
+          diffuseColor *= admSampleStochastic(map, vMapUv, uAdmStochasticParams, uAdmStochasticSeed);
+        } else if (uAdmAntiTilingParams.z > 0.5 && uAdmTriplanarParams.w < 0.5) {
+          diffuseColor *= admSampleAntiTiled(
+            map, vMapUv, uAdmAntiTilingParams.x, uAdmAntiTilingParams.y, uAdmAntiTilingSeed
+          );
+        } else if (uAdmTriplanarParams.w > 0.5) {
+          vec3 triplanarPosition = uAdmTriplanarParams.x > 0.5 ? vAdmMsWorldPos : vAdmMsLocalPos;
+          vec3 triplanarNormal = normalize(
+            uAdmTriplanarParams.x > 0.5 ? vAdmMsWorldNormal : vAdmMsLocalNormal
+          );
+          vec2 triplanarUvX;
+          vec2 triplanarUvY;
+          vec2 triplanarUvZ;
+          vec3 triplanarWeights;
+          admGetTriplanarCoordinates(
+            triplanarPosition, triplanarNormal, uAdmTriplanarParams.y, uAdmTriplanarParams.z,
+            triplanarUvX, triplanarUvY, triplanarUvZ, triplanarWeights
+          );
+          vec4 triplanarColor =
+            texture2D(map, (uAdmTriplanarMapTransform * vec3(triplanarUvX, 1.0)).xy) * triplanarWeights.x
+            + texture2D(map, (uAdmTriplanarMapTransform * vec3(triplanarUvY, 1.0)).xy) * triplanarWeights.y
+            + texture2D(map, (uAdmTriplanarMapTransform * vec3(triplanarUvZ, 1.0)).xy) * triplanarWeights.z;
+          diffuseColor *= triplanarColor;
+        } else {
+          #include <map_fragment>
+        }
+        #else
+        #include <map_fragment>
+        #endif`
+      )
+      .replace(
         '#include <color_fragment>',
         `#include <color_fragment>
+        ${layeredDetailStage ? '' : `${detailQualityGlsl}${detailAlbedoGlsl}`}
         float admTintBind = admMsSampleBinding(uAdmVertexBindingFlags.x);
         if (admTintBind >= 0.0 && uAdmTintPaletteParams.x < 0.5) {
           diffuseColor.rgb *= clamp(admTintBind, 0.0, 1.0);
@@ -796,7 +1046,8 @@ function attachMaterialSystemShaderHook(
         if (admWetRoughBind >= 0.0) {
           float wetR = clamp(admWetRoughBind, 0.0, 1.0);
           roughnessFactor = mix(roughnessFactor, min(roughnessFactor, 0.10), wetR);
-        }`
+        }
+        ${layeredDetailStage ? '' : detailRoughnessGlsl}`
       )
       .replace(
         '#include <normal_fragment_maps>',
@@ -842,38 +1093,13 @@ function attachMaterialSystemShaderHook(
             float invScale = inversesqrt(frameScale);
             normal = normalize(mat3(tangent * invScale, bitangent * invScale, normal) * waveNormal);
           }
-        }`
+        }
+        ${layeredDetailStage ? '' : detailNormalGlsl}`
       )
       .replace(
         '#include <lights_physical_fragment>',
         `#include <lights_physical_fragment>
-        #ifdef ADM_MS_DETAIL_ALBEDO
-        if (uAdmDetailParams.w > 0.5 && uAdmDetailParams.z > 0.0) {
-          vec2 detailAlbedoUv = ${textureFeatureUv(maps.detailAlbedoMap)};
-          vec3 detailColor = texture2D(uAdmDetailAlbedoMap, detailAlbedoUv * uAdmDetailParams.xy).rgb;
-          diffuseColor.rgb *= mix(vec3(1.0), detailColor, uAdmDetailParams.z);
-        }
-        #endif
-        #ifdef ADM_MS_DETAIL_ROUGHNESS
-        if (uAdmDetailEnabled.y > 0.5 && uAdmDetailParams.z > 0.0) {
-          vec2 detailRoughnessUv = ${textureFeatureUv(maps.detailRoughnessMap)};
-          float detailRoughness = texture2D(uAdmDetailRoughnessMap, detailRoughnessUv * uAdmDetailParams.xy).r;
-          material.roughness = max(0.0525, material.roughness * mix(1.0, detailRoughness, uAdmDetailParams.z));
-        }
-        #endif
-        #ifdef ADM_MS_DETAIL_NORMAL
-        if (uAdmDetailEnabled.x > 0.5 && uAdmDetailParams.z > 0.0) {
-          vec2 detailUv = ${textureFeatureUv(maps.detailNormalMap)} * uAdmDetailParams.xy;
-          vec3 detailNormal = texture2D(uAdmDetailNormalMap, detailUv).xyz * 2.0 - 1.0;
-          if (uAdmDetailNormalBc5 > 0.5) {
-            detailNormal.z = sqrt(max(0.0, 1.0 - dot(detailNormal.xy, detailNormal.xy)));
-          }
-          detailNormal = mix(vec3(0.0, 0.0, 1.0), detailNormal, uAdmDetailParams.z);
-          detailNormal = dot(detailNormal, detailNormal) > 1e-12
-            ? normalize(detailNormal) : vec3(0.0, 0.0, 1.0);
-          normal = admBlendTangentNormal(normal, normalize(nonPerturbedNormal), detailNormal, detailUv);
-        }
-        #endif
+        ${layeredDetailGlsl}
         vec3 admTintPaletteFactor = vec3(1.0);
         #ifdef ADM_MS_TINT_PALETTE
         if (uAdmTintPaletteParams.w > 0.5 && admTintBind >= 0.0) {
@@ -1104,20 +1330,27 @@ function attachMaterialSystemShaderHook(
               vec2 reflectionOffset = vec2(reflectionNormal.x, -reflectionNormal.y) * 3.0 * reflectionTexel;
               if (all(greaterThanEqual(reflectionUv, vec2(0.0))) && all(lessThanEqual(reflectionUv, vec2(1.0)))) {
                 reflectionUv = clamp(reflectionUv + reflectionOffset, 0.0, 1.0);
-                vec3 reflectionColor = texture2D(uAdmWaterReflection, reflectionUv).rgb;
+                vec4 reflectionSample = texture2D(uAdmWaterReflection, reflectionUv);
+                vec3 reflectionColor = reflectionSample.rgb;
+                float reflectionCoverage = clamp(reflectionSample.a, 0.0, 1.0);
                 float reflectionRoughness = clamp(roughnessFactor, 0.0, 1.0);
                 if (reflectionRoughness > 0.001) {
                   float blurRadius = reflectionRoughness * reflectionRoughness * 4.0;
                   vec2 blurOffset = reflectionTexel * blurRadius;
-                  vec3 blurredReflection = reflectionColor * 2.0
-                    + texture2D(uAdmWaterReflection, clamp(reflectionUv + vec2(blurOffset.x, 0.0), 0.0, 1.0)).rgb
-                    + texture2D(uAdmWaterReflection, clamp(reflectionUv - vec2(blurOffset.x, 0.0), 0.0, 1.0)).rgb
-                    + texture2D(uAdmWaterReflection, clamp(reflectionUv + vec2(0.0, blurOffset.y), 0.0, 1.0)).rgb
-                    + texture2D(uAdmWaterReflection, clamp(reflectionUv - vec2(0.0, blurOffset.y), 0.0, 1.0)).rgb;
-                  reflectionColor = mix(reflectionColor, blurredReflection / 6.0,
-                    reflectionRoughness * reflectionRoughness);
+                  vec4 blurredReflection = reflectionSample * 2.0
+                    + texture2D(uAdmWaterReflection, clamp(reflectionUv + vec2(blurOffset.x, 0.0), 0.0, 1.0))
+                    + texture2D(uAdmWaterReflection, clamp(reflectionUv - vec2(blurOffset.x, 0.0), 0.0, 1.0))
+                    + texture2D(uAdmWaterReflection, clamp(reflectionUv + vec2(0.0, blurOffset.y), 0.0, 1.0))
+                    + texture2D(uAdmWaterReflection, clamp(reflectionUv - vec2(0.0, blurOffset.y), 0.0, 1.0));
+                  float roughnessBlend = reflectionRoughness * reflectionRoughness;
+                  vec3 roughReflection = blurredReflection.rgb / max(blurredReflection.a, 1e-5);
+                  float roughCoverage = clamp(blurredReflection.a / 6.0, 0.0, 1.0);
+                  reflectionColor = mix(reflectionColor, roughReflection, roughnessBlend);
+                  reflectionCoverage = mix(reflectionCoverage, roughCoverage, roughnessBlend);
                 }
-                reflectedLight.indirectSpecular = reflectionColor * fresnel;
+                reflectedLight.indirectSpecular = mix(
+                  reflectedLight.indirectSpecular, reflectionColor * fresnel, reflectionCoverage
+                );
               }
             }
           }
@@ -1341,6 +1574,93 @@ export function applyAdmPbrMaterialSystemAnimation(
       else texture.userData.admUvTransformBase = uvMatrix.clone();
       texture.userData.admUvTransformOffset = [texture.offset.x, texture.offset.y];
       updateAdmUvTransformMatrix(texture);
+    }
+  }
+
+  const triplanarFeature = features.find((feature) => feature.id === 'adm.feature.triplanar_projection');
+  if (uniforms) {
+    uniforms.uAdmTriplanarParams.value.set(0, 1, 4, 0);
+    if (triplanarFeature) {
+      const parameters = triplanarFeature.parameters ?? {};
+      const space = parameters.space ?? 'OBJECT';
+      const scale = parameters.scale ?? 1;
+      const blendPower = parameters.blend_power ?? 4;
+      if ((space !== 'OBJECT' && space !== 'WORLD')
+        || typeof scale !== 'number' || !Number.isFinite(scale) || scale < 0.001 || scale > 1000
+        || typeof blendPower !== 'number' || !Number.isFinite(blendPower)
+        || blendPower < 1 || blendPower > 16) {
+        throw new Error('Invalid adm.feature.triplanar_projection parameters');
+      }
+      uniforms.uAdmTriplanarParams.value.set(
+        space === 'WORLD' ? 1 : 0,
+        scale,
+        blendPower,
+        familyId === 'adm.family.standard_pbr' && showTextures ? 1 : 0,
+      );
+    }
+    const map = textureMaps?.map;
+    if (map?.matrixAutoUpdate) map.updateMatrix();
+    if (map) uniforms.uAdmTriplanarMapTransform.value.copy(map.matrix);
+    else uniforms.uAdmTriplanarMapTransform.value.identity();
+  }
+
+  const antiTilingFeature = features.find((feature) => feature.id === 'adm.feature.anti_tiling');
+  if (uniforms) {
+    uniforms.uAdmAntiTilingParams.value.set(1, 1, 0);
+    uniforms.uAdmAntiTilingSeed.value.set(0, 0);
+    if (antiTilingFeature) {
+    const parameters = antiTilingFeature.parameters ?? {};
+    const seed = parameters.seed ?? 0;
+    const cellSize = parameters.cell_size ?? 1;
+    const strength = parameters.strength ?? 1;
+    if (typeof seed !== 'number' || !Number.isInteger(seed) || seed < 0 || seed > 0xFFFFFFFF
+      || typeof cellSize !== 'number' || !Number.isFinite(cellSize)
+      || cellSize < 1e-6 || cellSize > 1e6
+      || typeof strength !== 'number' || !Number.isFinite(strength)
+      || strength < 0 || strength > 1) {
+      throw new Error('Invalid adm.feature.anti_tiling parameters');
+    }
+    uniforms.uAdmAntiTilingParams.value.set(
+      cellSize,
+      strength,
+      familyId === 'adm.family.standard_pbr' && showTextures ? 1 : 0,
+    );
+    uniforms.uAdmAntiTilingSeed.value.set(seed & 0xFFFF, seed >>> 16);
+    }
+  }
+
+  const stochasticFeature = features.find((feature) => feature.id === 'adm.feature.stochastic_sampling');
+  if (uniforms) {
+    uniforms.uAdmStochasticParams.value.set(1, 0.65, 2, 1);
+    uniforms.uAdmStochasticSeed.value.set(0, 0);
+    uniforms.uAdmStochasticEnabled.value = 0;
+    if (stochasticFeature) {
+      const parameters = stochasticFeature.parameters ?? {};
+      const seed = parameters.seed ?? 0;
+      const cellSize = parameters.cell_size ?? 1;
+      const offsetStrength = parameters.offset_strength ?? 0.65;
+      const blendSharpness = parameters.blend_sharpness ?? 2;
+      const variationStrength = parameters.variation_strength ?? 1;
+      if (typeof seed !== 'number' || !Number.isInteger(seed) || seed < 0 || seed > 0xFFFFFFFF
+        || typeof cellSize !== 'number' || !Number.isFinite(cellSize)
+        || cellSize < 1e-6 || cellSize > 1e6
+        || typeof offsetStrength !== 'number' || !Number.isFinite(offsetStrength)
+        || offsetStrength < 0 || offsetStrength > 1
+        || typeof blendSharpness !== 'number' || !Number.isFinite(blendSharpness)
+        || blendSharpness < 1 || blendSharpness > 8
+        || typeof variationStrength !== 'number' || !Number.isFinite(variationStrength)
+        || variationStrength < 0 || variationStrength > 1) {
+        throw new Error('Invalid adm.feature.stochastic_sampling parameters');
+      }
+      uniforms.uAdmStochasticParams.value.set(
+        cellSize,
+        offsetStrength,
+        blendSharpness,
+        variationStrength,
+      );
+      uniforms.uAdmStochasticSeed.value.set(seed & 0xFFFF, seed >>> 16);
+      uniforms.uAdmStochasticEnabled.value = familyId === 'adm.family.standard_pbr' && showTextures
+        && !antiTilingFeature && !triplanarFeature ? 1 : 0;
     }
   }
 
@@ -1728,6 +2048,31 @@ export function applyAdmPbrMaterialSystemAnimation(
       textureMaps?.detailRoughnessMap && showTextures ? 1 : 0,
     );
   }
+  const distanceLodFeature = features.find((item) => item.id === 'adm.feature.material_distance_lod');
+  if (uniforms) {
+    uniforms.uAdmDistanceLodParams.value.set(0, 100, 0, 0);
+    if (distanceLodFeature) {
+      const parameters = distanceLodFeature.parameters ?? {};
+      const readDistanceParameter = (key: string, fallback: number): number => {
+        const value = parameters[key];
+        if (value === undefined) return fallback;
+        if (typeof value !== 'number' || !Number.isFinite(value)) {
+          throw new Error(`Invalid adm.feature.material_distance_lod.${key}`);
+        }
+        return value;
+      };
+      const nearDistance = readDistanceParameter('near_distance_m', 0);
+      const farDistance = readDistanceParameter('far_distance_m', 100);
+      const transitionWidth = readDistanceParameter('transition_width_m', 0);
+      if (nearDistance < 0 || nearDistance > 1e6
+        || farDistance < 0 || farDistance > 1e6
+        || transitionWidth < 0 || transitionWidth > 1e5
+        || farDistance <= nearDistance) {
+        throw new Error('Invalid adm.feature.material_distance_lod distance range');
+      }
+      uniforms.uAdmDistanceLodParams.value.set(nearDistance, farDistance, transitionWidth, 1);
+    }
+  }
 
   const macroColorFeature = features.find((item) => item.id === 'adm.feature.macro_color');
   if (macroColorFeature && uniforms) {
@@ -1863,6 +2208,29 @@ export function buildAdmPbrMaterial(
   );
   const normalMap = resolveTextureSlot(admMaterial.normalTexture, THREE.NoColorSpace);
   const normalScale = admMaterial.normalTexture?.scale ?? 1.0;
+  const legacyColor1R = admMaterial.shader?.id === 'adm.pbr.metallic_roughness'
+    && admMaterial.shader.version === '2.1.0' ? admMaterial.shaderParameters : undefined;
+  const color1RAlbedoMap = legacyColor1R && isAdmTextureRef(legacyColor1R.color1_r_texture)
+    ? resolveTextureSlot(legacyColor1R.color1_r_texture, THREE.SRGBColorSpace)
+    : null;
+  const color1RNormalMap = legacyColor1R && isAdmTextureRef(legacyColor1R.color1_r_normal)
+    ? resolveTextureSlot(legacyColor1R.color1_r_normal, THREE.NoColorSpace)
+    : null;
+  const color1RRoughnessMap = legacyColor1R && isAdmTextureRef(legacyColor1R.color1_r_roughness_texture)
+    ? resolveTextureSlot(legacyColor1R.color1_r_roughness_texture, THREE.NoColorSpace)
+    : null;
+  const color1RMetallicMap = legacyColor1R && isAdmTextureRef(legacyColor1R.color1_r_metallic_texture)
+    ? resolveTextureSlot(legacyColor1R.color1_r_metallic_texture, THREE.NoColorSpace)
+    : null;
+  const vertexControlTintPaletteMap = isAdmTextureRef(admMaterial.extensions?.ADM_vertex_control_v1?.tintPalette)
+    ? resolveTextureSlot(admMaterial.extensions.ADM_vertex_control_v1.tintPalette, THREE.SRGBColorSpace)
+    : null;
+  if (vertexControlTintPaletteMap) {
+    vertexControlTintPaletteMap.magFilter = THREE.NearestFilter;
+    vertexControlTintPaletteMap.minFilter = THREE.NearestFilter;
+    vertexControlTintPaletteMap.wrapS = THREE.ClampToEdgeWrapping;
+    vertexControlTintPaletteMap.wrapT = THREE.ClampToEdgeWrapping;
+  }
   const clearcoatFeature = admMaterial.extensions?.ADM_material_system_v1?.features.find(
     (feature) => feature.id === 'adm.feature.clearcoat'
   );
@@ -1969,6 +2337,10 @@ export function buildAdmPbrMaterial(
   }
 
   const detailFeature = msFeatures.find((f) => f.id === 'adm.feature.detail_maps');
+  const distanceLodFeature = msFeatures.find((f) => f.id === 'adm.feature.material_distance_lod');
+  const triplanarFeature = msFeatures.find((f) => f.id === 'adm.feature.triplanar_projection');
+  const antiTilingFeature = msFeatures.find((f) => f.id === 'adm.feature.anti_tiling');
+  const stochasticFeature = msFeatures.find((f) => f.id === 'adm.feature.stochastic_sampling');
   const macroColorFeature = msFeatures.find((f) => f.id === 'adm.feature.macro_color');
   const macroNormalFeature = msFeatures.find((f) => f.id === 'adm.feature.macro_normal');
   const tintPaletteFeature = msFeatures.find((f) => f.id === 'adm.feature.tint_palette');
@@ -2095,6 +2467,11 @@ export function buildAdmPbrMaterial(
     overlayMaskMap,
     anisotropyDirectionMap,
     fiberDirectionMap,
+    color1RAlbedoMap,
+    color1RNormalMap,
+    color1RRoughnessMap,
+    color1RMetallicMap,
+    vertexControlTintPaletteMap,
     waterNormalMap,
     waterFlowMap,
     waterFoamMaskMap,
@@ -2154,6 +2531,10 @@ export function buildAdmPbrMaterial(
     familyId === 'adm.family.water' ||
     Boolean(flakesFeature) ||
     Boolean(detailFeature) ||
+    Boolean(distanceLodFeature) ||
+    Boolean(triplanarFeature) ||
+    Boolean(antiTilingFeature) ||
+    Boolean(stochasticFeature) ||
     Boolean(macroColorFeature) ||
     Boolean(macroNormalFeature) ||
     Boolean(tintPaletteFeature) ||

@@ -178,10 +178,17 @@ export class AdmWaterReflectionPass {
     const previousMipmap = renderer.getActiveMipmapLevel();
     const previousClipping = renderer.clippingPlanes;
     const previousXr = renderer.xr.enabled;
+    const previousBackground = scene.background;
+    const previousClearColor = renderer.getClearColor(new THREE.Color()).clone();
+    const previousClearAlpha = renderer.getClearAlpha();
     const materials = [...new Set(waterMaterials)];
     const visibility = materials.map((material) => material.visible);
     try {
       for (const material of materials) material.visible = false;
+      if (scene.background && 'isColor' in scene.background && scene.background.isColor) {
+        scene.background = null;
+      }
+      renderer.setClearColor(0x000000, 0);
       renderer.clippingPlanes = [...previousClipping, plane];
       renderer.xr.enabled = false;
       renderer.setRenderTarget(this.target);
@@ -191,6 +198,8 @@ export class AdmWaterReflectionPass {
       materials.forEach((material, index) => { material.visible = visibility[index]; });
       renderer.clippingPlanes = previousClipping;
       renderer.xr.enabled = previousXr;
+      scene.background = previousBackground;
+      renderer.setClearColor(previousClearColor, previousClearAlpha);
       renderer.setRenderTarget(previousTarget, previousFace, previousMipmap);
     }
     return { available: true, texture: this.target.texture, worldToTexture: this.textureMatrix };

@@ -88,6 +88,11 @@ export interface PredecodedAnimClip {
   channels: PredecodedAnimChannel[];
 }
 
+export type ArenaVertexControlAnimationValues = Partial<Record<
+  'tintOffset' | 'normalMultiplier' | 'reflectionMultiplier' | 'wetnessOffset',
+  number
+>>;
+
 export interface ArenaSharedImagePool {
   decodedImages: DecodedTextureInfo[];
   subscribe: (cb: () => void) => () => void;
@@ -180,6 +185,7 @@ export interface ArenaAdmInstance {
   unsubscribePool?: () => void;
   showTextures: boolean;
   materialSystemOverrides: Map<number, MaterialSystemAnimationOverride[]>;
+  vertexControlAnimationOverrides: Map<number, ArenaVertexControlAnimationValues>;
   materialAnimationWarnings: Set<string>;
   hitboxes: ArenaHitboxBinding[];
   socketGizmos: THREE.Group[];
@@ -232,7 +238,10 @@ export function prepareArenaWaterScene(
 }
 
 function updateArenaMaterialShader(
-  inst: ArenaAdmInstance, idx: number, overrides?: readonly MaterialSystemAnimationOverride[],
+  inst: ArenaAdmInstance,
+  idx: number,
+  overrides?: readonly MaterialSystemAnimationOverride[],
+  vertexControlOverrides?: ArenaVertexControlAnimationValues,
 ): void {
   const admMat = inst.admMaterials[idx] || {};
   const shaderUniforms = inst.shaderUniforms[idx];
@@ -269,10 +278,10 @@ function updateArenaMaterialShader(
     hasVertexControlMesh: hasCol0Attr,
     hasVertexColor0Attr: hasCol0Attr,
     tintMode: vcExt?.tintMode ?? 'MULTIPLY',
-    tintOffset: vcP.tintOffset ?? 0.0,
-    normalMultiplier: vcP.normalMultiplier ?? 1.0,
-    reflectionMultiplier: vcP.reflectionMultiplier ?? 1.0,
-    wetnessOffset: vcP.wetnessOffset ?? 0.0,
+    tintOffset: vertexControlOverrides?.tintOffset ?? vcP.tintOffset ?? 0.0,
+    normalMultiplier: vertexControlOverrides?.normalMultiplier ?? vcP.normalMultiplier ?? 1.0,
+    reflectionMultiplier: vertexControlOverrides?.reflectionMultiplier ?? vcP.reflectionMultiplier ?? 1.0,
+    wetnessOffset: vertexControlOverrides?.wetnessOffset ?? vcP.wetnessOffset ?? 0.0,
     interactiveRuntimeTexture: texMaps?.map || null,
     interactiveBindingTexCoord: admMat.baseColorTexture?.texCoord ?? 0,
     wearDirtHarness: DEFAULT_EDGE_WEAR_DIRT_HARNESS_SETTINGS,
@@ -298,7 +307,7 @@ export function refreshArenaAdmMaterials(inst: ArenaAdmInstance, showTextures: b
         applyAdmPbrMaterialSystemAnimation(threeMat, admMat, overrides, texMaps.systemMaps, showTextures);
       }
     }
-    updateArenaMaterialShader(inst, idx, overrides);
+    updateArenaMaterialShader(inst, idx, overrides, inst.vertexControlAnimationOverrides.get(idx));
   });
 }
 
@@ -356,7 +365,7 @@ export function predecodeAdmAnimClips(
         times,
         values,
         stride: rawStride,
-        materialTarget: t.kind === 'materialSystemParameter' ? t : undefined,
+        materialTarget: t.kind === 'materialSystemParameter' || t.kind === 'shaderParameter' ? t : undefined,
       });
     }
 
@@ -430,6 +439,17 @@ function samplePredecodedChannel(
 const _qSlerpA = new THREE.Quaternion();
 const _qSlerpB = new THREE.Quaternion();
 const _sampleScratch = new Float32Array(16);
+const VERTEX_CONTROL_ANIMATION_BOUNDS: Record<string, readonly [number, number]> = {
+  tintOffset: [-1024, 1024],
+  normalMultiplier: [0, 4],
+  reflectionMultiplier: [0, 4],
+  wetnessOffset: [-1, 1],
+};
+function isVertexControlAnimationParameter(
+  value: string,
+): value is keyof ArenaVertexControlAnimationValues {
+  return Object.prototype.hasOwnProperty.call(VERTEX_CONTROL_ANIMATION_BOUNDS, value);
+}
 const _qAnimTmp = new THREE.Quaternion();
 const _qBlendTmp = new THREE.Quaternion();
 const _vDeltaWorld = new THREE.Vector3();
@@ -442,14 +462,54 @@ function updateArenaMaterialSystemAnimation(
   inst: ArenaAdmInstance, clip: PredecodedAnimClip | null, time: number,
 ): void {
   const overrides = new Map<number, MaterialSystemAnimationOverride[]>();
+  const vertexControlOverrides = new Map<number, ArenaVertexControlAnimationValues>();
   const localTime = clip
     ? clip.loop === 'ONCE'
       ? Math.min(time, clip.duration)
       : ((time % clip.duration) + clip.duration) % clip.duration
     : 0;
   for (const channel of clip?.channels ?? []) {
-    if (channel.targetKind !== 'materialSystemParameter') continue;
     const source = channel.materialTarget;
+    if (channel.targetKind === 'shaderParameter'
+      && source?.parameter && isVertexControlAnimationParameter(source.parameter)) {
+      try {
+        if (channel.path !== 'value' || !source.materialId || !source.shaderId || !source.shaderVersion) {
+          throw new Error('vertex-control animation target is missing required identity fields');
+        }
+        const idx = inst.admMaterials.findIndex((material) => material.animationId === source.materialId);
+        if (idx < 0) throw new Error(`material animation ID ${source.materialId} does not resolve`);
+        const admMaterial = inst.admMaterials[idx];
+        const extension = admMaterial.extensions?.ADM_vertex_control_v1;
+        if (!extension) throw new Error(`material ${source.materialId} has no ADM_vertex_control_v1 payload`);
+        if (!inst.doc.extensionsRequired?.includes('ADM_vertex_control_v1')) {
+          throw new Error('model does not require ADM_vertex_control_v1 for its animation target');
+        }
+        const shaderId = admMaterial.shader?.id ?? 'adm.pbr.metallic_roughness';
+        const shaderVersion = admMaterial.shader?.version ?? '1.0.0';
+        if (source.shaderId !== shaderId || source.shaderVersion !== shaderVersion) {
+          throw new Error('vertex-control animation shader identity does not match the material');
+        }
+        if (channel.stride !== 1) throw new Error('vertex-control animation output must be scalar');
+        samplePredecodedChannel(channel, localTime, _sampleScratch);
+        const value = _sampleScratch[0];
+        const parameter = source.parameter;
+        const [minimum, maximum] = VERTEX_CONTROL_ANIMATION_BOUNDS[parameter];
+        if (!Number.isFinite(value) || value < minimum || value > maximum) {
+          throw new Error(`vertex-control animation parameter ${parameter} is outside its registered range`);
+        }
+        const values = vertexControlOverrides.get(idx) ?? {};
+        values[parameter] = value;
+        vertexControlOverrides.set(idx, values);
+      } catch (error) {
+        const message = `${source?.materialId ?? '<unknown>'}/${source?.parameter ?? '<unknown>'}: ${String(error)}`;
+        if (!inst.materialAnimationWarnings.has(message)) {
+          inst.materialAnimationWarnings.add(message);
+          console.error(`ADM Studio arena: vertex-control animation channel rejected: ${message}`);
+        }
+      }
+      continue;
+    }
+    if (channel.targetKind !== 'materialSystemParameter') continue;
     try {
       if (channel.path !== 'value' || !source?.materialId || !source.scope
         || !source.familyId || !source.familyVersion || !source.parameterId) {
@@ -493,8 +553,12 @@ function updateArenaMaterialSystemAnimation(
       }
     }
   }
-  const changed = new Set([...inst.materialSystemOverrides.keys(), ...overrides.keys()]);
+  const changed = new Set([
+    ...inst.materialSystemOverrides.keys(), ...overrides.keys(),
+    ...inst.vertexControlAnimationOverrides.keys(), ...vertexControlOverrides.keys(),
+  ]);
   inst.materialSystemOverrides = overrides;
+  inst.vertexControlAnimationOverrides = vertexControlOverrides;
   for (const idx of changed) {
     const material = inst.materials[idx];
     const admMaterial = inst.admMaterials[idx];
@@ -502,7 +566,7 @@ function updateArenaMaterialSystemAnimation(
     if (!material || !admMaterial || !maps) continue;
     const values = overrides.get(idx);
     applyAdmPbrMaterialSystemAnimation(material, admMaterial, values, maps.systemMaps, inst.showTextures);
-    updateArenaMaterialShader(inst, idx, values);
+    updateArenaMaterialShader(inst, idx, values, vertexControlOverrides.get(idx));
   }
 }
 
@@ -1031,6 +1095,7 @@ export async function instantiateArenaAdmModel(
     ownsDecodedImages,
     showTextures: initialShowTextures,
     materialSystemOverrides: new Map(),
+    vertexControlAnimationOverrides: new Map(),
     materialAnimationWarnings: new Set(),
     hitboxes,
     socketGizmos,

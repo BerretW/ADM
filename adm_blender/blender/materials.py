@@ -2723,6 +2723,8 @@ def apply_alpha_mode_to_material(mat, mode):
 
 def convert_to_adm_material(mat):
     """Normalize any material so it has an output -> Principled BSDF chain (keeps existing nodes)."""
+    if mat.node_tree is None:
+        mat.use_nodes = True
     nt = mat.node_tree
     if principled_of(mat) is not None and output_surface_shader(mat) is not None and \
             output_surface_shader(mat).type == "BSDF_PRINCIPLED":

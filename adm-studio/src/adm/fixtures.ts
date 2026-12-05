@@ -332,6 +332,14 @@ const BUILT_IN_SAMPLE_MANIFEST: Omit<AdmPresetSample, 'admUrl' | 'animUrl'>[] = 
     animFileName: 'core20_shader_tracks.adm_anim',
   },
   {
+    id: 'material_system_water',
+    title: 'Material-System Water: Shoreline + Reflection (lab_water.adm)',
+    subtitle:
+      'Vodorovná hladina, pobřežní dno, podvodní kameny a bóje pro kontrolu hloubky, pěny, lomu a odrazu.',
+    category: 'showcase',
+    admFileName: 'lab_water.adm',
+  },
+  {
     id: 'vehicle_car_minimal',
     title: 'Vehicle Car Profile (vehicle.car.v1)',
     subtitle:

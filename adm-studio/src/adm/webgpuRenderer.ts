@@ -9,6 +9,9 @@ type AdmWebGpuPbrSyncMaterial = Pick<MeshStandardNodeMaterial,
   'color' | 'metalness' | 'roughness' | 'emissive' | 'emissiveIntensity'
   | 'opacity' | 'transparent' | 'alphaTest' | 'depthWrite' | 'wireframe' | 'normalScale'>;
 
+export type AdmWebGpuAlphaMode = 'OPAQUE' | 'MASK' | 'BLEND';
+export type AdmWebGpuAlphaState = { mode: AdmWebGpuAlphaMode; cutoff: number };
+
 interface WebGpuDeviceLossInfo {
   message: string;
 }
@@ -49,16 +52,17 @@ export function observeNativeWebGpuDeviceLoss(
 export function syncAdmWebGpuPbrMaterial(
   target: AdmWebGpuPbrSyncMaterial,
   source: MeshStandardMaterial,
+  alphaState?: AdmWebGpuAlphaState,
 ): void {
   target.color.copy(source.color);
   target.metalness = source.metalness;
   target.roughness = source.roughness;
   target.emissive.copy(source.emissive);
   target.emissiveIntensity = source.emissiveIntensity;
-  target.opacity = source.opacity;
-  target.transparent = source.transparent;
-  target.alphaTest = source.alphaTest;
-  target.depthWrite = source.depthWrite;
+  target.opacity = alphaState?.mode === 'OPAQUE' ? 1 : source.opacity;
+  target.transparent = alphaState ? alphaState.mode === 'BLEND' : source.transparent;
+  target.alphaTest = alphaState ? (alphaState.mode === 'MASK' ? alphaState.cutoff : 0) : source.alphaTest;
+  target.depthWrite = alphaState ? alphaState.mode !== 'BLEND' : source.depthWrite;
   target.wireframe = source.wireframe;
   target.normalScale.copy(source.normalScale);
 }

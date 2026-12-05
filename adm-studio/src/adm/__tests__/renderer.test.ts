@@ -3195,8 +3195,8 @@ describe('Material shader WebGL sampling', () => {
     const system = doc.materials?.[0]?.extensions?.ADM_material_system_v1;
     assert.ok(system);
     system.features = [{
-      id: 'adm.feature.anti_tiling', version: '1.0.0', instanceId: 'anti',
-      required: true, parameters: {},
+      id: 'adm.feature.material_displacement', version: '1.0.0', instanceId: 'displacement',
+      required: true, parameters: { enabled: true, scale_m: 0.1, max_displacement_m: 0.1 },
     }];
     doc.extensionsUsed = [...new Set([...(doc.extensionsUsed ?? []), 'ADM_material_system_v1'])];
     doc.extensionsRequired = [...new Set([...(doc.extensionsRequired ?? []), 'ADM_material_system_v1'])];
@@ -3208,7 +3208,7 @@ describe('Material shader WebGL sampling', () => {
     await page.locator('input[accept*=".adm"]').setInputFiles({
       name: 'required.adm', mimeType: 'application/octet-stream', buffer: Buffer.from(fixture),
     });
-    const alert = page.getByRole('alert').filter({ hasText: 'adm.feature.anti_tiling' });
+    const alert = page.getByRole('alert').filter({ hasText: 'adm.feature.material_displacement' });
     await alert.waitFor({ state: 'visible', timeout: 10000 });
     assert.match(await alert.innerText(), /renderer nepodporuje požadované funkce materiálu/);
 
@@ -3219,7 +3219,7 @@ describe('Material shader WebGL sampling', () => {
     await page.locator('input[accept*=".adm"]').setInputFiles({
       name: 'optional.adm', mimeType: 'application/octet-stream', buffer: Buffer.from(fixture),
     });
-    const warning = page.getByRole('status').filter({ hasText: 'MATERIAL_ANTI_TILING_OMITTED' });
+    const warning = page.getByRole('status').filter({ hasText: 'MATERIAL_DISPLACEMENT_UNSUPPORTED' });
     await warning.waitFor({ state: 'visible', timeout: 10000 });
     assert.equal(await alert.count(), 0);
 
@@ -3668,7 +3668,8 @@ describe('Material shader WebGL sampling', () => {
       const renderer = new THREE.WebGLRenderer({ antialias: false });
       const target = new THREE.WebGLRenderTarget(16, 16);
       const scene = new THREE.Scene();
-      const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+      scene.add(new THREE.AmbientLight(0xffffff, 1));
+      const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 100);
       camera.position.z = 2;
       const geometry = new THREE.PlaneGeometry(2, 2);
       const uv = geometry.getAttribute('uv');
@@ -3682,7 +3683,9 @@ describe('Material shader WebGL sampling', () => {
       geometry.setAttribute('aAdmUv0', uv.clone());
       geometry.setAttribute('aAdmUv1', uv.clone());
       const render = (family: string, strength: number, probe: string, visible = true,
-        withBaseNormal = true, frame = 'regular', uvAnimation = '') => {
+        withBaseNormal = true, frame = 'regular', uvAnimation = '',
+        distanceLod?: [number, number, number], cameraDistance = 2, detailAlbedoOnly = false) => {
+        camera.position.z = cameraDistance;
         for (let i = 0; i < uv.count; i++) {
           normalUv.setXY(i, frame === 'degenerate' ? 0.25
             : (frame === 'mirrored' ? 1 - uv.getX(i) : uv.getX(i)) * 0.4 + 0.05,
@@ -3699,9 +3702,17 @@ describe('Material shader WebGL sampling', () => {
           extensions: { ADM_material_system_v1: { version: '1.0.0', family: familyPayload,
             features: [{ id: 'adm.feature.detail_maps', version: '1.0.0', instanceId: 'detail',
               required: false, parameters: {
-                albedo_texture: { index: 0, texCoord: 7 }, normal_texture: { index: 2, texCoord: 6 },
-                roughness_texture: { index: 3, texCoord: 2 }, scale: [1, 1], strength,
-              } }, ...(uvAnimation ? [{
+                albedo_texture: { index: 0, texCoord: 7 },
+                normal_texture: detailAlbedoOnly ? null : { index: 2, texCoord: 6 },
+                roughness_texture: detailAlbedoOnly ? null : { index: 3, texCoord: 2 },
+                scale: [1, 1], strength,
+              } }, ...(distanceLod ? [{
+                id: 'adm.feature.material_distance_lod', version: '1.0.0', instanceId: 'distance',
+                required: false, parameters: {
+                  near_distance_m: distanceLod[0], far_distance_m: distanceLod[1],
+                  transition_width_m: distanceLod[2],
+                },
+              }] : []), ...(uvAnimation ? [{
                 id: 'adm.feature.uv_transform', version: '1.0.0', instanceId: 'uv', required: true,
                 parameters: uvAnimation === 'rotate' ? { rotation_radians: Math.PI / 2 } : {},
               }] : [])], vertexBindings: [],
@@ -3727,17 +3738,19 @@ describe('Material shader WebGL sampling', () => {
           hasVertexControlMesh: false, tintMode: 'MULTIPLY', tintOffset: 0,
           normalMultiplier: 1, reflectionMultiplier: 1, wetnessOffset: 0,
         });
-        const compile = built.material.onBeforeCompile;
-        const key = built.material.customProgramCacheKey.bind(built.material);
-        built.material.customProgramCacheKey = () => `${key()}_detail_${probe}`;
-        built.material.onBeforeCompile = (shader: { fragmentShader: string }, activeRenderer: unknown) => {
-          compile(shader, activeRenderer);
-          const output = probe === 'normal' ? 'normal * 0.5 + 0.5'
-            : probe === 'roughness' ? 'vec3(material.roughness)' : 'diffuseColor.rgb';
-          shader.fragmentShader = shader.fragmentShader
-            .replace('#include <opaque_fragment>', `gl_FragColor = vec4(${output}, 1.0);`)
-            .replace('#include <colorspace_fragment>', '');
-        };
+        if (probe !== 'lit') {
+          const compile = built.material.onBeforeCompile;
+          const key = built.material.customProgramCacheKey.bind(built.material);
+          built.material.customProgramCacheKey = () => `${key()}_detail_${probe}`;
+          built.material.onBeforeCompile = (shader: { fragmentShader: string }, activeRenderer: unknown) => {
+            compile(shader, activeRenderer);
+            const output = probe === 'normal' ? 'normal * 0.5 + 0.5'
+              : probe === 'roughness' ? 'vec3(material.roughness)' : 'diffuseColor.rgb';
+            shader.fragmentShader = shader.fragmentShader
+              .replace('#include <opaque_fragment>', `gl_FragColor = vec4(${output}, 1.0);`)
+              .replace('#include <colorspace_fragment>', '');
+          };
+        }
         const mesh = new THREE.Mesh(geometry, built.material);
         scene.add(mesh);
         renderer.setRenderTarget(target);
@@ -3756,6 +3769,20 @@ describe('Material shader WebGL sampling', () => {
           roughness: render(family, 1, 'roughness'),
           normal: render(family, 1, 'normal'),
           baseNormal: render(family, 0, 'normal'),
+          distanceNear: family === 'standard_pbr'
+            ? render(family, 1, 'color', true, true, 'regular', '', [0, 20, 8], 4) : null,
+          distanceTransition: family === 'standard_pbr'
+            ? render(family, 1, 'color', true, true, 'regular', '', [0, 20, 8], 16) : null,
+          distanceFar: family === 'standard_pbr'
+            ? render(family, 1, 'color', true, true, 'regular', '', [0, 20, 8], 20) : null,
+          litBase: family === 'standard_pbr' ? render(family, 0, 'lit', true, true, 'regular', '', undefined, 2, true) : null,
+          litDetail: family === 'standard_pbr' ? render(family, 1, 'lit', true, true, 'regular', '', undefined, 2, true) : null,
+          litDistanceNear: family === 'standard_pbr'
+            ? render(family, 1, 'lit', true, true, 'regular', '', [0, 20, 8], 4, true) : null,
+          litDistanceTransition: family === 'standard_pbr'
+            ? render(family, 1, 'lit', true, true, 'regular', '', [0, 20, 8], 16, true) : null,
+          litDistanceFar: family === 'standard_pbr'
+            ? render(family, 1, 'lit', true, true, 'regular', '', [0, 20, 8], 20, true) : null,
           standaloneNormal: render(family, 1, 'normal', true, false),
           mirroredNormal: render(family, 1, 'normal', true, true, 'mirrored'),
           degenerateNormal: render(family, 1, 'normal', true, true, 'degenerate'),
@@ -3781,6 +3808,10 @@ describe('Material shader WebGL sampling', () => {
       pbr: '/src/adm/pbrMaterial.ts', viewport: '/src/adm/viewportShader.ts' });
 
     const srgb = (value: number) => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+    const linearChannel = (value: number) => {
+      const channel = value / 255;
+      return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+    };
     const normalize = (v: number[]) => {
       const length = Math.hypot(...v);
       return v.map((component) => component / length);
@@ -3797,6 +3828,35 @@ describe('Material shader WebGL sampling', () => {
     mirrored[0] *= -1;
     const rotated = [detailNormal[1], -detailNormal[0], detailNormal[2]];
     for (const sample of result) {
+      if (sample.family === 'standard_pbr') {
+        if (!sample.litBase || !sample.litDetail || !sample.litDistanceNear
+          || !sample.litDistanceTransition || !sample.litDistanceFar
+          || !sample.distanceNear || !sample.distanceTransition || !sample.distanceFar) {
+          throw new Error('Standard PBR distance LOD samples must render pixels');
+        }
+        for (let channel = 0; channel < 3; channel++) {
+          const base = linearChannel(sample.litBase[channel]);
+          const detail = linearChannel(sample.litDetail[channel]);
+          const transition = linearChannel(sample.litDistanceTransition[channel]);
+          const transitionAmount = (base - transition) / (base - detail);
+          assert.ok(sample.litBase[channel] > sample.litDetail[channel],
+            `${sample.family} detail albedo changes final lit color`);
+          assert.ok(Math.abs(sample.litDistanceNear[channel] - sample.litDetail[channel]) <= 2,
+            `${sample.family} lit detail remains at near distance`);
+          assert.ok(Math.abs(sample.litDistanceFar[channel] - sample.litBase[channel]) <= 2,
+            `${sample.family} lit detail fades out beyond the far distance`);
+          assert.ok(transitionAmount > 0.25 && transitionAmount < 0.75,
+            `${sample.family} lit detail crossfades at the transition midpoint while preserving specular light: ${transitionAmount}`);
+          const halfway = sample.hiddenColor[channel]
+            + (sample.color[channel] - sample.hiddenColor[channel]) * 0.5;
+          assert.ok(Math.abs(sample.distanceNear[channel] - sample.color[channel]) <= 2,
+            `${sample.family} retains detail maps before the distance transition`);
+          assert.ok(Math.abs(sample.distanceFar[channel] - sample.hiddenColor[channel]) <= 2,
+            `${sample.family} removes detail maps beyond the distance range`);
+          assert.ok(Math.abs(sample.distanceTransition[channel] - halfway) <= 2,
+            `${sample.family} smoothly fades detail maps at the transition midpoint`);
+        }
+      }
       assert.ok(Math.abs(sample.color[0] - Math.round(0.8 * srgb(128 / 255) * 255)) <= 2,
         `${sample.family} detail albedo: ${JSON.stringify(sample)}`);
       assert.ok(Math.abs(sample.roughness[0] - Math.round(0.8 * 128 / 255 * 255)) <= 2,
@@ -3826,6 +3886,161 @@ describe('Material shader WebGL sampling', () => {
           `${sample.family} resets detail UV animation`);
       }
     }
+  });
+
+  it('samples Standard PBR base color with triplanar, anti-tiling, and stochastic taps', async () => {
+    const result = await page.evaluate(async (urls) => {
+      const THREE = await import(urls.three);
+      const pbr = await import(urls.pbr);
+      const viewport = await import(urls.viewport);
+      const texture = new THREE.DataTexture(new Uint8Array([
+        255, 0, 0, 255, 0, 255, 0, 255,
+        0, 0, 255, 255, 255, 255, 0, 255,
+      ]), 2, 2, THREE.RGBAFormat, THREE.UnsignedByteType);
+      texture.minFilter = THREE.NearestFilter;
+      texture.magFilter = THREE.NearestFilter;
+      texture.generateMipmaps = false;
+      texture.needsUpdate = true;
+      const images = [{
+        imageIndex: 0, previewUrl: 'triplanar-test', threeTexture: texture,
+        clonedTextures: [] as import('three').Texture[],
+      }];
+      const doc = {
+        asset: {}, scene: 0, scenes: [], nodes: [], meshes: [], bufferViews: [], accessors: [],
+        textures: [{ source: 0, sampler: 0 }], samplers: [{ magFilter: 'NEAREST', minFilter: 'NEAREST' }],
+      };
+      const renderer = new THREE.WebGLRenderer({ antialias: false });
+      const target = new THREE.WebGLRenderTarget(16, 16);
+      const scene = new THREE.Scene();
+      const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+      camera.position.z = 2;
+      const geometry = new THREE.PlaneGeometry(2, 2);
+      geometry.setAttribute('aAdmWaterUv1', geometry.getAttribute('uv').clone());
+      geometry.setAttribute('aAdmColor0', new THREE.Float32BufferAttribute(
+        new Array(geometry.getAttribute('position').count * 4).fill(1), 4));
+      geometry.setAttribute('aAdmColor1', geometry.getAttribute('aAdmColor0').clone());
+      geometry.setAttribute('aAdmMsMissingColors', new THREE.Float32BufferAttribute(
+        new Array(geometry.getAttribute('position').count * 4).fill(0), 4));
+      const render = (
+        space: 'UV' | 'OBJECT' | 'WORLD' | 'ANTI_TILING' | 'ANTI_TILING_HIGH'
+          | 'STOCHASTIC' | 'STOCHASTIC_HIGH' | 'STOCHASTIC_ZERO',
+        showTextures = true,
+      ) => {
+        const enabled = space !== 'UV';
+        const antiTiling = space === 'ANTI_TILING' || space === 'ANTI_TILING_HIGH';
+        const stochastic = space.startsWith('STOCHASTIC');
+        const admMat = {
+          baseColorFactor: [1, 1, 1, 1],
+          baseColorTexture: { index: 0 },
+          extensions: enabled ? { ADM_material_system_v1: {
+            version: '1.0.0',
+            family: { id: 'adm.family.standard_pbr', version: '1.0.0', parameters: {} },
+            features: [{
+              id: antiTiling ? 'adm.feature.anti_tiling'
+                : stochastic ? 'adm.feature.stochastic_sampling' : 'adm.feature.triplanar_projection',
+              version: '1.0.0', instanceId: antiTiling ? 'anti' : stochastic ? 'stochastic' : 'projection',
+              required: false,
+              parameters: antiTiling
+                ? { seed: space === 'ANTI_TILING_HIGH' ? 0xFFFFFFFF : 37, cell_size: 1, strength: 1 }
+                : stochastic
+                  ? {
+                    seed: space === 'STOCHASTIC_HIGH' ? 0xFFFFFFFF : 37,
+                    cell_size: 1, offset_strength: 0.65, blend_sharpness: 2,
+                    variation_strength: space === 'STOCHASTIC_ZERO' ? 0 : 1,
+                  }
+                : { space, scale: 1, blend_power: 4 },
+            }],
+            vertexBindings: [],
+          } } : undefined,
+        };
+        const built = pbr.buildAdmPbrMaterial(admMat, doc, images, showTextures);
+        const uniforms = viewport.createAdmMaterialShaderUniforms();
+        viewport.attachAdmShaderToMaterial(built.material, uniforms, admMat);
+        const compile = built.material.onBeforeCompile;
+        const key = built.material.customProgramCacheKey.bind(built.material);
+        built.material.customProgramCacheKey = () => `${key()}_triplanar_probe`;
+        built.material.onBeforeCompile = (shader: { fragmentShader: string }, activeRenderer: unknown) => {
+          compile(shader, activeRenderer);
+          shader.fragmentShader = shader.fragmentShader
+            .replace('#include <opaque_fragment>', 'gl_FragColor = vec4(diffuseColor.rgb, 1.0);')
+            .replace('#include <colorspace_fragment>', '');
+        };
+        const mesh = new THREE.Mesh(geometry, built.material);
+        const translation = space === 'WORLD' ? 0.5 : 0;
+        mesh.position.x = translation;
+        camera.position.x = translation;
+        scene.add(mesh);
+        renderer.setRenderTarget(target);
+        renderer.render(scene, camera);
+        const sample = new Uint8Array(4);
+        renderer.readRenderTargetPixels(target, 8, 8, 1, 1, sample);
+        scene.remove(mesh);
+        const shaderUniforms = built.material.userData.admMaterialSystemUniforms;
+        const antiTilingParams = shaderUniforms
+          ? shaderUniforms.uAdmAntiTilingParams.value.toArray() : null;
+        const stochasticParams = shaderUniforms
+          ? shaderUniforms.uAdmStochasticParams.value.toArray() : null;
+        const stochasticEnabled = shaderUniforms
+          ? shaderUniforms.uAdmStochasticEnabled.value : null;
+        built.material.dispose();
+        viewport.disposeAdmMaterialShaderUniforms(uniforms);
+        return { color: Array.from(sample), antiTilingParams, stochasticParams, stochasticEnabled };
+      };
+      try {
+        const antiTiling = render('ANTI_TILING');
+        const antiTilingHighSeed = render('ANTI_TILING_HIGH');
+        const stochastic = render('STOCHASTIC');
+        const stochasticHighSeed = render('STOCHASTIC_HIGH');
+        return {
+          uv: render('UV').color,
+          object: render('OBJECT').color,
+          world: render('WORLD').color,
+          antiTiling: antiTiling.color,
+          antiTilingParams: antiTiling.antiTilingParams,
+          antiTilingHighSeed: antiTilingHighSeed.color,
+          stochastic: stochastic.color,
+          stochasticParams: stochastic.stochasticParams,
+          stochasticEnabled: stochastic.stochasticEnabled,
+          stochasticHighSeed: stochasticHighSeed.color,
+          stochasticZero: render('STOCHASTIC_ZERO').color,
+          antiTilingHidden: render('ANTI_TILING', false).color,
+          hidden: render('OBJECT', false).color,
+        };
+      } finally {
+        target.dispose();
+        geometry.dispose();
+        renderer.dispose();
+        images[0].clonedTextures.forEach((clone) => clone.dispose());
+        texture.dispose();
+      }
+    }, { three: '/node_modules/three/build/three.module.js',
+      pbr: '/src/adm/pbrMaterial.ts', viewport: '/src/adm/viewportShader.ts' });
+
+    assert.deepEqual(result.uv, [255, 255, 0, 255]);
+    assert.deepEqual(result.object, [255, 0, 0, 255]);
+    assert.deepEqual(result.world, [0, 255, 0, 255]);
+    assert.deepEqual(result.antiTilingParams, [1, 1, 1]);
+    assert.ok(Math.abs(result.antiTiling[0] - 116) <= 2, JSON.stringify(result.antiTiling));
+    assert.ok(Math.abs(result.antiTiling[1] - 116) <= 2);
+    assert.ok(Math.abs(result.antiTiling[2] - 139) <= 2);
+    assert.deepEqual(result.antiTiling.slice(3), [255]);
+    assert.ok(Math.abs(result.antiTilingHighSeed[0] - 139) <= 2);
+    assert.ok(Math.abs(result.antiTilingHighSeed[1] - 129) <= 2);
+    assert.ok(Math.abs(result.antiTilingHighSeed[2] - 63) <= 2);
+    assert.deepEqual(result.antiTilingHighSeed.slice(3), [255]);
+    assert.deepEqual(result.stochasticParams, [1, 0.65, 2, 1]);
+    assert.equal(result.stochasticEnabled, 1);
+    assert.ok(Math.abs(result.stochastic[0] - 193) <= 2, JSON.stringify(result.stochastic));
+    assert.ok(Math.abs(result.stochastic[1] - 104) <= 2);
+    assert.ok(Math.abs(result.stochastic[2] - 62) <= 2);
+    assert.deepEqual(result.stochastic.slice(3), [255]);
+    assert.ok(Math.abs(result.stochasticHighSeed[0] - 132) <= 2);
+    assert.ok(Math.abs(result.stochasticHighSeed[1] - 132) <= 2);
+    assert.ok(Math.abs(result.stochasticHighSeed[2] - 123) <= 2);
+    assert.deepEqual(result.stochasticHighSeed.slice(3), [255]);
+    assert.deepEqual(result.stochasticZero, [255, 255, 0, 255]);
+    assert.deepEqual(result.antiTilingHidden, [255, 255, 255, 255]);
+    assert.deepEqual(result.hidden, [255, 255, 255, 255]);
   });
 
   it('renders masked surface effects after standard and layered composition', async () => {
@@ -4495,6 +4710,10 @@ describe('Material shader WebGL sampling', () => {
       renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
       const scene = new THREE.Scene();
       scene.background = new THREE.Color(0);
+      renderer.setClearColor(0x271828, 0.35);
+      const originalBackground = scene.background;
+      const originalClearColor = renderer.getClearColor(new THREE.Color()).clone();
+      const originalClearAlpha = renderer.getClearAlpha();
       const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 30);
       camera.position.set(0, 0, 3);
       camera.lookAt(0, 0, 0);
@@ -4517,16 +4736,35 @@ describe('Material shader WebGL sampling', () => {
       const reflection = pass.render(renderer, scene, camera, water, [waterMaterial, waterMaterial]);
       if (!reflection.available) throw new Error(reflection.reason);
       const restored = renderer.getRenderTarget() === previousTarget && waterMaterial.visible
-        && renderer.clippingPlanes === clipping;
+        && renderer.clippingPlanes === clipping && scene.background === originalBackground
+        && renderer.getClearColor(new THREE.Color()).equals(originalClearColor)
+        && renderer.getClearAlpha() === originalClearAlpha;
       const outputScene = new THREE.Scene();
       const outputCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
       outputCamera.position.z = 1;
-      outputScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2),
-        new THREE.MeshBasicMaterial({ map: reflection.texture })));
-      renderer.setRenderTarget(previousTarget);
-      renderer.render(outputScene, outputCamera);
-      const pixels = new Uint8Array(64 * 64 * 4);
-      renderer.readRenderTargetPixels(previousTarget, 0, 0, 64, 64, pixels);
+      const outputGeometry = new THREE.PlaneGeometry(2, 2);
+      const outputMaterial = new THREE.ShaderMaterial({
+        uniforms: { reflection: { value: reflection.texture } },
+        vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+        fragmentShader: 'uniform sampler2D reflection; varying vec2 vUv; void main() { gl_FragColor = texture2D(reflection, vUv); }',
+      });
+      outputScene.add(new THREE.Mesh(outputGeometry, outputMaterial));
+      const renderReflection = () => {
+        const clearColor = renderer.getClearColor(new THREE.Color()).clone();
+        const clearAlpha = renderer.getClearAlpha();
+        try {
+          renderer.setClearColor(0x000000, 0);
+          renderer.setRenderTarget(previousTarget);
+          renderer.clear();
+          renderer.render(outputScene, outputCamera);
+          const pixels = new Uint8Array(64 * 64 * 4);
+          renderer.readRenderTargetPixels(previousTarget, 0, 0, 64, 64, pixels);
+          return pixels;
+        } finally {
+          renderer.setClearColor(clearColor, clearAlpha);
+        }
+      };
+      let pixels = renderReflection();
       const reflectedCamera = mirroredWaterCamera(camera, new THREE.Plane(new THREE.Vector3(0, 0, 1), 0));
       const reflectedPoint = red.position.clone().project(reflectedCamera);
       const x = Math.floor((reflectedPoint.x * 0.5 + 0.5) * 64);
@@ -4544,8 +4782,7 @@ describe('Material shader WebGL sampling', () => {
       red.position.x = 0;
       const orthoReflection = pass.render(renderer, scene, orthographic, water, [waterMaterial]);
       if (!orthoReflection.available) throw new Error(orthoReflection.reason);
-      renderer.render(outputScene, outputCamera);
-      renderer.readRenderTargetPixels(previousTarget, 0, 0, 64, 64, pixels);
+      pixels = renderReflection();
       const orthoPixel = [...pixels.slice((32 * 64 + 32) * 4, (32 * 64 + 32) * 4 + 4)];
       waterMaterial.userData.admMaterialSystemUniforms = { uAdmWaterFlowParams: { value: { w: 0.1 } } };
       const displaced = pass.render(renderer, scene, camera, water, [waterMaterial]);
@@ -4564,19 +4801,25 @@ describe('Material shader WebGL sampling', () => {
       } catch (error) {
         if (!(error instanceof Error) || error.message !== 'reflection failure') throw error;
         restoredOnError = renderer.getRenderTarget() === previousTarget && waterMaterial.visible
-          && renderer.clippingPlanes === clipping;
+          && renderer.clippingPlanes === clipping && scene.background === originalBackground
+          && renderer.getClearColor(new THREE.Color()).equals(originalClearColor)
+          && renderer.getClearAlpha() === originalClearAlpha;
       }
       pass.dispose();
       previousTarget.dispose();
+      outputGeometry.dispose();
+      outputMaterial.dispose();
       renderer.dispose();
       return { pixel, center, waterPixel, orthoPixel, originalX, restored, restoredOnError,
         displaced, unclippedShader };
     }, { three: '/node_modules/three/build/three.module.js', reflection: '/src/adm/waterReflection.ts' });
     assert.ok(result.originalX > 1, 'reflection includes an object outside the original view');
     assert.ok(result.pixel[0] > 200 && result.pixel[2] < 5, `off-screen object is reflected: ${result.pixel}`);
+    assert.ok(result.pixel[3] > 250, `reflected geometry is covered: ${result.pixel}`);
     assert.ok(result.waterPixel[0] > 200, `water point samples its reflected object: ${result.waterPixel}`);
     assert.ok(result.orthoPixel[0] > 200 && result.orthoPixel[2] < 5, `orthographic reflection clips correctly: ${result.orthoPixel}`);
     assert.ok(result.center[2] < 5, `geometry on the opposite side of the water plane is clipped: ${result.center}`);
+    assert.ok(result.center[3] < 5, `uncovered reflection remains transparent: ${result.center}`);
     assert.ok(result.restored, 'target, clipping planes, and duplicate water material visibility are restored');
     assert.ok(result.restoredOnError, 'renderer state is restored after a render failure');
     assert.ok(!result.displaced.available && result.displaced.reason.includes('Displaced water'));
@@ -4902,7 +5145,11 @@ describe('Material shader WebGL sampling', () => {
       const secondWater = new THREE.Mesh(geometry, built.material);
       secondWater.position.x = 0.5;
       const scene = new THREE.Scene();
-      scene.add(water, secondWater);
+      const reflectionMaterial = new THREE.MeshBasicMaterial({ color: 0xff0000, side: THREE.DoubleSide });
+      const reflectionGeometry = new THREE.PlaneGeometry(2, 2);
+      const reflectionObject = new THREE.Mesh(reflectionGeometry, reflectionMaterial);
+      reflectionObject.position.z = 1;
+      scene.add(water, secondWater, reflectionObject);
       const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
       camera.position.z = 3;
       camera.lookAt(0, 0, 0);
@@ -4912,7 +5159,7 @@ describe('Material shader WebGL sampling', () => {
       const output = new THREE.WebGLRenderTarget(32, 32);
       const pass = new AdmWaterScenePass();
       const render = (color: number, arena: boolean) => {
-        scene.background = new THREE.Color(color);
+        reflectionMaterial.color.setHex(color);
         if (arena) {
           prepareArenaWaterScene(pass, renderer, scene, camera,
             [{ admMaterials: [admMat], materials: [built.material] }], 2);
@@ -4926,8 +5173,13 @@ describe('Material shader WebGL sampling', () => {
           reflectionTexture: reflection.texture, reflectionWorldToTexture: reflection.worldToTexture,
           viewportSize: new THREE.Vector2(32, 32), camera,
         });
-        renderer.setRenderTarget(output);
-        renderer.render(scene, camera);
+        reflectionObject.visible = false;
+        try {
+          renderer.setRenderTarget(output);
+          renderer.render(scene, camera);
+        } finally {
+          reflectionObject.visible = true;
+        }
         return [8, 24].map((x) => {
           const pixel = new Uint8Array(4);
           renderer.readRenderTargetPixels(output, x, 16, 1, 1, pixel);
@@ -4941,8 +5193,13 @@ describe('Material shader WebGL sampling', () => {
         reflectionTexture: null, reflectionWorldToTexture: null,
       });
       const disabled = built.material.userData.admWaterRuntimeResourcesAvailable.reflection;
-      renderer.setRenderTarget(output);
-      renderer.render(scene, camera);
+      reflectionObject.visible = false;
+      try {
+        renderer.setRenderTarget(output);
+        renderer.render(scene, camera);
+      } finally {
+        reflectionObject.visible = true;
+      }
       const fallback = new Uint8Array(4);
       renderer.readRenderTargetPixels(output, 16, 16, 1, 1, fallback);
       let rejectsIncomplete = false;
@@ -4955,7 +5212,8 @@ describe('Material shader WebGL sampling', () => {
       }
       incompleteTexture.dispose();
       const notice = pass.reflectionNotice;
-      pass.dispose(); output.dispose(); geometry.dispose(); built.material.dispose(); renderer.dispose();
+      pass.dispose(); output.dispose(); geometry.dispose(); reflectionGeometry.dispose();
+      reflectionMaterial.dispose(); built.material.dispose(); renderer.dispose();
       return { red, blue, fallback: [...fallback], enabled, disabled, rejectsIncomplete,
         notice };
     }, { three: '/node_modules/three/build/three.module.js',
@@ -4995,6 +5253,8 @@ describe('Material shader WebGL sampling', () => {
         shader.uniforms.uAdmTestWaterNormal = { value: probeNormal };
         shader.fragmentShader = shader.fragmentShader
           .replace('#include <common>', '#include <common>\nuniform vec3 uAdmTestWaterNormal;')
+          .replace('#include <lights_fragment_end>',
+            '#include <lights_fragment_end>\n          reflectedLight.indirectSpecular = vec3(0.0, 0.0, 1.0);')
           .replace(
             '// Dedicated Water Fresnel, depth-dependent absorption, and shoreline foam',
             'normal = normalize(uAdmTestWaterNormal);\n          // Dedicated Water Fresnel, depth-dependent absorption, and shoreline foam',
@@ -5056,7 +5316,7 @@ describe('Material shader WebGL sampling', () => {
       pixel.some((channel, component) => Math.abs(channel - result.distorted[index][component]) > 20));
     assert.ok(changedByWave, `wave normal changes reflection samples: ${JSON.stringify(result)}`);
     assert.ok(result.distorted[5][2] > 200,
-      `a displaced sample at the render-target edge clamps instead of dropping reflection: ${result.distorted[5]}`);
+      `uncovered samples retain the environment reflection at the render-target edge: ${result.distorted[5]}`);
     const smoothRed = result.smooth[2][0];
     const roughRed = result.rough[2][0];
     assert.ok(roughRed < smoothRed - 20,

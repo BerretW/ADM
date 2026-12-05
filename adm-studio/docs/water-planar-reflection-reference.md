@@ -24,8 +24,13 @@ orthographic projection and mirrors horizontal view offsets.
 ## Scene pass and sampling
 
 The pass hides the supplied water materials, clips scene geometry on the far
-side of the plane, and renders into a color target. It returns the texture and
-a matrix that maps a world-space water point to projected texture coordinates:
+side of the plane, and renders into a color target. It clears to transparent
+and suppresses a flat color background, while retaining texture backgrounds
+and `scene.environment`. The water shader uses target alpha as coverage: it
+blends covered planar samples with the material's indirect-specular
+environment response where no reflected geometry is present. It returns the
+texture and a matrix that maps a world-space water point to projected texture
+coordinates:
 
 ```text
 texture_position = bias * reflected_projection * reflected_view * world_position
@@ -65,12 +70,13 @@ mesh participates in both passes and receives the updated shared time.
 The shader applies the sampled reflection with a Schlick Fresnel weight. It
 offsets the projected sample by up to three render-target pixels using the
 view-space wave normal and clamps the displaced sample to the render-target
-edge. It approximates rough reflection with four neighboring
-samples whose radius grows to four pixels as roughness approaches one. This
-fixed-kernel filter is a preview approximation, not a microfacet-integrated
-environment response. The planar pass also cannot reflect objects outside its
-clipped view, and it does not establish complete water support or WebGPU
-coverage.
+edge. It approximates rough reflection with four neighboring samples whose
+radius grows to four pixels as roughness approaches one. It normalizes the
+filtered color by its accumulated coverage to avoid dark edges where the
+transparent target has no reflected geometry. This fixed-kernel filter is a
+preview approximation, not a microfacet-integrated environment response. The
+planar pass also cannot reflect objects outside its clipped view, and it does
+not establish complete water support or WebGPU coverage.
 
 The WebGL water shader samples wave, flow, and foam textures from their
 individual authored UV sets. Material-system textures that select the same
