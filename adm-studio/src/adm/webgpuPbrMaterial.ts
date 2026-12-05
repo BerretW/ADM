@@ -1,6 +1,7 @@
 import * as THREE from 'three/webgpu';
-import { attribute, cameraViewMatrix, cos, diffuseColor, float, materialClearcoat, materialColor, materialIOR, materialMetalness, materialNormal, materialReference, materialRoughness, materialSpecularColor, materialSpecularIntensity, metalness, min, mix, negateOnBackSide, normalLocal, normalMap, normalViewGeometry, normalWorldGeometry, positionLocal, positionWorld, pow2, reference, select, sin, specularColor, specularColorBlended, specularF90, texture, transformNormalToView, uniform, uv, vec2, vec3, vec4 } from 'three/tsl';
+import { attribute, cameraFar, cameraNear, cameraViewMatrix, cos, depth, diffuseColor, float, linearDepth, materialClearcoat, materialColor, materialIOR, materialMetalness, materialNormal, materialReference, materialRoughness, materialSpecularColor, materialSpecularIntensity, metalness, min, mix, negateOnBackSide, normalLocal, normalMap, normalViewGeometry, normalWorldGeometry, positionLocal, positionView, positionWorld, pow2, reflector, reference, screenUV, select, sin, specularColor, specularColorBlended, specularF90, texture, transformNormalToView, uniform, uv, vec2, vec3, vec4, viewportDepthTexture, viewportSafeUV, viewportSharedTexture, viewportSize } from 'three/tsl';
 import { isPhysicalMaterial, type AdmPbrTextureMaps } from './pbrMaterial';
+import { planarWaterMeshesSharePlane } from './waterReflection';
 import type { AdmMaterial, AdmMaterialSystemFeature, AdmVertexControlExt } from './types';
 import { OFFICIAL_SHADERS_MAP } from './shaders';
 import { decodeMaterialSystemAnimationValue, type MaterialSystemAnimationOverride } from './materialSystemAnimation';
@@ -23,6 +24,8 @@ export const ADM_WEBGPU_SUPPORTED_FEATURES = [
   'adm.feature.uv_transform', 'adm.feature.triplanar_projection', 'adm.feature.anti_tiling',
   'adm.feature.stochastic_sampling',
   'adm.feature.material_distance_lod',
+  'adm.feature.water_waves', 'adm.feature.water_flow', 'adm.feature.water_foam',
+  'adm.feature.water_depth_absorption',
 ] as const;
 
 const supportedFeatures = new Set<string>(ADM_WEBGPU_SUPPORTED_FEATURES);
@@ -39,6 +42,47 @@ export type AdmVertexControlAnimationValues = Partial<Record<
   'tintOffset' | 'normalMultiplier' | 'reflectionMultiplier' | 'wetnessOffset',
   number
 >>;
+
+export interface AdmWebGpuPbrMaterialOptions {
+  enablePlanarWaterReflection?: boolean;
+  enableScreenSpaceWaterRefraction?: boolean;
+}
+
+export function attachAdmWebGpuWaterReflectionTargets(
+  scene: THREE.Scene,
+  targetsByMaterial: ReadonlyMap<THREE.Material, THREE.Object3D>,
+): THREE.Object3D[] {
+  const meshesByMaterial = new Map<THREE.Material, THREE.Mesh[]>();
+  scene.traverse((object) => {
+    if (!('isMesh' in object) || object.isMesh !== true) return;
+    const mesh = object as THREE.Mesh;
+    const objectMaterials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    for (const material of objectMaterials) {
+      if (!targetsByMaterial.has(material)) continue;
+      const meshes = meshesByMaterial.get(material);
+      if (meshes) meshes.push(mesh);
+      else meshesByMaterial.set(material, [mesh]);
+    }
+  });
+
+  const pending: Array<{ mesh: THREE.Mesh; target: THREE.Object3D }> = [];
+  for (const [material, target] of targetsByMaterial) {
+    const meshes = meshesByMaterial.get(material);
+    if (!meshes?.length) continue;
+    if (!planarWaterMeshesSharePlane(meshes)) {
+      throw new Error('WebGPU planar water reflections require planar, coplanar, non-deforming water meshes.');
+    }
+    if (pending.length >= 4) {
+      throw new Error('WebGPU water reflections are limited to four planar water surfaces.');
+    }
+    pending.push({ mesh: meshes[0], target });
+  }
+  const attached = pending.map(({ mesh, target }) => {
+    mesh.add(target);
+    return target;
+  });
+  return attached;
+}
 
 export function createAdmVertexControlF0Node(
   baseF0: THREE.Node<'vec3'>,
@@ -149,6 +193,7 @@ function imageDimensions(textureMap: THREE.Texture): [number, number] {
 
 export function createAdmWebGpuPbrMaterial(
   adm: AdmMaterial, source: THREE.MeshStandardMaterial, maps: AdmPbrTextureMaps,
+  options: AdmWebGpuPbrMaterialOptions = {},
 ) {
   const isCoreV21 = adm.shader?.id === 'adm.pbr.metallic_roughness' && adm.shader.version === '2.1.0';
   if (adm.shader && (adm.shader.id !== 'adm.pbr.metallic_roughness'
@@ -177,9 +222,41 @@ export function createAdmWebGpuPbrMaterial(
     throw new Error('Invalid ADM_vertex_control_v1.tintMode');
   }
   const system = adm.extensions?.ADM_material_system_v1;
-  if (system && (system.version !== '1.0.0' || system.family.id !== 'adm.family.standard_pbr'
-    || system.family.version !== '1.0.0' || Object.keys(system.family.parameters).length > 0)) {
-    throw new Error('WebGPU preview supports only the Standard PBR material family');
+  const isWater = system?.family.id === 'adm.family.water';
+  if ((options.enablePlanarWaterReflection !== undefined
+    && typeof options.enablePlanarWaterReflection !== 'boolean')
+    || (options.enableScreenSpaceWaterRefraction !== undefined
+      && typeof options.enableScreenSpaceWaterRefraction !== 'boolean')) {
+    throw new Error('Invalid WebGPU Water scene-resource option');
+  }
+  if ((options.enablePlanarWaterReflection || options.enableScreenSpaceWaterRefraction) && !isWater) {
+    throw new Error('Water scene resources can only be enabled for the Water surface family');
+  }
+  if (isWater && vertexControl) {
+    throw new Error('WebGPU Water does not support ADM_vertex_control_v1');
+  }
+  if (system && (system.version !== '1.0.0'
+    || (!isWater && (system.family.id !== 'adm.family.standard_pbr'
+      || system.family.version !== '1.0.0' || Object.keys(system.family.parameters).length > 0))
+    || (isWater && system.family.version !== '1.0.0'))) {
+    throw new Error('WebGPU preview supports Standard PBR and the bounded Water surface family');
+  }
+  const waterParameters = isWater ? system!.family.parameters : {};
+  const waterTintValue = waterParameters.water_tint ?? [0.02, 0.12, 0.24];
+  if (!Array.isArray(waterTintValue) || waterTintValue.length !== 3
+    || waterTintValue.some((value) => typeof value !== 'number' || !Number.isFinite(value)
+      || value < 0 || value > 1)) {
+    throw new Error('Invalid WebGPU water_tint parameter');
+  }
+  const waterRoughnessValue = waterParameters.surface_roughness ?? 0.08;
+  const waterClarityValue = waterParameters.clarity_m ?? 5;
+  if (typeof waterRoughnessValue !== 'number' || !Number.isFinite(waterRoughnessValue)
+    || waterRoughnessValue < 0 || waterRoughnessValue > 1
+    || typeof waterClarityValue !== 'number' || !Number.isFinite(waterClarityValue)
+    || waterClarityValue < 0.01 || waterClarityValue > 10000
+    || Object.keys(waterParameters).some((key) =>
+      !['water_tint', 'surface_roughness', 'clarity_m'].includes(key))) {
+    throw new Error('Invalid WebGPU water family parameters');
   }
   if (source.side !== THREE.FrontSide && source.side !== THREE.DoubleSide) {
     throw new Error('WebGPU preview supports front-sided or double-sided surfaces only');
@@ -196,7 +273,9 @@ export function createAdmWebGpuPbrMaterial(
   const instanceIds = new Set<string>();
   if ((system?.features.length ?? 0) > 64) throw new Error('WebGPU preview supports at most 64 features');
   for (const feature of system?.features ?? []) {
-    if (feature.version !== '1.0.0' || !supportedFeatures.has(feature.id)
+    if (feature.version !== '1.0.0'
+      || !supportedFeatures.has(feature.id)
+      || (feature.id.startsWith('adm.feature.water_') && !isWater)
       || (features.has(feature.id) && feature.id !== 'adm.feature.uv_transform')
       || instanceIds.has(feature.instanceId)) {
       throw new Error(`WebGPU preview cannot render feature ${feature.id}@${feature.version}/${feature.instanceId}`);
@@ -205,8 +284,94 @@ export function createAdmWebGpuPbrMaterial(
     if (feature.id === 'adm.feature.uv_transform') uvFeatures.push(feature);
     instanceIds.add(feature.instanceId);
   }
+  if (isWater && [...features.keys()].some((id) => ![
+    'adm.feature.alpha_modes', 'adm.feature.water_waves', 'adm.feature.water_flow', 'adm.feature.water_foam',
+    'adm.feature.water_depth_absorption',
+  ].includes(id))) {
+    throw new Error('WebGPU Water supports only alpha modes, wave maps, flow maps, depth absorption, and foam masks');
+  }
+  if (!isWater && [...features.keys()].some((id) => id.startsWith('adm.feature.water_'))) {
+    throw new Error('WebGPU water features require the Water surface family');
+  }
   const detail = features.get('adm.feature.detail_maps');
   const distanceLod = features.get('adm.feature.material_distance_lod');
+  const waterWaves = features.get('adm.feature.water_waves');
+  const waterFlow = features.get('adm.feature.water_flow');
+  const waterFoam = features.get('adm.feature.water_foam');
+  const waterDepth = features.get('adm.feature.water_depth_absorption');
+  const waterWaveMap = waterWaves ? requireMap(waterWaves, 'normal_texture', maps.waterNormalMap) : undefined;
+  const waterFlowMap = waterFlow ? requireMap(waterFlow, 'flow_texture', maps.waterFlowMap) : undefined;
+  const waterFoamMap = waterFoam ? requireMap(waterFoam, 'mask_texture', maps.waterFoamMaskMap) : undefined;
+  const validateWaterMap = (map: THREE.Texture | undefined, label: string) => {
+    if (!map) return;
+    if (!Number.isInteger(map.channel) || map.channel < 0 || map.channel > 7) {
+      throw new Error(`WebGPU ${label} UV set must be an integer from 0 to 7`);
+    }
+    if (map.colorSpace !== THREE.NoColorSpace) {
+      throw new Error(`WebGPU ${label} texture must use the linear color space`);
+    }
+  };
+  validateWaterMap(waterWaveMap, 'water wave');
+  validateWaterMap(waterFlowMap, 'water flow');
+  validateWaterMap(waterFoamMap, 'water foam');
+  const waterWaveScale = waterWaves ? numberParameter(waterWaves, 'small_scale', 1) : 1;
+  const waterLargeWaveScale = waterWaves ? numberParameter(waterWaves, 'large_scale', 0.1) : 0.1;
+  const waterWaveSpeed = waterWaves
+    ? vec2Parameter(waterWaves, 'speed', [0.01, 0.02], -100, 100) : [0.01, 0.02];
+  const waterDisplacement = waterWaves ? numberParameter(waterWaves, 'displacement_m', 0) : 0;
+  if (waterWaveScale < 0.001 || waterWaveScale > 1000
+    || waterLargeWaveScale < 0.001 || waterLargeWaveScale > 1000) {
+    throw new Error('Invalid WebGPU water wave parameters');
+  }
+  if (waterDisplacement < 0 || waterDisplacement > 10) {
+    throw new Error('WebGPU water wave displacement must be from 0 to 10 meters');
+  }
+  if (options.enablePlanarWaterReflection && waterDisplacement > 0) {
+    throw new Error('Planar water reflection cannot be enabled with geometric displacement');
+  }
+  const waterFlowDirection = waterFlow
+    ? vec2Parameter(waterFlow, 'direction', [1, 0], -1, 1) : [1, 0];
+  const waterFlowSpeed = waterFlow ? numberParameter(waterFlow, 'speed', 0) : 0;
+  if (waterFlowSpeed < 0 || waterFlowSpeed > 100) throw new Error('Invalid WebGPU water flow speed');
+  const waterFoamStrength = waterFoam ? numberParameter(waterFoam, 'strength', 0) : 0;
+  const waterFoamShorelineWidth = waterFoam
+    ? numberParameter(waterFoam, 'shoreline_width_m', 0) : 0;
+  const waterAbsorptionValue = waterDepth?.parameters?.absorption_color ?? [0.02, 0.12, 0.24];
+  const waterDepthClarity = waterDepth
+    ? numberParameter(waterDepth, 'clarity_m', 5) : waterClarityValue;
+  if (!Array.isArray(waterAbsorptionValue) || waterAbsorptionValue.length !== 3
+    || waterAbsorptionValue.some((value) => typeof value !== 'number' || !Number.isFinite(value)
+      || value < 0 || value > 1)
+    || waterDepthClarity < 0.01 || waterDepthClarity > 10000) {
+    throw new Error('Invalid WebGPU water depth absorption parameters');
+  }
+  if (waterFoamStrength < 0 || waterFoamStrength > 1
+    || waterFoamShorelineWidth < 0 || waterFoamShorelineWidth > 10000) {
+    throw new Error('Invalid WebGPU water foam parameters');
+  }
+  const waterReflectionNode = options.enablePlanarWaterReflection
+    ? reflector({ resolutionScale: 0.5, generateMipmaps: true, bounces: false })
+    : undefined;
+  if (waterReflectionNode) waterReflectionNode.levelNode = float(waterRoughnessValue * 5);
+  const waterSceneDepth = isWater && waterDepth ? viewportDepthTexture().r : undefined;
+  const waterSceneDepthAvailable = waterSceneDepth
+    ? waterSceneDepth.greaterThan(depth).and(waterSceneDepth.lessThan(1))
+    : depth.lessThan(0);
+  const waterDepthMeters = waterSceneDepth
+    ? select(
+      waterSceneDepthAvailable,
+      linearDepth(waterSceneDepth).sub(linearDepth()).mul(cameraFar.sub(cameraNear)).max(0),
+      float(0),
+    )
+    : float(0);
+  const waterAbsorption = waterSceneDepth
+    ? select(
+      waterSceneDepthAvailable,
+      vec3(...waterAbsorptionValue as [number, number, number])
+        .max(float(0.000001)).pow(waterDepthMeters.div(waterDepthClarity)),
+      vec3(1),
+    )
+    : vec3(1);
   if (distanceLod && !detail && distanceLod.required !== false) {
     throw new Error('WebGPU material distance LOD requires a detail_maps feature');
   }
@@ -412,7 +577,7 @@ export function createAdmWebGpuPbrMaterial(
   const parameters = {
     color: source.color.clone(),
     metalness: source.metalness,
-    roughness: source.roughness,
+    roughness: isWater ? waterRoughnessValue : source.roughness,
     emissive: source.emissive.clone(),
     emissiveIntensity: source.emissiveIntensity,
     map: source.map,
@@ -424,9 +589,11 @@ export function createAdmWebGpuPbrMaterial(
     aoMapIntensity: source.aoMapIntensity,
     emissiveMap: source.emissiveMap,
     opacity: alphaOpacity,
-    transparent: alphaMode === 'BLEND',
+    transparent: alphaMode === 'BLEND'
+      || (isWater && (waterDepth !== undefined || options.enableScreenSpaceWaterRefraction === true)),
     alphaTest: alphaMode === 'MASK' ? alphaCutoff : 0,
-    depthWrite: alphaMode !== 'BLEND',
+    depthWrite: alphaMode !== 'BLEND'
+      && !(isWater && (waterDepth !== undefined || options.enableScreenSpaceWaterRefraction === true)),
     side: source.side,
     vertexColors: source.vertexColors,
   };
@@ -470,7 +637,10 @@ export function createAdmWebGpuPbrMaterial(
     reflectionMultiplier: float(1), wetnessOffset: float(0), tintOffset: float(0),
   }) : undefined;
   if (physical && clearcoat) physical.clearcoatNode = materialClearcoat;
-  const material = physical ?? new THREE.MeshStandardNodeMaterial(parameters);
+  const material = isWater
+    ? new THREE.MeshPhysicalNodeMaterial({ ...parameters, ior: 1.333 })
+    : physical ?? new THREE.MeshStandardNodeMaterial(parameters);
+  const waterTime = isWater ? uniform(0) : undefined;
   const direction = fiberDirection ? fiberDirectionTexture : anisotropyDirection;
   if (physical && (direction || (fiberDirection && anisotropyDirection))) {
     const strength = anisotropy ? THREE.MathUtils.clamp(numberParameter(anisotropy, 'strength', 0), 0, 1)
@@ -595,6 +765,43 @@ export function createAdmWebGpuPbrMaterial(
     ? createAdmMappedNormalNode(source.normalMap, geometricNormal, effectiveNormalScale,
       coreBc5, uv(source.normalMap.channel))
     : coreNormal ?? materialNormal;
+  const activeWaterWaveMap = maps.texturesEnabled === false ? undefined : waterWaveMap;
+  const activeWaterFlowMap = maps.texturesEnabled === false ? undefined : waterFlowMap;
+  if (isWater && waterWaves && activeWaterWaveMap && waterTime) {
+    const waveUv = attribute(
+      activeWaterWaveMap.channel === 0 ? 'aAdmUv0'
+        : activeWaterWaveMap.channel === 1 ? 'aAdmWaterUv1' : `aAdmUvSet${activeWaterWaveMap.channel}`,
+      'vec2',
+    );
+    const flowDirection = activeWaterFlowMap && waterFlow
+      ? texture(activeWaterFlowMap, attribute(
+        activeWaterFlowMap.channel === 0 ? 'aAdmUv0'
+          : activeWaterFlowMap.channel === 1 ? 'aAdmWaterUv1' : `aAdmUvSet${activeWaterFlowMap.channel}`,
+        'vec2',
+      )).rg.mul(2).sub(1)
+      : vec2(waterFlowDirection[0], waterFlowDirection[1]);
+    const flowOffset = flowDirection.mul(waterFlowSpeed).mul(waterTime);
+    const smallWaveUv = waveUv.mul(waterWaveScale)
+      .add(vec2(waterWaveSpeed[0], waterWaveSpeed[1]).mul(waterTime)).add(flowOffset);
+    const largeWaveUv = waveUv.mul(waterLargeWaveScale)
+      .add(vec2(-waterWaveSpeed[1] * 0.5, waterWaveSpeed[0] * 0.5).mul(waterTime))
+      .add(flowOffset.mul(0.5));
+    const sampleWaveNormal = (coordinates: THREE.Node<'vec2'>) => {
+      const packed = texture(activeWaterWaveMap, coordinates).rgb.mul(2).sub(1);
+      const z = activeWaterWaveMap.userData.admIsBc5 === true
+        ? float(1).sub(packed.xy.dot(packed.xy)).max(0).sqrt()
+        : packed.z;
+      return vec3(packed.xy, z);
+    };
+    const waveSample = sampleWaveNormal(smallWaveUv).add(sampleWaveNormal(largeWaveUv));
+    const waveSampleLength = waveSample.dot(waveSample);
+    const waveTangentNormal = select(
+      waveSampleLength.greaterThan(1e-12),
+      waveSample.div(waveSampleLength.max(1e-12).sqrt()),
+      vec3(0, 0, 1),
+    );
+    normal = createAdmTangentNormalNode(normal, waveTangentNormal, waveUv);
+  }
   if (isCoreV21) {
     const profile = OFFICIAL_SHADERS_MAP.get('adm.pbr.metallic_roughness@2.1.0');
     const legacyParam = (name: string): unknown => adm.shaderParameters?.[name]
@@ -819,11 +1026,66 @@ export function createAdmWebGpuPbrMaterial(
   if (wetness) {
     finalColor = vec4(finalColor.rgb.mul(float(1).sub(wetness.mul(0.15))), finalColor.a);
   }
+  if (isWater) {
+    if (waterDisplacement > 0 && waterTime) {
+      const phase = uv(0).x.add(uv(0).y)
+        .mul(waterLargeWaveScale * Math.PI * 2)
+        .add(waterTime.mul((waterWaveSpeed[0] + waterFlowSpeed) * 4));
+      material.positionNode = positionLocal.add(
+        normalLocal.normalize().mul(sin(phase).mul(waterDisplacement)),
+      );
+    }
+    const viewDirection = positionView.negate().normalize();
+    const oneMinusNdotV = float(1).sub(normal.normalize().dot(viewDirection).abs().clamp(0, 1));
+    const fresnel = float(0.020059312).add(
+      float(1 - 0.020059312).mul(oneMinusNdotV.pow(5)),
+    );
+    const waterReflectionSample = waterReflectionNode
+      ? waterReflectionNode.sample(screenUV.flipX().add(normal.normalize().xy.mul(3).div(viewportSize)))
+      : undefined;
+    const waterTint = vec3(...waterTintValue as [number, number, number]);
+    const waterRefractionNode = options.enableScreenSpaceWaterRefraction
+      ? viewportSharedTexture(viewportSafeUV(screenUV.add(normal.xy.mul(0.01))))
+      : undefined;
+    const refraction = waterRefractionNode?.rgb;
+    const transmitted = refraction
+      ? waterDepth
+        ? select(
+          waterSceneDepthAvailable,
+          refraction.mul(waterAbsorption).add(waterTint.mul(vec3(1).sub(waterAbsorption))),
+          waterTint,
+        )
+        : mix(waterTint, refraction, 0.8)
+      : waterTint.mul(waterAbsorption);
+    const waterBody = waterRefractionNode
+      ? mix(transmitted, waterReflectionSample?.rgb ?? vec3(1), fresnel)
+      : waterReflectionSample
+        ? mix(waterTint.mul(waterAbsorption), waterReflectionSample.rgb, fresnel)
+        : mix(waterTint, vec3(1), fresnel).mul(waterAbsorption);
+    const foamMask = waterFoamMap && maps.texturesEnabled !== false
+      ? texture(waterFoamMap, attribute(
+        waterFoamMap.channel === 0 ? 'aAdmUv0'
+          : waterFoamMap.channel === 1 ? 'aAdmWaterUv1' : `aAdmUvSet${waterFoamMap.channel}`,
+        'vec2',
+      )).r
+      : float(0);
+    const shorelineFoam = waterFoamShorelineWidth > 0
+      ? select(
+        waterSceneDepthAvailable,
+        float(1).sub(waterDepthMeters.div(waterFoamShorelineWidth)).clamp(0, 1),
+        float(0),
+      )
+      : float(0);
+    const foam = foamMask.max(shorelineFoam).mul(waterFoamStrength).clamp(0, 1);
+    finalColor = vec4(mix(waterBody, vec3(0.95, 0.98, 1), foam), finalColor.a);
+  }
   material.colorNode = finalColor;
   const baseRoughness = surfaceNodes?.roughness
     ?? (detailRoughnessEnabled && detailNodes ? detailNodes.roughness
       : (customCoreSampling || isCoreV21) ? composedRoughness : materialRoughness);
-  if (wetness) {
+  if (isWater) {
+    material.roughnessNode = float(waterRoughnessValue);
+  } else if (wetness) {
     material.roughnessNode = mix(baseRoughness, min(baseRoughness, float(0.10)), wetness);
   } else if (surfaceNodes) material.roughnessNode = surfaceNodes.roughness;
   else if (detailRoughnessEnabled && detailNodes) material.roughnessNode = detailNodes.roughness;
@@ -835,6 +1097,7 @@ export function createAdmWebGpuPbrMaterial(
     material.metalnessNode = composedMetalness;
   }
   if (triplanarNormal || coreBc5 || coreUv1 || detailNormalEnabled || macroNormalMap || legacyColor1Normal
+    || activeWaterWaveMap
     || (transformUv && source.normalMap)) {
     material.normalNode = normal;
   }
@@ -846,6 +1109,10 @@ export function createAdmWebGpuPbrMaterial(
   }
   const authoredEmission = material.emissive.clone();
   const authoredClearcoat = physical?.clearcoat;
+  const updateWaterTime = (time: number) => {
+    if (!Number.isFinite(time)) throw new Error('WebGPU water time must be finite');
+    if (waterTime) waterTime.value = time;
+  };
   const applyVertexControlAnimation = (values: AdmVertexControlAnimationValues = {}) => {
     if (!vertexControls || !vertexControlParameters) {
       if (Object.keys(values).length > 0) {
@@ -938,5 +1205,8 @@ export function createAdmWebGpuPbrMaterial(
   return { material, detailNodes, colorNodes, macroNormalNode, surfaceNodes,
     clearcoatNormalNode: composedClearcoatNormal, alphaState,
     coreRoughness, coreMetalness, composedRoughness, composedMetalness, coreAo, coreEmission,
-    composedNormal: normal, applyAnimation, applyVertexControlAnimation };
+    composedNormal: normal, applyAnimation, applyVertexControlAnimation, updateWaterTime,
+    waterReflectionTarget: waterReflectionNode?.target,
+    disposeWaterReflection: () => waterReflectionNode?.dispose(),
+  };
 }

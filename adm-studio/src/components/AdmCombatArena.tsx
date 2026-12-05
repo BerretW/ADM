@@ -623,7 +623,29 @@ export const AdmCombatArena: React.FC<AdmCombatArenaProps> = ({
     setWebgpuError(null);
     setWebgpuStatus('Připravuji nativní WebGPU renderer arény…');
     void runtime.enable().then(() => {
-      if (active) setWebgpuStatus('Nativní WebGPU · podporované materiály; přímé osvětlení bez IBL.');
+      if (!active) return;
+      const waterMaterials = liveAdmInstancesRef.current
+        .flatMap((instance) => instance.admMaterials)
+        .filter((material) => material.extensions?.ADM_material_system_v1?.family?.id === 'adm.family.water');
+      const hasWaterMaterial = waterMaterials.length > 0;
+      const hasWaterWaves = waterMaterials.some((material) =>
+        material.extensions?.ADM_material_system_v1?.features.some(
+          (feature) => feature.id === 'adm.feature.water_waves'));
+      const hasWaterDepthAbsorption = waterMaterials.some((material) =>
+        material.extensions?.ADM_material_system_v1?.features.some(
+          (feature) => feature.id === 'adm.feature.water_depth_absorption'));
+      const hasWaterFoam = waterMaterials.some((material) =>
+        material.extensions?.ADM_material_system_v1?.features.some(
+          (feature) => feature.id === 'adm.feature.water_foam'));
+      const hasWaterDisplacement = waterMaterials.some((material) => {
+        const feature = material.extensions?.ADM_material_system_v1?.features.find(
+          (item) => item.id === 'adm.feature.water_waves');
+        const displacement = feature?.parameters?.displacement_m;
+        return typeof displacement === 'number' && displacement > 0;
+      });
+      setWebgpuStatus(hasWaterMaterial
+        ? `Nativní WebGPU · voda: Fresnel, ${hasWaterWaves ? 'vlny' : 'bez animovaných vln'}, ${hasWaterDepthAbsorption ? 'hloubková absorpce' : 'bez hloubkové absorpce'}, ${hasWaterFoam ? 'pěna' : 'bez pěny'}, screen-space lom, ${hasWaterDisplacement ? 'planární odraz jen pro nedeformovanou vodu' : 'planární odraz'}, ${hasWaterDisplacement ? 'vertex displacement podle amplitudy' : 'bez geometrického displacementu'}; rozptyl podle drsnosti je aproximovaný.`
+        : 'Nativní WebGPU · podporované materiály; přímé osvětlení bez IBL.');
     }).catch((error: unknown) => {
       if (!active) return;
       setWebgpuError(error instanceof Error ? error.message : String(error));
@@ -969,7 +991,11 @@ export const AdmCombatArena: React.FC<AdmCombatArenaProps> = ({
         overrides?: readonly import('../adm/materialSystemAnimation').MaterialSystemAnimationOverride[],
       ) => void;
       applyVertexControlAnimation: (values?: ArenaVertexControlAnimationValues) => void;
+      updateWaterTime: (time: number) => void;
     }> = [];
+    const webgpuWaterReflectionTargets = new Map<THREE.Material, THREE.Object3D>();
+    const attachedWaterReflectionTargets: THREE.Object3D[] = [];
+    const webgpuReflectionDisposers: Array<() => void> = [];
 
     const disableWebGpu = async () => {
       webgpuSequence += 1;
@@ -981,6 +1007,9 @@ export const AdmCombatArena: React.FC<AdmCombatArenaProps> = ({
       webgpuStopObservingDeviceLoss();
       webgpuStopObservingDeviceLoss = () => {};
       for (const previous of webgpuReplacements.splice(0)) previous.mesh.material = previous.material;
+      for (const target of attachedWaterReflectionTargets.splice(0)) target.parent?.remove(target);
+      for (const disposeReflection of webgpuReflectionDisposers.splice(0)) disposeReflection();
+      webgpuWaterReflectionTargets.clear();
       scene.environment = envTex;
       for (const material of webgpuNodeMaterials.splice(0)) material.dispose();
       webgpuBindings.length = 0;
@@ -994,7 +1023,8 @@ export const AdmCombatArena: React.FC<AdmCombatArenaProps> = ({
       if (webgpuEnablePromise) return webgpuEnablePromise;
       const sequence = ++webgpuSequence;
       webgpuEnablePromise = (async () => {
-        const { createAdmWebGpuPbrMaterial } = await import('../adm/webgpuPbrMaterial');
+        const { attachAdmWebGpuWaterReflectionTargets, createAdmWebGpuPbrMaterial } =
+          await import('../adm/webgpuPbrMaterial');
         const { createNativeWebGpuRenderer, observeNativeWebGpuDeviceLoss, syncAdmWebGpuPbrMaterial } =
           await import('../adm/webgpuRenderer');
         const materials = new Map<THREE.Material, THREE.Material>();
@@ -1009,9 +1039,19 @@ export const AdmCombatArena: React.FC<AdmCombatArenaProps> = ({
               const materialMaps = instance.materialBaseMaps[index];
               if (!materialMaps) throw new Error(`Chybí mapy materiálu ADM index ${index} (${instance.doc.asset.version}).`);
               const admMaterial = instance.admMaterials[index] ?? {};
+              const waterSystem = admMaterial.extensions?.ADM_material_system_v1;
+              const waterDisplacement = waterSystem?.family.id === 'adm.family.water'
+                ? waterSystem.features.find((feature) => feature.id === 'adm.feature.water_waves')
+                  ?.parameters?.displacement_m
+                : undefined;
+              const isWater = waterSystem?.family.id === 'adm.family.water';
               let built: ReturnType<typeof createAdmWebGpuPbrMaterial>;
               try {
-                built = createAdmWebGpuPbrMaterial(admMaterial, source, materialMaps.systemMaps);
+                built = createAdmWebGpuPbrMaterial(admMaterial, source, materialMaps.systemMaps, {
+                  enablePlanarWaterReflection: isWater && !(typeof waterDisplacement === 'number'
+                    && waterDisplacement > 0),
+                  enableScreenSpaceWaterRefraction: isWater,
+                });
               } catch (error) {
                 const modelName = instance.doc.nodes?.find((node) => node.mesh !== undefined)?.name ?? 'ADM model';
                 const shader = admMaterial.shader
@@ -1021,6 +1061,10 @@ export const AdmCombatArena: React.FC<AdmCombatArenaProps> = ({
                 throw new Error(`WebGPU aréna odmítla ${modelName}, materiál ${index} (${shader}): ${detail}`);
               }
               createdMaterials.push(built.material);
+              if (built.waterReflectionTarget) {
+                webgpuWaterReflectionTargets.set(source, built.waterReflectionTarget);
+              }
+              webgpuReflectionDisposers.push(built.disposeWaterReflection);
               materials.set(source, built.material);
               webgpuBindings.push({
                 instance,
@@ -1028,6 +1072,7 @@ export const AdmCombatArena: React.FC<AdmCombatArenaProps> = ({
                 syncFromSource: () => syncAdmWebGpuPbrMaterial(built.material, source, built.alphaState),
                 applyAnimation: built.applyAnimation,
                 applyVertexControlAnimation: built.applyVertexControlAnimation,
+                updateWaterTime: built.updateWaterTime,
               });
             }
           }
@@ -1050,6 +1095,8 @@ export const AdmCombatArena: React.FC<AdmCombatArenaProps> = ({
           if (disposed || sequence !== webgpuSequence) {
             await nextRenderer.dispose();
             for (const material of createdMaterials) material.dispose();
+            for (const disposeReflection of webgpuReflectionDisposers.splice(0)) disposeReflection();
+            webgpuWaterReflectionTargets.clear();
             webgpuBindings.length = 0;
             return;
           }
@@ -1072,6 +1119,9 @@ export const AdmCombatArena: React.FC<AdmCombatArenaProps> = ({
               console.error('Failed to recover the ADM arena after WebGPU device loss.', error);
             });
           });
+          attachedWaterReflectionTargets.push(
+            ...attachAdmWebGpuWaterReflectionTargets(scene, webgpuWaterReflectionTargets),
+          );
 
           for (const object of scene.children) {
             object.traverse((child) => {
@@ -1104,6 +1154,9 @@ export const AdmCombatArena: React.FC<AdmCombatArenaProps> = ({
         } catch (error) {
           stopObservingDeviceLoss();
           for (const previous of webgpuReplacements.splice(0)) previous.mesh.material = previous.material;
+          for (const target of attachedWaterReflectionTargets.splice(0)) target.parent?.remove(target);
+          for (const disposeReflection of webgpuReflectionDisposers.splice(0)) disposeReflection();
+          webgpuWaterReflectionTargets.clear();
           webgpuBindings.length = 0;
           scene.environment = envTex;
           nextRenderer?.domElement.remove();
@@ -2979,6 +3032,7 @@ export const AdmCombatArena: React.FC<AdmCombatArenaProps> = ({
             binding.applyVertexControlAnimation(
               binding.instance.vertexControlAnimationOverrides.get(binding.index),
             );
+            binding.updateWaterTime(nowSec - arenaStartTime);
           }
           webgpuRenderer.render(scene, camera);
         } catch (error) {

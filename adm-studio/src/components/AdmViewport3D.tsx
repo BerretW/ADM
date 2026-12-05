@@ -143,6 +143,7 @@ interface AdmWebGpuViewportBinding {
   syncFromSource: () => void;
   applyAnimation: (overrides?: readonly MaterialSystemAnimationOverride[]) => void;
   applyVertexControlAnimation: (values?: AdmVertexControlAnimationValues) => void;
+  updateWaterTime: (time: number) => void;
 }
 
 // Reusable module-scope math objects to avoid GC in animation loop
@@ -197,6 +198,7 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
   const [vertexPreviewMode, setVertexPreviewMode] = useState<VertexPreviewMode>('OFF');
   const [shaderError, setShaderError] = useState<string | null>(null);
   const [waterReflectionNotice, setWaterReflectionNotice] = useState<string | null>(null);
+  const lastWaterReflectionNoticeRef = useRef<string | null>(null);
   const [showVertexColorEditor, setShowVertexColorEditor] = useState<boolean>(false);
   const [vcEditorAttr, setVcEditorAttr] = useState<'COLOR_0' | 'COLOR_1'>('COLOR_1');
   const [vcEditorTargetMat, setVcEditorTargetMat] = useState<number>(-1); // -1 = all meshes
@@ -679,7 +681,6 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
     renderer.shadowMap.enabled = !isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     const waterScenePass = new AdmWaterScenePass();
-    let lastWaterReflectionNotice: string | null = null;
 
     container.innerHTML = '';
     container.appendChild(renderer.domElement);
@@ -2546,35 +2547,37 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
         }
       }
 
-      if (objs) {
-        const waterMaterials = objs.threeMaterials.filter((_, index) =>
-          objs.admMaterials[index]?.extensions?.ADM_material_system_v1?.family?.id === 'adm.family.water'
-        );
-        if (waterMaterials.length > 0) {
-          waterScenePass.render(renderer, scene, camera, waterMaterials);
-          for (const material of waterMaterials) {
-            const reflection = waterScenePass.reflectionFor(material);
-            updateAdmWaterRuntimeResources(material, {
-              sceneDepthTexture: waterScenePass.depthTexture,
-              refractionTexture: waterScenePass.colorTexture,
-              reflectionTexture: reflection?.available ? reflection.texture : null,
-              reflectionWorldToTexture: reflection?.available ? reflection.worldToTexture : null,
-              viewportSize: waterScenePass.viewportSize,
-              camera,
-            });
+      if (activeRenderBackendRef.current === 'webgl') {
+        if (objs) {
+          const waterMaterials = objs.threeMaterials.filter((_, index) =>
+            objs.admMaterials[index]?.extensions?.ADM_material_system_v1?.family?.id === 'adm.family.water'
+          );
+          if (waterMaterials.length > 0) {
+            waterScenePass.render(renderer, scene, camera, waterMaterials);
+            for (const material of waterMaterials) {
+              const reflection = waterScenePass.reflectionFor(material);
+              updateAdmWaterRuntimeResources(material, {
+                sceneDepthTexture: waterScenePass.depthTexture,
+                refractionTexture: waterScenePass.colorTexture,
+                reflectionTexture: reflection?.available ? reflection.texture : null,
+                reflectionWorldToTexture: reflection?.available ? reflection.worldToTexture : null,
+                viewportSize: waterScenePass.viewportSize,
+                camera,
+              });
+            }
+          } else {
+            waterScenePass.clearReflections();
           }
         } else {
           waterScenePass.clearReflections();
         }
-      } else {
-        waterScenePass.clearReflections();
+        const notice = waterScenePass.reflectionNotice;
+        if (notice !== lastWaterReflectionNoticeRef.current) {
+          lastWaterReflectionNoticeRef.current = notice;
+          setWaterReflectionNotice(notice);
+        }
+        renderer.render(scene, camera);
       }
-      const notice = waterScenePass.reflectionNotice;
-      if (notice !== lastWaterReflectionNotice) {
-        lastWaterReflectionNotice = notice;
-        setWaterReflectionNotice(notice);
-      }
-      if (activeRenderBackendRef.current === 'webgl') renderer.render(scene, camera);
       if (isSoftwareGl) afterDraw(tick);
       else frameId = requestAnimationFrame(tick);
     }
@@ -3466,6 +3469,9 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
     let sceneMaterialsReplaced = false;
     const replacements: Array<{ mesh: THREE.Mesh; material: THREE.Material | THREE.Material[] }> = [];
     const nodeMaterials: THREE.Material[] = [];
+    const waterReflectionTargets = new Map<THREE.Material, THREE.Object3D>();
+    const attachedWaterReflectionTargets: THREE.Object3D[] = [];
+    const disposeWaterReflections: Array<() => void> = [];
 
     const cleanup = () => {
       if (cleaned) return;
@@ -3479,6 +3485,8 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
       if (sceneMaterialsReplaced) {
         for (const previous of replacements) previous.mesh.material = previous.material;
       }
+      for (const target of attachedWaterReflectionTargets) target.parent?.remove(target);
+      for (const disposeReflection of disposeWaterReflections) disposeReflection();
       if (scene) scene.environment = originalEnvironment;
       for (const material of nodeMaterials) material.dispose();
       renderer?.domElement.remove();
@@ -3541,24 +3549,40 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
           throw new Error('WebGPU náhled zatím nepodporuje animaci parametrů ADM material-system.');
         }
 
-        const { createAdmWebGpuPbrMaterial } = await import('../adm/webgpuPbrMaterial');
+        const { attachAdmWebGpuWaterReflectionTargets, createAdmWebGpuPbrMaterial } =
+          await import('../adm/webgpuPbrMaterial');
         const { createNativeWebGpuRenderer, observeNativeWebGpuDeviceLoss, syncAdmWebGpuPbrMaterial } =
           await import('../adm/webgpuRenderer');
         if (cancelled) return;
         const materials = new Map<THREE.Material, AdmWebGpuViewportBinding>();
         objs.threeMaterials.forEach((source, index) => {
+          const admMaterial = objs.admMaterials[index] ?? {};
+          const waterSystem = admMaterial.extensions?.ADM_material_system_v1;
+          const waterDisplacement = waterSystem?.family.id === 'adm.family.water'
+            ? waterSystem.features.find((feature) => feature.id === 'adm.feature.water_waves')
+              ?.parameters?.displacement_m
+            : undefined;
+          const isWater = waterSystem?.family.id === 'adm.family.water';
           const built = createAdmWebGpuPbrMaterial(
-            objs.admMaterials[index] ?? {},
+            admMaterial,
             source,
             objs.materialTextureMaps[index],
+            {
+              enablePlanarWaterReflection: isWater && !(typeof waterDisplacement === 'number'
+                && waterDisplacement > 0),
+              enableScreenSpaceWaterRefraction: isWater,
+            },
           );
           nodeMaterials.push(built.material);
+          if (built.waterReflectionTarget) waterReflectionTargets.set(source, built.waterReflectionTarget);
+          disposeWaterReflections.push(built.disposeWaterReflection);
           materials.set(source, {
             material: built.material,
             source,
             syncFromSource: () => syncAdmWebGpuPbrMaterial(built.material, source, built.alphaState),
             applyAnimation: built.applyAnimation,
             applyVertexControlAnimation: built.applyVertexControlAnimation,
+            updateWaterTime: built.updateWaterTime,
           });
         });
 
@@ -3590,6 +3614,9 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
         stopObservingDeviceLoss = observeNativeWebGpuDeviceLoss(renderer.backend, (message) => {
           fail(new Error(`WebGPU zařízení bylo ztraceno: ${message}`));
         });
+        attachedWaterReflectionTargets.push(
+          ...attachAdmWebGpuWaterReflectionTargets(objs.scene, waterReflectionTargets),
+        );
         renderer.outputColorSpace = THREE.SRGBColorSpace;
         renderer.toneMapping = THREE.ACESFilmicToneMapping;
         renderer.toneMappingExposure = 1.12;
@@ -3602,6 +3629,9 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
         renderer.domElement.style.pointerEvents = 'none';
         mount.appendChild(renderer.domElement);
 
+        activeRenderBackendRef.current = 'webgpu';
+        lastWaterReflectionNoticeRef.current = null;
+        setWaterReflectionNotice(null);
         scene.traverse((object) => {
           if (!('isMesh' in object) || object.isMesh !== true) return;
           const mesh = object as THREE.Mesh;
@@ -3625,26 +3655,54 @@ export const AdmViewport3D: React.FC<AdmViewport3DProps> = ({
         sceneMaterialsReplaced = true;
         scene.environment = null;
         webgpuBindingsRef.current = [...materials.values()];
-        activeRenderBackendRef.current = 'webgpu';
 
         const resize = () => {
           if (!renderer || !mount) return;
           renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
           renderer.setSize(mount.clientWidth || 960, mount.clientHeight || 600, false);
         };
+        const waterClock = new THREE.Clock();
         resizeObserver = new ResizeObserver(resize);
         resizeObserver.observe(mount);
 
         const render = () => {
           if (cancelled || !renderer || !scene) return;
           try {
+            for (const binding of materials.values()) binding.updateWaterTime(waterClock.getElapsedTime());
             renderer.render(scene, objs.camera);
             frameId = requestAnimationFrame(render);
           } catch (error) {
             fail(error);
           }
         };
-        setWebgpuStatus('Nativní WebGPU · přímé osvětlení; PMREM a nepodporované funkce jsou vypnuté.');
+        const hasWaterMaterial = objs.admMaterials.some((material) =>
+          material.extensions?.ADM_material_system_v1?.family?.id === 'adm.family.water');
+        const hasWaterDepthAbsorption = objs.admMaterials.some((material) => {
+          const system = material.extensions?.ADM_material_system_v1;
+          return system?.family.id === 'adm.family.water'
+            && system.features.some((feature) => feature.id === 'adm.feature.water_depth_absorption');
+        });
+        const hasWaterWaves = objs.admMaterials.some((material) => {
+          const system = material.extensions?.ADM_material_system_v1;
+          return system?.family.id === 'adm.family.water'
+            && system.features.some((feature) => feature.id === 'adm.feature.water_waves');
+        });
+        const hasWaterFoam = objs.admMaterials.some((material) => {
+          const system = material.extensions?.ADM_material_system_v1;
+          return system?.family.id === 'adm.family.water'
+            && system.features.some((feature) => feature.id === 'adm.feature.water_foam');
+        });
+        const hasWaterDisplacement = objs.admMaterials.some((material) => {
+          const system = material.extensions?.ADM_material_system_v1;
+          const displacement = system?.family.id === 'adm.family.water'
+            ? system.features.find((feature) => feature.id === 'adm.feature.water_waves')
+              ?.parameters?.displacement_m
+            : undefined;
+          return typeof displacement === 'number' && displacement > 0;
+        });
+        setWebgpuStatus(hasWaterMaterial
+          ? `Nativní WebGPU · voda: Fresnel, ${hasWaterWaves ? 'vlny' : 'bez animovaných vln'}, ${hasWaterDepthAbsorption ? 'hloubková absorpce' : 'bez hloubkové absorpce'}, ${hasWaterFoam ? 'pěna' : 'bez pěny'}, screen-space lom, ${hasWaterDisplacement ? 'planární odraz jen pro nedeformovanou vodu' : 'planární odraz scény'}, ${hasWaterDisplacement ? 'vertex displacement podle amplitudy' : 'bez geometrického displacementu'}; rozptyl podle drsnosti je aproximovaný.`
+          : 'Nativní WebGPU · přímé osvětlení; PMREM a nepodporované funkce jsou vypnuté.');
         render();
       } catch (error) {
         fail(error);

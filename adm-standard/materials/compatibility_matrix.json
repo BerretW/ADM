@@ -82,7 +82,7 @@
       "fixture": "adm-standard/fixtures/materials/lab_water.adm",
       "blenderCycles": "PREVIEW_APPROXIMATION",
       "admStudioWebGL": "PREVIEW_APPROXIMATION",
-      "admStudioWebGPU": "UNSUPPORTED_CAPABILITY",
+      "admStudioWebGPU": "PREVIEW_APPROXIMATION",
       "worldTile": "UNSUPPORTED_CAPABILITY",
       "ps5": "UNVERIFIED_TARGET_PLATFORM",
       "echo3d": "UNVERIFIED_TARGET_PLATFORM",
@@ -387,7 +387,7 @@
       "version": "1.0.0",
       "blenderCycles": "FULLY_IMPLEMENTED",
       "admStudioWebGL": "PREVIEW_APPROXIMATION",
-      "admStudioWebGPU": "UNSUPPORTED_CAPABILITY",
+      "admStudioWebGPU": "PREVIEW_APPROXIMATION",
       "ps5": "UNVERIFIED_TARGET_PLATFORM",
       "echo3d": "UNVERIFIED_TARGET_PLATFORM",
       "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
@@ -397,7 +397,7 @@
       "version": "1.0.0",
       "blenderCycles": "PREVIEW_APPROXIMATION",
       "admStudioWebGL": "PREVIEW_APPROXIMATION",
-      "admStudioWebGPU": "UNSUPPORTED_CAPABILITY",
+      "admStudioWebGPU": "PREVIEW_APPROXIMATION",
       "ps5": "UNVERIFIED_TARGET_PLATFORM",
       "echo3d": "UNVERIFIED_TARGET_PLATFORM",
       "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
@@ -407,7 +407,7 @@
       "version": "1.0.0",
       "blenderCycles": "FULLY_IMPLEMENTED",
       "admStudioWebGL": "PREVIEW_APPROXIMATION",
-      "admStudioWebGPU": "UNSUPPORTED_CAPABILITY",
+      "admStudioWebGPU": "PREVIEW_APPROXIMATION",
       "ps5": "UNVERIFIED_TARGET_PLATFORM",
       "echo3d": "UNVERIFIED_TARGET_PLATFORM",
       "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"
@@ -417,7 +417,7 @@
       "version": "1.0.0",
       "blenderCycles": "FULLY_IMPLEMENTED",
       "admStudioWebGL": "PREVIEW_APPROXIMATION",
-      "admStudioWebGPU": "UNSUPPORTED_CAPABILITY",
+      "admStudioWebGPU": "PREVIEW_APPROXIMATION",
       "ps5": "UNVERIFIED_TARGET_PLATFORM",
       "echo3d": "UNVERIFIED_TARGET_PLATFORM",
       "ravenEngine": "UNVERIFIED_TARGET_PLATFORM"

@@ -5,14 +5,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium, type Browser, type Page } from 'playwright-core';
 import { createServer, type ViteDevServer } from 'vite';
-import { BackSide, DoubleSide, MeshPhysicalMaterial, MeshStandardMaterial, NoColorSpace, SRGBColorSpace, Texture } from 'three/webgpu';
+import {
+  BackSide, DoubleSide, Mesh, MeshPhysicalMaterial, MeshStandardMaterial, NoColorSpace, Object3D, PlaneGeometry,
+  Scene, SRGBColorSpace, Texture,
+} from 'three/webgpu';
 import { float, vec3, vec4 } from 'three/tsl';
 import {
   materialSystemAntiTilingBlend, materialSystemAntiTilingBlendNormal, materialSystemAntiTilingTaps,
   materialSystemStochasticBlend, materialSystemStochasticBlendNormal, materialSystemStochasticTaps,
 } from '../shaders';
 import { createAdmDetailSurfaceNodes, createAdmMacroColorNode, createAdmMacroNormalNode, createAdmTintPaletteNode, createAdmSurfaceEffectNodes } from '../webgpuMaterialNodes';
-import { createAdmWebGpuPbrMaterial } from '../webgpuPbrMaterial';
+import { attachAdmWebGpuWaterReflectionTargets, createAdmWebGpuPbrMaterial } from '../webgpuPbrMaterial';
 import { observeNativeWebGpuDeviceLoss, syncAdmWebGpuPbrMaterial } from '../webgpuRenderer';
 import type { AdmMaterial, AdmMaterialSystemExt, AdmMaterialSystemFeature } from '../types';
 import type { AdmPbrTextureMaps } from '../pbrMaterial';
@@ -279,6 +282,113 @@ describe('Native WebGPU renderer', () => {
     source.dispose();
   });
 
+  it('accepts bounded Water depth features and rejects invalid parameters', () => {
+    const source = new MeshPhysicalMaterial();
+    const maps: AdmPbrTextureMaps = {
+      map: null, roughnessMap: null, metalnessMap: null, normalMap: null, normalScale: 1,
+      clearcoatNormalMap: null, aoMap: null, aoMapIntensity: 1, emissiveMap: null,
+    };
+    const system: AdmMaterialSystemExt = {
+      version: '1.0.0', family: { id: 'adm.family.water', version: '1.0.0', parameters: {} },
+      features: [], vertexBindings: [],
+    };
+    const build = () => createAdmWebGpuPbrMaterial({
+      extensions: { ADM_material_system_v1: system },
+    }, source, maps);
+    const water = build();
+    assert.ok('isMeshPhysicalNodeMaterial' in water.material);
+    assert.equal(water.material.transparent, false);
+    assert.equal(water.material.depthWrite, true);
+    water.material.dispose();
+
+    system.features = [{
+      id: 'adm.feature.water_depth_absorption', version: '1.0.0', instanceId: 'depth',
+      required: true, parameters: {},
+    }];
+    const requiredDepth = build();
+    assert.ok('isMeshPhysicalNodeMaterial' in requiredDepth.material);
+    assert.equal(requiredDepth.material.transparent, true);
+    assert.equal(requiredDepth.material.depthWrite, false);
+    requiredDepth.material.dispose();
+
+    system.features = [{
+      id: 'adm.feature.water_depth_absorption', version: '1.0.0', instanceId: 'depth',
+      required: false, parameters: {},
+    }];
+    const optionalDepth = build();
+    optionalDepth.material.dispose();
+
+    system.features = [{
+      id: 'adm.feature.water_depth_absorption', version: '1.0.0', instanceId: 'depth',
+      required: true, parameters: { absorption_color: [1, 0, 0], clarity_m: 0 },
+    }];
+    assert.throws(build, /Invalid WebGPU water depth absorption parameters/);
+
+    system.features = [{
+      id: 'adm.feature.water_waves', version: '1.0.0', instanceId: 'waves',
+      required: true, parameters: { displacement_m: 0.1 },
+    }];
+    const displacedWater = build();
+    assert.ok(displacedWater.material.positionNode);
+    displacedWater.material.dispose();
+    assert.throws(
+      () => createAdmWebGpuPbrMaterial({
+        extensions: { ADM_material_system_v1: system },
+      }, source, maps, { enablePlanarWaterReflection: true }),
+      /cannot be enabled with geometric displacement/,
+    );
+    system.features[0].parameters = { displacement_m: -0.1 };
+    assert.throws(build, /displacement must be from 0 to 10 meters/);
+    system.features[0].parameters = { displacement_m: 10.1 };
+    assert.throws(build, /displacement must be from 0 to 10 meters/);
+    assert.throws(
+      () => createAdmWebGpuPbrMaterial({}, source, maps, { enableScreenSpaceWaterRefraction: true }),
+      /only be enabled for the Water surface family/,
+    );
+    source.dispose();
+  });
+
+  it('attaches planar Water reflection targets atomically and enforces the four-surface limit', () => {
+    const scene = new Scene();
+    const targets = new Map<MeshStandardMaterial, Object3D>();
+    const surfaces: Array<{ geometry: PlaneGeometry; material: MeshStandardMaterial; target: Object3D }> = [];
+    for (let index = 0; index < 5; index += 1) {
+      const geometry = new PlaneGeometry(2, 2);
+      const material = new MeshStandardMaterial();
+      const target = new Object3D();
+      const mesh = new Mesh(geometry, material);
+      mesh.position.z = index === 4 ? 1 : 0;
+      scene.add(mesh);
+      targets.set(material, target);
+      surfaces.push({ geometry, material, target });
+    }
+
+    assert.throws(() => attachAdmWebGpuWaterReflectionTargets(scene, targets), /limited to four/);
+    assert.ok(surfaces.every(({ target }) => target.parent === null));
+
+    for (const { geometry, material } of surfaces) {
+      geometry.dispose();
+      material.dispose();
+    }
+  });
+
+  it('rejects nonplanar WebGPU water meshes before attaching any reflection target', () => {
+    const scene = new Scene();
+    const geometry = new PlaneGeometry(2, 2);
+    geometry.getAttribute('position').setZ(0, 0.25);
+    const material = new MeshStandardMaterial();
+    const target = new Object3D();
+    scene.add(new Mesh(geometry, material));
+
+    assert.throws(
+      () => attachAdmWebGpuWaterReflectionTargets(scene, new Map([[material, target]])),
+      /planar, coplanar, non-deforming/,
+    );
+    assert.equal(target.parent, null);
+    geometry.dispose();
+    material.dispose();
+  });
+
   it('rejects unsupported material configurations and unavailable or invalid textures', () => {
     const source = new MeshStandardMaterial();
     const maps: AdmPbrTextureMaps = {
@@ -524,6 +634,155 @@ describe('Native WebGPU renderer', () => {
     for (const [channel, expected] of [64, 128, 191, 255].entries()) {
       assert.ok(Math.abs(result.pixel[channel] - expected) <= 1, `channel ${channel}: ${result.pixel[channel]}`);
     }
+  });
+
+  it('renders authored water foam and animated wave normals on native WebGPU', async (test) => {
+    const result = await page.evaluate(async (url) => {
+      const fixture: typeof import('./webgpuFixture') = await import(url);
+      return fixture.renderNativeWebGpuWaterFixture();
+    }, '/src/adm/__tests__/webgpuFixture.ts');
+    if (!result.available) {
+      if (process.env.ADM_REQUIRE_WEBGPU === '1') assert.fail('A WebGPU adapter is required for this test');
+      test.skip('No WebGPU adapter is available');
+      return;
+    }
+
+    const [dryColor, foamColor, normalBefore, normalAfter] = result.pixels;
+    assert.ok(foamColor.slice(0, 3).some((channel, index) => channel > dryColor[index] + 2),
+      `authored foam should brighten the water color: ${foamColor} vs ${dryColor}`);
+    assert.ok(normalBefore.slice(0, 3).some((channel, index) => Math.abs(channel - normalAfter[index]) > 2),
+      `wave normals should animate with time: ${normalBefore} vs ${normalAfter}`);
+    assert.equal(dryColor[3], 255);
+    assert.equal(foamColor[3], 255);
+  });
+
+  it('advects authored water wave normals by the flow map on native WebGPU', async (test) => {
+    const result = await page.evaluate(async (url) => {
+      const fixture: typeof import('./webgpuFixture') = await import(url);
+      return fixture.renderNativeWebGpuWaterFlowFixture();
+    }, '/src/adm/__tests__/webgpuFixture.ts');
+    if (!result.available) {
+      if (process.env.ADM_REQUIRE_WEBGPU === '1') assert.fail('A WebGPU adapter is required for this test');
+      test.skip('No WebGPU adapter is available');
+      return;
+    }
+
+    const [flowingAtZero, stationaryAtZero, flowingAtHalfSecond, stationaryAtHalfSecond] = result.pixels;
+    const assertPixelsClose = (actual: number[], expected: number[], label: string) => {
+      expected.forEach((value, index) => assert.ok(
+        Math.abs(actual[index] - value) <= 2,
+        `${label} channel ${index}: ${actual[index]} vs ${value}`,
+      ));
+    };
+    assertPixelsClose(flowingAtZero, stationaryAtZero, 'flow starts at the authored UV');
+    assertPixelsClose(stationaryAtZero, stationaryAtHalfSecond, 'zero speed keeps the wave UV static');
+    assert.ok(flowingAtHalfSecond.slice(0, 3).some((channel, index) =>
+      Math.abs(channel - stationaryAtHalfSecond[index]) > 8),
+    `flow map should advect the sampled wave normal: ${flowingAtHalfSecond} vs ${stationaryAtHalfSecond}`);
+  });
+
+  it('applies scene-depth absorption and shoreline foam on native WebGPU', async (test) => {
+    const result = await page.evaluate(async (url) => {
+      const fixture: typeof import('./webgpuFixture') = await import(url);
+      return fixture.renderNativeWebGpuWaterDepthFixture();
+    }, '/src/adm/__tests__/webgpuFixture.ts');
+    if (!result.available) {
+      if (process.env.ADM_REQUIRE_WEBGPU === '1') assert.fail('A WebGPU adapter is required for this test');
+      test.skip('No WebGPU adapter is available');
+      return;
+    }
+
+    const [shallow, deep, shorelineDry, shorelineFoam, noSceneDepth] = result.pixels;
+    const waterTint = [0.02, 0.12, 0.24];
+    const absorptionColor = [0.02, 0.12, 0.8];
+    const fresnel = 0.020059312;
+    const baseColor = waterTint.map((channel) => channel * (1 - fresnel) + fresnel);
+    const expectedColor = (depthMeters: number) => [
+      ...baseColor.map((channel, index) =>
+        Math.round(channel * absorptionColor[index] ** depthMeters * 255)),
+      255,
+    ];
+    const expectedShorelineFoam = expectedColor(3).map((channel, index) =>
+      index === 3 ? channel
+        : Math.round((channel / 255 * 0.75 + [0.95, 0.98, 1][index] * 0.25) * 255));
+    const assertPixel = (actual: number[], expected: number[], label: string) => {
+      expected.forEach((value, index) => assert.ok(
+        Math.abs(actual[index] - value) <= 2,
+        `${label} channel ${index}: ${actual[index]} vs ${value}`,
+      ));
+    };
+    assertPixel(shallow, expectedColor(1), 'shallow absorption');
+    assertPixel(deep, expectedColor(3), 'deep absorption');
+    assertPixel(shorelineDry, expectedColor(3), 'shoreline before foam');
+    assertPixel(shorelineFoam, expectedShorelineFoam, 'shoreline foam');
+    assertPixel(noSceneDepth, expectedColor(0), 'missing scene-depth fallback');
+  });
+
+  it('refracts the rendered scene through wave normals on native WebGPU', async (test) => {
+    const result = await page.evaluate(async (url) => {
+      const fixture: typeof import('./webgpuFixture') = await import(url);
+      return fixture.renderNativeWebGpuWaterRefractionFixture();
+    }, '/src/adm/__tests__/webgpuFixture.ts');
+    if (!result.available) {
+      if (process.env.ADM_REQUIRE_WEBGPU === '1') assert.fail('A WebGPU adapter is required for this test');
+      test.skip('No WebGPU adapter is available');
+      return;
+    }
+
+    const [edge, control, backgroundEdge] = result.pixels;
+    assert.ok(edge[1] > control[1] + 20,
+      `wave distortion should sample across the scene boundary: ${edge} vs ${control}; background ${backgroundEdge}`);
+    assert.ok(edge[0] < control[0] - 20,
+      `refracted edge should reduce the red scene color: ${edge} vs ${control}; background ${backgroundEdge}`);
+  });
+
+  it('displaces water vertices within the authored amplitude on native WebGPU', async (test) => {
+    const result = await page.evaluate(async (url) => {
+      const fixture: typeof import('./webgpuFixture') = await import(url);
+      return fixture.renderNativeWebGpuWaterDisplacementFixture();
+    }, '/src/adm/__tests__/webgpuFixture.ts');
+    if (!result.available) {
+      if (process.env.ADM_REQUIRE_WEBGPU === '1') assert.fail('A WebGPU adapter is required for this test');
+      test.skip('No WebGPU adapter is available');
+      return;
+    }
+
+    const [undisplaced, displaced] = result.pixels;
+    assert.ok(displaced[0] > undisplaced[0] + 10,
+      `authored displacement should alter interpolated world position: ${displaced} vs ${undisplaced}`);
+  });
+
+  it('reflects changing scene color on a planar water surface on native WebGPU', async (test) => {
+    const result = await page.evaluate(async (url) => {
+      const fixture: typeof import('./webgpuFixture') = await import(url);
+      return fixture.renderNativeWebGpuWaterReflectionFixture();
+    }, '/src/adm/__tests__/webgpuFixture.ts');
+    if (!result.available) {
+      if (process.env.ADM_REQUIRE_WEBGPU === '1') assert.fail('A WebGPU adapter is required for this test');
+      test.skip('No WebGPU adapter is available');
+      return;
+    }
+
+    const [blueScene, redScene] = result.pixels;
+    assert.ok(redScene[0] > blueScene[0] + 5, `red scene should reflect in water: ${redScene} vs ${blueScene}`);
+    assert.ok(blueScene[2] > redScene[2] + 5, `blue scene should reflect in water: ${blueScene} vs ${redScene}`);
+  });
+
+  it('distorts planar water reflections with wave normals on native WebGPU', async (test) => {
+    const result = await page.evaluate(async (url) => {
+      const fixture: typeof import('./webgpuFixture') = await import(url);
+      return fixture.renderNativeWebGpuWaterReflectionWaveFixture();
+    }, '/src/adm/__tests__/webgpuFixture.ts');
+    if (!result.available) {
+      if (process.env.ADM_REQUIRE_WEBGPU === '1') assert.fail('A WebGPU adapter is required for this test');
+      test.skip('No WebGPU adapter is available');
+      return;
+    }
+
+    const [xTiltedNormal, yTiltedNormal] = result.pixels;
+    assert.ok(xTiltedNormal.slice(0, 3).some((channel, index) =>
+      Math.abs(channel - yTiltedNormal[index]) > 2),
+    `wave-normal direction should shift the planar reflection lookup: ${xTiltedNormal} vs ${yTiltedNormal}`);
   });
 
   it('renders legacy COLOR_1.R albedo, normal, roughness, and metallic blends on native WebGPU', async (test) => {
@@ -1436,7 +1695,7 @@ describe('Native WebGPU renderer', () => {
           `direction vector channel ${channel}: ${actual} vs ${expected}`);
       }
     }
-    assert.match(result.unsupported, /only the Standard PBR/);
+    assert.match(result.unsupported, /supports Standard PBR and the bounded Water/);
   });
 
   it('transforms and animates core and detail UV sets independently on WebGPU', async (test) => {

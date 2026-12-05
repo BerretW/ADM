@@ -404,6 +404,10 @@ def build_compatibility_matrix() -> dict:
             "adm.feature.anti_tiling",
             "adm.feature.stochastic_sampling",
             "adm.feature.material_distance_lod",
+            "adm.feature.water_waves",
+            "adm.feature.water_flow",
+            "adm.feature.water_foam",
+            "adm.feature.water_depth_absorption",
         )
     }
 
@@ -419,7 +423,7 @@ def build_compatibility_matrix() -> dict:
             "admStudioWebGL": studio_family_status.get(fid, "UNSUPPORTED_CAPABILITY"),
             "admStudioWebGPU": (
                 "PREVIEW_APPROXIMATION"
-                if fid == "adm.family.standard_pbr" else "UNSUPPORTED_CAPABILITY"
+                if fid in ("adm.family.standard_pbr", "adm.family.water") else "UNSUPPORTED_CAPABILITY"
             ),
             "worldTile": "FULLY_IMPLEMENTED" if fid == "adm.family.layered_surface" else "UNSUPPORTED_CAPABILITY",
             "ps5": "UNVERIFIED_TARGET_PLATFORM",

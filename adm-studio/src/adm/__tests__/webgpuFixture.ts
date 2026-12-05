@@ -1,8 +1,10 @@
 import * as THREE from 'three/webgpu';
-import { attribute, float, uniform, vec2, vec3, vec4 } from 'three/tsl';
+import { attribute, float, positionWorld, uniform, vec2, vec3, vec4 } from 'three/tsl';
 import { createNativeWebGpuRenderer } from '../webgpuRenderer';
 import { createAdmTintPaletteNode, createAdmTriplanarCoordinates, createAdmTriplanarNormal } from '../webgpuMaterialNodes';
-import { createAdmVertexControlF0Node, createAdmWebGpuPbrMaterial } from '../webgpuPbrMaterial';
+import {
+  attachAdmWebGpuWaterReflectionTargets, createAdmVertexControlF0Node, createAdmWebGpuPbrMaterial,
+} from '../webgpuPbrMaterial';
 import type { AdmMaterial, AdmMaterialSystemExt, AdmMaterialSystemFeature } from '../types';
 import type { AdmPbrTextureMaps } from '../pbrMaterial';
 
@@ -1532,6 +1534,533 @@ export async function renderNativeWebGpuTintFixture(): Promise<
     single.dispose();
     large.dispose();
     material.dispose();
+    await renderer.dispose();
+  }
+}
+
+export async function renderNativeWebGpuWaterFixture(): Promise<
+  { available: false } | { available: true; pixels: number[][] }
+> {
+  const gpu = 'gpu' in navigator ? navigator.gpu as GPU : undefined;
+  const adapter = gpu ? await gpu.requestAdapter() : null;
+  if (!adapter) return { available: false };
+
+  const renderer = await createNativeWebGpuRenderer({ antialias: false });
+  const target = new THREE.RenderTarget(4, 4);
+  const geometry = new THREE.PlaneGeometry(2, 2);
+  geometry.setAttribute('aAdmUv0', geometry.getAttribute('uv').clone());
+  const wavePixels = new Uint8Array([
+    255, 128, 255, 255, 128, 255, 255, 255,
+    128, 128, 255, 255, 255, 255, 255, 255,
+  ]);
+  const waveMap = new THREE.DataTexture(wavePixels, 2, 2);
+  waveMap.magFilter = waveMap.minFilter = THREE.NearestFilter;
+  waveMap.wrapS = waveMap.wrapT = THREE.RepeatWrapping;
+  waveMap.needsUpdate = true;
+  const foamMap = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
+  foamMap.needsUpdate = true;
+  const source = new THREE.MeshPhysicalMaterial({ color: 0xffffff });
+  const maps: AdmPbrTextureMaps = {
+    map: null, roughnessMap: null, metalnessMap: null, normalMap: null, normalScale: 1,
+    clearcoatNormalMap: null, aoMap: null, aoMapIntensity: 1, emissiveMap: null,
+    waterNormalMap: waveMap, waterFoamMaskMap: foamMap,
+  };
+  const makeMaterial = (foamStrength: number) => createAdmWebGpuPbrMaterial({
+    extensions: { ADM_material_system_v1: {
+      version: '1.0.0',
+      family: { id: 'adm.family.water', version: '1.0.0', parameters: { water_tint: [0.02, 0.12, 0.24] } },
+      features: [
+        { id: 'adm.feature.water_waves', version: '1.0.0', instanceId: 'waves', required: true,
+          parameters: { normal_texture: { index: 0 }, small_scale: 2, large_scale: 1, speed: [0.7, 0] } },
+        { id: 'adm.feature.water_foam', version: '1.0.0', instanceId: 'foam', required: false,
+          parameters: { mask_texture: { index: 1 }, strength: foamStrength } },
+      ],
+      vertexBindings: [],
+    } } },
+  source, maps);
+  const dryWater = makeMaterial(0);
+  const foamyWater = makeMaterial(1);
+  const debug = new THREE.MeshBasicNodeMaterial({ toneMapped: false, transparent: true, depthWrite: false });
+  const scene = new THREE.Scene();
+  scene.add(new THREE.Mesh(geometry, debug));
+  const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+  camera.position.z = 2;
+  const sample = async (node: NonNullable<typeof debug.colorNode>) => {
+    debug.colorNode = node;
+    debug.needsUpdate = true;
+    renderer.render(scene, camera);
+    const pixel = await renderer.readRenderTargetPixelsAsync(target, 1, 1, 1, 1);
+    if (!(pixel instanceof Uint8Array)) throw new Error('Expected RGBA8 render-target pixels');
+    return Array.from(pixel);
+  };
+  try {
+    renderer.setSize(4, 4, false);
+    renderer.setRenderTarget(target);
+    const dryNode = dryWater.material.colorNode;
+    const foamNode = foamyWater.material.colorNode;
+    if (!dryNode || !foamNode) throw new Error('Expected composed WebGPU water color nodes');
+    const dryColor = await sample(dryNode);
+    const foamColor = await sample(foamNode);
+    const normalBefore = await sample(vec4(foamyWater.composedNormal.mul(0.5).add(0.5), 1));
+    foamyWater.updateWaterTime(0.5);
+    const normalAfter = await sample(vec4(foamyWater.composedNormal.mul(0.5).add(0.5), 1));
+    return { available: true, pixels: [dryColor, foamColor, normalBefore, normalAfter] };
+  } finally {
+    target.dispose();
+    geometry.dispose();
+    waveMap.dispose();
+    foamMap.dispose();
+    source.dispose();
+    dryWater.material.dispose();
+    foamyWater.material.dispose();
+    debug.dispose();
+    await renderer.dispose();
+  }
+}
+
+export async function renderNativeWebGpuWaterFlowFixture(): Promise<
+  { available: false } | { available: true; pixels: number[][] }
+> {
+  const gpu = 'gpu' in navigator ? navigator.gpu as GPU : undefined;
+  const adapter = gpu ? await gpu.requestAdapter() : null;
+  if (!adapter) return { available: false };
+
+  const renderer = await createNativeWebGpuRenderer({ antialias: false });
+  const target = new THREE.RenderTarget(4, 4);
+  const geometry = new THREE.PlaneGeometry(2, 2);
+  geometry.setAttribute('aAdmUv0', geometry.getAttribute('uv').clone());
+  const waveMap = new THREE.DataTexture(new Uint8Array([
+    255, 128, 255, 255, 128, 255, 255, 255,
+  ]), 2, 1);
+  waveMap.magFilter = waveMap.minFilter = THREE.NearestFilter;
+  waveMap.wrapS = THREE.RepeatWrapping;
+  waveMap.needsUpdate = true;
+  const flowMap = new THREE.DataTexture(new Uint8Array([255, 128, 0, 255]), 1, 1);
+  flowMap.colorSpace = THREE.NoColorSpace;
+  flowMap.magFilter = flowMap.minFilter = THREE.NearestFilter;
+  flowMap.needsUpdate = true;
+  const source = new THREE.MeshPhysicalMaterial({ color: 0xffffff });
+  const maps: AdmPbrTextureMaps = {
+    map: null, roughnessMap: null, metalnessMap: null, normalMap: null, normalScale: 1,
+    clearcoatNormalMap: null, aoMap: null, aoMapIntensity: 1, emissiveMap: null,
+    waterNormalMap: waveMap, waterFlowMap: flowMap,
+  };
+  const makeMaterial = (flowSpeed: number) => createAdmWebGpuPbrMaterial({
+    extensions: { ADM_material_system_v1: {
+      version: '1.0.0',
+      family: { id: 'adm.family.water', version: '1.0.0', parameters: { water_tint: [0.02, 0.12, 0.24] } },
+      features: [
+        { id: 'adm.feature.water_waves', version: '1.0.0', instanceId: 'waves', required: true,
+          parameters: { normal_texture: { index: 0 }, small_scale: 1, large_scale: 0.001, speed: [0, 0] } },
+        { id: 'adm.feature.water_flow', version: '1.0.0', instanceId: 'flow', required: true,
+          parameters: { flow_texture: { index: 1 }, direction: [0, 0], speed: flowSpeed } },
+      ],
+      vertexBindings: [],
+    } } },
+  source, maps);
+  const flowing = makeMaterial(1);
+  const stationary = makeMaterial(0);
+  const debug = new THREE.MeshBasicNodeMaterial({ toneMapped: false });
+  const scene = new THREE.Scene();
+  scene.add(new THREE.Mesh(geometry, debug));
+  const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+  camera.position.z = 2;
+  const sample = async (built: ReturnType<typeof makeMaterial>) => {
+    debug.colorNode = vec4(built.composedNormal.mul(0.5).add(0.5), 1);
+    debug.needsUpdate = true;
+    renderer.render(scene, camera);
+    const pixel = await renderer.readRenderTargetPixelsAsync(target, 1, 1, 1, 1);
+    if (!(pixel instanceof Uint8Array)) throw new Error('Expected RGBA8 render-target pixels');
+    return Array.from(pixel);
+  };
+  try {
+    renderer.setSize(4, 4, false);
+    renderer.setRenderTarget(target);
+    const flowingAtZero = await sample(flowing);
+    const stationaryAtZero = await sample(stationary);
+    flowing.updateWaterTime(0.5);
+    stationary.updateWaterTime(0.5);
+    const flowingAtHalfSecond = await sample(flowing);
+    const stationaryAtHalfSecond = await sample(stationary);
+    return {
+      available: true,
+      pixels: [flowingAtZero, stationaryAtZero, flowingAtHalfSecond, stationaryAtHalfSecond],
+    };
+  } finally {
+    target.dispose();
+    geometry.dispose();
+    waveMap.dispose();
+    flowMap.dispose();
+    source.dispose();
+    flowing.material.dispose();
+    stationary.material.dispose();
+    debug.dispose();
+    await renderer.dispose();
+  }
+}
+
+export async function renderNativeWebGpuWaterDepthFixture(): Promise<
+  { available: false } | { available: true; pixels: number[][] }
+> {
+  const gpu = 'gpu' in navigator ? navigator.gpu as GPU : undefined;
+  const adapter = gpu ? await gpu.requestAdapter() : null;
+  if (!adapter) return { available: false };
+
+  const renderer = await createNativeWebGpuRenderer({ antialias: false });
+  const target = new THREE.RenderTarget(8, 8);
+  target.depthTexture = new THREE.DepthTexture(8, 8);
+  const geometry = new THREE.PlaneGeometry(2, 2);
+  const backgroundGeometry = new THREE.PlaneGeometry(2, 2);
+  const source = new THREE.MeshPhysicalMaterial({ color: 0xffffff, roughness: 0 });
+  const backgroundMaterial = new THREE.MeshBasicMaterial({ color: 0xff0000 });
+  const maps: AdmPbrTextureMaps = {
+    map: null, roughnessMap: null, metalnessMap: null, normalMap: null, normalScale: 1,
+    clearcoatNormalMap: null, aoMap: null, aoMapIntensity: 1, emissiveMap: null,
+  };
+  const makeMaterial = (foamStrength: number) => createAdmWebGpuPbrMaterial({
+    extensions: { ADM_material_system_v1: {
+      version: '1.0.0',
+      family: { id: 'adm.family.water', version: '1.0.0', parameters: { water_tint: [0.02, 0.12, 0.24] } },
+      features: [
+        { id: 'adm.feature.water_depth_absorption', version: '1.0.0', instanceId: 'depth',
+          required: true, parameters: { absorption_color: [0.02, 0.12, 0.8], clarity_m: 1 } },
+        { id: 'adm.feature.water_foam', version: '1.0.0', instanceId: 'foam',
+          required: false, parameters: { strength: foamStrength, shoreline_width_m: 4 } },
+      ],
+      vertexBindings: [],
+    } } },
+  source, maps);
+  const dryWater = makeMaterial(0);
+  const foamyWater = makeMaterial(1);
+  const debug = new THREE.MeshBasicNodeMaterial({ toneMapped: false });
+  const scene = new THREE.Scene();
+  scene.add(new THREE.AmbientLight(0xffffff, 1));
+  const background = new THREE.Mesh(backgroundGeometry, backgroundMaterial);
+  background.position.z = -1;
+  background.renderOrder = 0;
+  const water = new THREE.Mesh<THREE.PlaneGeometry, THREE.Material>(geometry, dryWater.material);
+  water.renderOrder = 1;
+  scene.add(background, water);
+  const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+  camera.position.z = 2;
+  camera.updateMatrixWorld();
+  const sample = async (material: THREE.Material) => {
+    water.material = material;
+    material.needsUpdate = true;
+    renderer.render(scene, camera);
+    const pixel = await renderer.readRenderTargetPixelsAsync(target, 4, 4, 1, 1);
+    if (!(pixel instanceof Uint8Array)) throw new Error('Expected RGBA8 render-target pixels');
+    return Array.from(pixel);
+  };
+  try {
+    renderer.setSize(8, 8, false);
+    renderer.setRenderTarget(target);
+    if (!dryWater.material.colorNode || !foamyWater.material.colorNode) {
+      throw new Error('Expected composed WebGPU water color nodes');
+    }
+    debug.colorNode = dryWater.material.colorNode;
+    const shallowAbsorption = await sample(debug);
+    background.position.z = -3;
+    const deepAbsorption = await sample(debug);
+    const shorelineWithoutFoam = deepAbsorption;
+    debug.colorNode = foamyWater.material.colorNode;
+    const shorelineWithFoam = await sample(debug);
+    background.visible = false;
+    debug.colorNode = dryWater.material.colorNode;
+    const noSceneDepth = await sample(debug);
+    return {
+      available: true,
+      pixels: [shallowAbsorption, deepAbsorption, shorelineWithoutFoam, shorelineWithFoam, noSceneDepth],
+    };
+  } finally {
+    dryWater.material.dispose(); foamyWater.material.dispose(); source.dispose();
+    backgroundMaterial.dispose(); debug.dispose(); geometry.dispose(); backgroundGeometry.dispose();
+    target.dispose(); await renderer.dispose();
+  }
+}
+
+export async function renderNativeWebGpuWaterRefractionFixture(): Promise<
+  { available: false } | { available: true; pixels: number[][] }
+> {
+  const gpu = 'gpu' in navigator ? navigator.gpu as GPU : undefined;
+  const adapter = gpu ? await gpu.requestAdapter() : null;
+  if (!adapter) return { available: false };
+
+  const renderer = await createNativeWebGpuRenderer({ antialias: false });
+  const waterGeometry = new THREE.PlaneGeometry(2, 0.125);
+  waterGeometry.setAttribute('aAdmUv0', waterGeometry.getAttribute('uv').clone());
+  const normalMap = new THREE.DataTexture(new Uint8Array([220, 128, 245, 255]), 1, 1);
+  normalMap.colorSpace = THREE.NoColorSpace;
+  normalMap.needsUpdate = true;
+  const source = new THREE.MeshPhysicalMaterial({ color: 0xffffff });
+  const maps: AdmPbrTextureMaps = {
+    map: null, roughnessMap: null, metalnessMap: null, normalMap: null, normalScale: 1,
+    clearcoatNormalMap: null, aoMap: null, aoMapIntensity: 1, emissiveMap: null, waterNormalMap: normalMap,
+  };
+  const built = createAdmWebGpuPbrMaterial({
+    extensions: { ADM_material_system_v1: {
+      version: '1.0.0',
+      family: { id: 'adm.family.water', version: '1.0.0', parameters: { water_tint: [0.02, 0.12, 0.24] } },
+      features: [{
+        id: 'adm.feature.water_waves', version: '1.0.0', instanceId: 'waves',
+        required: true, parameters: { normal_texture: { index: 0 }, small_scale: 1, large_scale: 1, speed: [0, 0] },
+      }],
+      vertexBindings: [],
+    } } },
+  source, maps, { enableScreenSpaceWaterRefraction: true });
+
+  const scene = new THREE.Scene();
+  scene.add(new THREE.AmbientLight(0xffffff, 1));
+  const leftBackground = new THREE.Mesh(
+    new THREE.PlaneGeometry(1, 0.125),
+    new THREE.MeshBasicMaterial({ color: 0xff0000, toneMapped: false }),
+  );
+  leftBackground.position.set(-0.5, 0, -1);
+  const rightBackground = new THREE.Mesh(
+    new THREE.PlaneGeometry(1, 0.125),
+    new THREE.MeshBasicMaterial({ color: 0x00ff00, toneMapped: false }),
+  );
+  rightBackground.position.set(0.5, 0, -1);
+  const water = new THREE.Mesh(waterGeometry, built.material);
+  water.renderOrder = 1;
+  scene.add(leftBackground, rightBackground, water);
+  const camera = new THREE.OrthographicCamera(-1, 1, 0.0625, -0.0625, 0.1, 10);
+  camera.position.z = 2;
+  camera.updateMatrixWorld();
+  const readback = document.createElement('canvas');
+  readback.width = 128;
+  readback.height = 8;
+  const context = readback.getContext('2d');
+  if (!context) {
+    await renderer.dispose();
+    throw new Error('Expected a 2D canvas context for WebGPU pixel readback');
+  }
+  const readPixel = (x: number, y: number) => {
+    context.drawImage(renderer.domElement, 0, 0, 128, 8);
+    return Array.from(context.getImageData(x, y, 1, 1).data);
+  };
+  try {
+    renderer.setSize(128, 8, false);
+    renderer.setRenderTarget(null);
+    renderer.render(scene, camera);
+    const edge = readPixel(63, 4);
+    const control = readPixel(60, 4);
+    water.visible = false;
+    renderer.render(scene, camera);
+    const backgroundEdge = readPixel(63, 4);
+    return { available: true, pixels: [edge, control, backgroundEdge] };
+  } finally {
+    waterGeometry.dispose();
+    normalMap.dispose();
+    built.material.dispose();
+    source.dispose();
+    leftBackground.geometry.dispose();
+    leftBackground.material.dispose();
+    rightBackground.geometry.dispose();
+    rightBackground.material.dispose();
+    await renderer.dispose();
+  }
+}
+
+export async function renderNativeWebGpuWaterDisplacementFixture(): Promise<
+  { available: false } | { available: true; pixels: number[][] }
+> {
+  const gpu = 'gpu' in navigator ? navigator.gpu as GPU : undefined;
+  const adapter = gpu ? await gpu.requestAdapter() : null;
+  if (!adapter) return { available: false };
+
+  const renderer = await createNativeWebGpuRenderer({ antialias: false });
+  const target = new THREE.RenderTarget(8, 8);
+  const geometry = new THREE.PlaneGeometry(2, 2, 8, 8);
+  const source = new THREE.MeshPhysicalMaterial();
+  const maps: AdmPbrTextureMaps = {
+    map: null, roughnessMap: null, metalnessMap: null, normalMap: null, normalScale: 1,
+    clearcoatNormalMap: null, aoMap: null, aoMapIntensity: 1, emissiveMap: null,
+  };
+  const built = createAdmWebGpuPbrMaterial({
+    extensions: { ADM_material_system_v1: {
+      version: '1.0.0',
+      family: { id: 'adm.family.water', version: '1.0.0', parameters: {} },
+      features: [{
+        id: 'adm.feature.water_waves', version: '1.0.0', instanceId: 'waves',
+        required: true, parameters: { small_scale: 1, large_scale: 0.25, speed: [0, 0], displacement_m: 0.2 },
+      }],
+      vertexBindings: [],
+    } } },
+  source, maps);
+  if (!built.material.positionNode) throw new Error('Expected water vertex displacement node');
+
+  const debug = new THREE.MeshBasicNodeMaterial({ toneMapped: false });
+  debug.colorNode = vec4(positionWorld.z.add(0.25), 0, 0, 1);
+  const mesh = new THREE.Mesh(geometry, debug);
+  const scene = new THREE.Scene();
+  scene.add(mesh);
+  const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+  camera.position.z = 2;
+  camera.updateMatrixWorld();
+  const sample = async () => {
+    renderer.render(scene, camera);
+    const pixel = await renderer.readRenderTargetPixelsAsync(target, 4, 4, 1, 1);
+    if (!(pixel instanceof Uint8Array)) throw new Error('Expected RGBA8 render-target pixels');
+    return Array.from(pixel);
+  };
+  try {
+    renderer.setSize(8, 8, false);
+    renderer.setRenderTarget(target);
+    const undisplaced = await sample();
+    debug.positionNode = built.material.positionNode;
+    debug.needsUpdate = true;
+    const displaced = await sample();
+    return { available: true, pixels: [undisplaced, displaced] };
+  } finally {
+    target.dispose();
+    geometry.dispose();
+    source.dispose();
+    built.material.dispose();
+    debug.dispose();
+    await renderer.dispose();
+  }
+}
+
+export async function renderNativeWebGpuWaterReflectionFixture(): Promise<
+  { available: false } | { available: true; pixels: number[][] }
+> {
+  const gpu = 'gpu' in navigator ? navigator.gpu as GPU : undefined;
+  const adapter = gpu ? await gpu.requestAdapter() : null;
+  if (!adapter) return { available: false };
+
+  const renderer = await createNativeWebGpuRenderer({ antialias: false });
+  const target = new THREE.RenderTarget(16, 16);
+  const geometry = new THREE.PlaneGeometry(10, 10);
+  geometry.setAttribute('aAdmUv0', geometry.getAttribute('uv').clone());
+  const source = new THREE.MeshPhysicalMaterial({ color: 0xffffff, roughness: 0.05 });
+  const maps: AdmPbrTextureMaps = {
+    map: null, roughnessMap: null, metalnessMap: null, normalMap: null, normalScale: 1,
+    clearcoatNormalMap: null, aoMap: null, aoMapIntensity: 1, emissiveMap: null,
+  };
+  const built = createAdmWebGpuPbrMaterial({
+    extensions: { ADM_material_system_v1: {
+      version: '1.0.0',
+      family: { id: 'adm.family.water', version: '1.0.0', parameters: { water_tint: [0, 0, 0] } },
+      features: [], vertexBindings: [],
+    } },
+  }, source, maps, { enablePlanarWaterReflection: true });
+  const water = new THREE.Mesh(geometry, built.material);
+  const scene = new THREE.Scene();
+  scene.add(new THREE.AmbientLight(0xffffff, 1), water);
+  if (!built.waterReflectionTarget) throw new Error('Expected a planar water reflection target');
+  attachAdmWebGpuWaterReflectionTargets(scene, new Map([[built.material, built.waterReflectionTarget]]));
+  const camera = new THREE.PerspectiveCamera(60, 1, 0.1, 20);
+  camera.position.set(1.7, 0, 0.6);
+  camera.lookAt(0, 0, 0);
+
+  const sample = async (background: number) => {
+    scene.background = new THREE.Color(background);
+    renderer.render(scene, camera);
+    const pixel = await renderer.readRenderTargetPixelsAsync(target, 8, 8, 1, 1);
+    if (!(pixel instanceof Uint8Array)) throw new Error('Expected RGBA8 render-target pixels');
+    return Array.from(pixel);
+  };
+  try {
+    renderer.toneMapping = THREE.NoToneMapping;
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.setSize(16, 16, false);
+    renderer.setRenderTarget(target);
+    const blueScene = await sample(0x0000ff);
+    const redScene = await sample(0xff0000);
+    return { available: true, pixels: [blueScene, redScene] };
+  } finally {
+    built.waterReflectionTarget.parent?.remove(built.waterReflectionTarget);
+    built.disposeWaterReflection();
+    target.dispose();
+    geometry.dispose();
+    source.dispose();
+    built.material.dispose();
+    await renderer.dispose();
+  }
+}
+
+export async function renderNativeWebGpuWaterReflectionWaveFixture(): Promise<
+  { available: false } | { available: true; pixels: number[][] }
+> {
+  const gpu = 'gpu' in navigator ? navigator.gpu as GPU : undefined;
+  const adapter = gpu ? await gpu.requestAdapter() : null;
+  if (!adapter) return { available: false };
+
+  const renderer = await createNativeWebGpuRenderer({ antialias: false });
+  const target = new THREE.RenderTarget(16, 16);
+  const geometry = new THREE.PlaneGeometry(10, 10);
+  geometry.setAttribute('aAdmUv0', geometry.getAttribute('uv').clone());
+  const normalPixels = new Uint8Array([255, 128, 135, 255]);
+  const normalMap = new THREE.DataTexture(normalPixels, 1, 1);
+  normalMap.colorSpace = THREE.NoColorSpace;
+  normalMap.magFilter = normalMap.minFilter = THREE.NearestFilter;
+  normalMap.needsUpdate = true;
+  const source = new THREE.MeshPhysicalMaterial({ color: 0xffffff, roughness: 0.05 });
+  const maps: AdmPbrTextureMaps = {
+    map: null, roughnessMap: null, metalnessMap: null, normalMap: null, normalScale: 1,
+    clearcoatNormalMap: null, aoMap: null, aoMapIntensity: 1, emissiveMap: null,
+    waterNormalMap: normalMap,
+  };
+  const built = createAdmWebGpuPbrMaterial({
+    extensions: { ADM_material_system_v1: {
+      version: '1.0.0',
+      family: { id: 'adm.family.water', version: '1.0.0', parameters: { water_tint: [0, 0, 0] } },
+      features: [{
+        id: 'adm.feature.water_waves', version: '1.0.0', instanceId: 'waves', required: true,
+        parameters: { normal_texture: { index: 0 }, small_scale: 1, large_scale: 0.1, speed: [0, 0] },
+      }],
+      vertexBindings: [],
+    } },
+  }, source, maps, { enablePlanarWaterReflection: true });
+  const water = new THREE.Mesh(geometry, built.material);
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x0000ff);
+  const checkerColors = [0xff0000, 0x00ff00, 0x0000ff, 0xffff00];
+  const checkerMeshes = checkerColors.map((color, index) => {
+    const mesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(5, 5),
+      new THREE.MeshBasicMaterial({ color }),
+    );
+    mesh.position.set(index % 2 === 0 ? -2.5 : 2.5, index < 2 ? -2.5 : 2.5, 1);
+    mesh.rotation.x = Math.PI;
+    return mesh;
+  });
+  scene.add(new THREE.AmbientLight(0xffffff, 1), water, ...checkerMeshes);
+  if (!built.waterReflectionTarget) throw new Error('Expected a planar water reflection target');
+  attachAdmWebGpuWaterReflectionTargets(scene, new Map([[built.material, built.waterReflectionTarget]]));
+  const camera = new THREE.PerspectiveCamera(60, 1, 0.1, 20);
+  camera.position.set(0, 0, 0.6);
+  camera.lookAt(0, 0, 0);
+
+  const sample = async () => {
+    renderer.render(scene, camera);
+    const pixel = await renderer.readRenderTargetPixelsAsync(target, 8, 8, 1, 1);
+    if (!(pixel instanceof Uint8Array)) throw new Error('Expected RGBA8 render-target pixels');
+    return Array.from(pixel);
+  };
+  try {
+    renderer.toneMapping = THREE.NoToneMapping;
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.setSize(16, 16, false);
+    renderer.setRenderTarget(target);
+    const xTiltedNormal = await sample();
+    normalPixels.set([128, 255, 135, 255]);
+    normalMap.needsUpdate = true;
+    const yTiltedNormal = await sample();
+    return { available: true, pixels: [xTiltedNormal, yTiltedNormal] };
+  } finally {
+    built.waterReflectionTarget.parent?.remove(built.waterReflectionTarget);
+    built.disposeWaterReflection();
+    target.dispose();
+    geometry.dispose();
+    normalMap.dispose();
+    source.dispose();
+    for (const mesh of checkerMeshes) {
+      mesh.geometry.dispose();
+      mesh.material.dispose();
+    }
+    built.material.dispose();
     await renderer.dispose();
   }
 }

@@ -822,7 +822,7 @@ export async function renderNativeWebGpuPbrFixture(): Promise<
       createAdmWebGpuPbrMaterial({
         ...plain,
         extensions: { ADM_material_system_v1: {
-          version: '1.0.0', family: { id: 'adm.family.water', version: '1.0.0', parameters: {} },
+          version: '1.0.0', family: { id: 'adm.family.layered_surface', version: '1.0.0', parameters: {} },
           features: [], vertexBindings: [],
         } },
       }, baseline.material, baseline.textureMaps);

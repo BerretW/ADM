@@ -1145,7 +1145,8 @@ describe('ADM material-system validation', () => {
     for (const family of matrix.families) {
       assert.equal(
         family.admStudioWebGPU,
-        family.id === 'adm.family.standard_pbr' ? 'PREVIEW_APPROXIMATION' : 'UNSUPPORTED_CAPABILITY',
+        family.id === 'adm.family.standard_pbr' || family.id === 'adm.family.water'
+          ? 'PREVIEW_APPROXIMATION' : 'UNSUPPORTED_CAPABILITY',
       );
     }
     for (const module of matrix.modules) {
