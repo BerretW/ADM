@@ -277,6 +277,8 @@ def verify_report(
                 else:
                     failed_expectations += 1
                     errors.append(f"{ctx} ({path}): expectation failed (casesFailed={cases_failed!r})")
+                if passed and _is_nonneg_int(cases_passed) and cases_passed == 0:
+                    errors.append(f"{ctx} ({path}): passed=true requires at least one executed case")
                 if _is_nonneg_int(cases_failed) and passed and cases_failed > 0:
                     errors.append(f"{ctx} ({path}): passed=true conflicts with casesFailed={cases_failed}")
 
@@ -340,6 +342,8 @@ def verify_report(
         "capabilitiesCount": len(capabilities) if isinstance(capabilities, list) else 0,
         "fixturesCount": len(fixtures) if isinstance(fixtures, list) else 0,
         "expectationsCount": len(expectations) if isinstance(expectations, list) else 0,
+        "availableExpectationsCount": len(expected_expectations),
+        "missingExpectationPaths": sorted(set(expected_expectations) - seen_expectation_paths),
     }
     return errors, meta
 
@@ -404,9 +408,13 @@ def main(argv: list[str] | None = None) -> int:
         f"PASS conformance report: {impl['name']} {impl['version']} "
         f"({impl['language']}/{impl['runtime']}) - "
         f"{meta['fixturesCount']} fixtures, "
-        f"{meta['expectationsCount']} expectations, "
-        f"{meta['capabilitiesCount']} capabilities"
+        f"{meta['expectationsCount']}/{meta['availableExpectationsCount']} expectation files, "
+        f"{meta['capabilitiesCount']} declared capabilities"
     )
+    if meta["missingExpectationPaths"]:
+        print("PARTIAL numerical coverage (not full conformance):")
+        for path in meta["missingExpectationPaths"]:
+            print(f"  not reported: {path}")
     return 0
 
 
