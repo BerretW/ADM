@@ -23,7 +23,7 @@ sys.path.insert(0, REPO)
 import bpy
 import adm_blender
 from adm_blender.blender import materials as M
-from adm_blender.core import material_system as MS
+from adm_core import material_system as MS
 
 OUT_DIR = os.path.join(REPO, "dist", "render-evidence")
 REPORT_PATH = os.path.join(REPO, "dist", "render-conformance-report.json")

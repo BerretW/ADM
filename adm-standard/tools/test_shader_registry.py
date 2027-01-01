@@ -9,8 +9,8 @@ from copy import deepcopy
 root = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(root))
 
-from adm_blender.core import constants as K
-from adm_blender.core.validate import param_value_error
+from adm_core import constants as K
+from adm_core.validate import param_value_error
 from check_shader_registry_changes import (
     contract_digest,
     validate_revision_log,

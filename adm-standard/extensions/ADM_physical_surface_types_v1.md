@@ -16,7 +16,7 @@ these fields MUST include a nonempty `type`; the other fields are optional:
 | `tags` | array of strings | Descriptive semantic tags |
 | `description` | string | Optional author-provided description |
 
-Use the machine-readable [physical surface registry](../../adm_blender/core/physical_surface_registry.json)
+Use the machine-readable [physical surface registry](../../adm_core/physical_surface_registry.json)
 for built-in types, subtypes, and tags. A custom type, subtype, or tag ID MUST use the
 `org.<reverse-domain>.<name>.vN` form. IDs are case-sensitive and limited to 160 UTF-8 bytes.
 A registered subtype MUST belong to the selected type. A custom subtype MAY use a custom ID; readers

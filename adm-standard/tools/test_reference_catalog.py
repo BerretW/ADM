@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check that the reference-test catalog names real fixtures, expectations and tests."""
 import json
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -20,6 +21,18 @@ EXPECTED_CATEGORIES = {
 def main():
     catalog = json.loads(CATALOG.read_text(encoding="utf-8"))
     categories = catalog["categories"]
+    pins = json.loads((ROOT / "docs/governance/product-revisions.json").read_text(encoding="utf-8"))
+
+    def check_path(relative_path):
+        if relative_path.startswith("https://"):
+            match = re.fullmatch(r"https://github.com/BerretW/(ADM-Blender|ADM-Studio|ADM-WorldTile)/blob/([0-9a-f]{40})/([^?#]+)", relative_path)
+            if not match or pins.get(match[1]) != match[2] or ".." in match[3].split("/"):
+                raise ValueError(f"Invalid or unpinned external evidence: {relative_path}")
+            return  # Consumer CI verifies actual tests; ADM validates the pinned evidence identity.
+        path = (ROOT / relative_path).resolve()
+        if ROOT not in path.parents or not path.is_file():
+            raise ValueError(f"Missing or out-of-repository reference: {relative_path}")
+
     ids = [category["id"] for category in categories]
     if set(ids) != EXPECTED_CATEGORIES or len(ids) != len(set(ids)):
         raise ValueError("reference catalog must define each required category exactly once")
@@ -28,14 +41,10 @@ def main():
         raise ValueError("catalog must not claim unverified independent interoperability")
     if verified_count == 1:
         for evidence_rel in (
-            "adm-studio/src/adm/__tests__/conformance.test.ts",
+            catalog["independentEvidence"],
             "adm-standard/tools/verify_conformance_report.py",
         ):
-            evidence_path = (ROOT / evidence_rel).resolve()
-            if ROOT not in evidence_path.parents or not evidence_path.is_file():
-                raise ValueError(
-                    f"independentImplementationsVerified == 1 requires {evidence_rel}"
-                )
+            check_path(evidence_rel)
     for category in categories:
         if category["status"] not in {"partial", "planned", "implemented"}:
             raise ValueError(f'{category["id"]}: invalid implementation status')
@@ -46,9 +55,7 @@ def main():
             if not isinstance(category[field], list):
                 raise ValueError(f'{category["id"]}: invalid {field} list')
             for relative_path in category[field]:
-                path = (ROOT / relative_path).resolve()
-                if ROOT not in path.parents or not path.is_file():
-                    raise ValueError(f'{category["id"]}: missing or out-of-repository {field}: {relative_path}')
+                check_path(relative_path)
         for field in (
             "verifiedChecks",
             "notTested",

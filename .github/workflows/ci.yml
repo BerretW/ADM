@@ -9,31 +9,6 @@ permissions:
   contents: read
 
 jobs:
-  studio:
-    name: Studio TypeScript and WebGL sampling
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: adm-studio
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: adm-studio/package-lock.json
-      - name: Install dependencies
-        run: npm ci
-      - name: Test, type-check and build Studio
-        run: |
-          npm test
-          npm run test:renderer
-          npm run lint
-          npm run build
-
   core:
     name: Python ${{ matrix.python }} / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -52,11 +27,9 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Install test dependencies
-        run: python -m pip install numpy -r adm-standard/requirements-test.txt
-      - name: Test container, semantics, shader math and asset catalog
-        run: python -m unittest adm_blender.tests.test_container adm_blender.tests.test_draft4 adm_blender.tests.test_skeleton_profiles adm_blender.tests.test_gputex adm_blender.tests.test_shader_math adm_blender.tests.test_material_math adm_blender.tests.test_external_asset_catalog adm_blender.tests.test_qa_metrics adm_blender.tests.test_qa_property_diff -v
-      - name: Test terrain partitioning
-        run: python -m unittest adm_blender.tests.test_terrain_partition -v
+        run: python -m pip install numpy zstandard -r adm-standard/requirements-test.txt
+      - name: Test standalone reference SDK
+        run: python -m unittest discover -s tests/core -v
       - name: Test independent reference validator
         run: |
           python adm-standard/tools/run_tests.py
@@ -75,6 +48,8 @@ jobs:
           python adm-standard/tools/test_material_displacement.py
           python adm-standard/tools/test_material_distance_lod.py
           python adm-standard/tools/test_reference_catalog.py
+      - name: Verify assembled normative specification
+        run: python adm-standard/tools/build_spec.py --check
       - name: Validate material and shader registries
         env:
           SHADER_CHANGE_BASE_REVISION: ${{ github.event.pull_request.base.sha || github.event.before }}
@@ -90,65 +65,3 @@ jobs:
           python adm-standard/tools/build_fixtures.py
       - name: Check fixture reproducibility
         run: git diff --exit-code -- adm-standard/fixtures
-
-  blender:
-    name: Blender 5.2.4 headless
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      BLENDER_VERSION: 5.2.4
-      BLENDER_SHA256: 2fd14c50987426897ba60237ee996edf2b4151f4b1a72a460ca20be58c1d2d86
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - name: Download and verify Blender
-        shell: bash
-        run: |
-          archive="$RUNNER_TEMP/blender.tar.xz"
-          downloaded=false
-          for url in \
-            "https://download.blender.org/release/Blender5.2/blender-${BLENDER_VERSION}-linux-x64.tar.xz" \
-            "https://mirror.clarkson.edu/blender/release/Blender5.2/blender-${BLENDER_VERSION}-linux-x64.tar.xz" \
-            "https://mirrors.dotsrc.org/blender/release/Blender5.2/blender-${BLENDER_VERSION}-linux-x64.tar.xz"; do
-            echo "Trying $url"
-            if curl --fail --location --retry 2 --retry-all-errors --retry-delay 2 \
-              "$url" --output "$archive"; then
-              if printf '%s  %s\n' "$BLENDER_SHA256" "$archive" | sha256sum --check --strict; then
-                downloaded=true
-                break
-              fi
-              echo "Checksum mismatch from $url" >&2
-            else
-              echo "Download failed from $url" >&2
-            fi
-          done
-          if [[ "$downloaded" != true ]]; then
-            echo "No Blender 5.2.4 source passed the pinned SHA-256 check" >&2
-            exit 1
-          fi
-          tar -xJf "$archive" -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/blender-${BLENDER_VERSION}-linux-x64" >> "$GITHUB_PATH"
-      - name: Run Blender headless integration tests
-        shell: bash
-        run: |
-          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_shader_preview.py
-          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_shader_profiles.py
-          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_interactive_blender.py
-          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_workflow.py
-          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_terrain_workflow.py
-          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_component_animation_blender.py
-          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_lod_generator.py
-          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_fixtures.py
-          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_import_transaction_blender.py
-          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_export_transaction.py
-          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_shader_harness.py
-          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_material_slots.py
-          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_texture_formats.py
-          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_skeleton_blender.py
-          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_mixamo_animation_blender.py
-          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/test_bvh_blender.py
-          blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python adm_blender/tests/test_external_assets_blender.py
-          blender --background --factory-startup --disable-autoexec --python-exit-code 1 --python adm_blender/tests/test_external_catalog_blender.py
-          blender --background --factory-startup --python-exit-code 1 --python adm_blender/tests/build_material_test_scene.py -- "$RUNNER_TEMP/ADM_Color1_V2_Material_Test_Scene.blend"
-          test -s "$RUNNER_TEMP/ADM_Color1_V2_Material_Test_Scene.blend"

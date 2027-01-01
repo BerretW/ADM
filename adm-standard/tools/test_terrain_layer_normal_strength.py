@@ -10,7 +10,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from adm_blender.core.material_math import (  # noqa: E402
+from adm_core.material_math import (  # noqa: E402
     terrain_layer_normal_strength,
     terrain_layer_normals,
     terrain_triplanar_normal,

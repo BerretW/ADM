@@ -117,7 +117,7 @@ For extension-by-extension status across the advanced terrain material mission, 
   general ADM viewer.
 - ZSTD chunk compression (`ADM-CODEC-ZSTD-1`, `codec = 1`) is supported across
   Python (stdlib 3.14+ `compression.zstd` or the `zstandard` package in
-  `adm-standard/tools/container.py` and `adm_blender/core/container.py`) and
+  `adm-standard/tools/container.py` and `adm_core/container.py`) and
   Node.js (`node:zlib` in `adm-studio/src/adm/container.ts`). When no ZSTD
   backend is available in a Python environment, decoding compressed chunks
   reports `ADM_ERR_UNSUPPORTED_CODEC`.

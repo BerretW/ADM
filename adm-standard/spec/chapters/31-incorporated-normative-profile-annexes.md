@@ -1,0 +1,5 @@
+## 31. Incorporated normative profile annexes
+
+The following files are normative components of ADM 1.0, not optional commentary. A tool claiming the named profile MUST implement both §29 and its corresponding annex. `profiles/vehicle.car.v1.md` defines `ADM-VEHICLE-CAR-1`; `profiles/weapon.firearm.v1.md` defines `ADM-WEAPON-FIREARM-1` and modular `weapon.attachment.v1`. Ambiguities are errors, not permission to guess: discrepancy between the core document and an annex MUST be reported. The profile registry is version-pinned by this publication.
+
+**Skeleton profile annexes:** `profiles/skeleton-profiles.json` is the current ADM 1.0 profile registry; `profiles/humanoid.vrm1.md` defines the current normative humanoid roles, reference pose and retarget rules. The `generic.v1` profile permits exact binding only. Quadruped proposals are not in the current registry and are retained under `proposals/`; they MUST NOT be used for semantic binding unless adopted through a documented standard change.

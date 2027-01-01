@@ -15,7 +15,7 @@ sys.path.insert(0, str(TOOLS))
 sys.path.insert(0, str(ROOT))
 
 import container as reference  # noqa: E402
-from adm_blender.core.validate import validate_file  # noqa: E402
+from adm_core.validate import validate_file  # noqa: E402
 
 FIXTURES = ROOT / "adm-standard" / "fixtures"
 

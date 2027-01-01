@@ -1,0 +1,9 @@
+## 10. Skins, joints, rest pose
+
+The `skins` structure is `{ "name"?:string,"joints":[u32...],"inverseBindMatrices":u32,"skeletonProfile"?:u32 }`. `joints` MUST be a nonempty array of unique node indices. `inverseBindMatrices` is mandatory: an F32 MAT4 accessor with `count == len(joints)`. Nodes may have arbitrary extra helper joints. A skin's `skeletonProfile` references the file's `skeletonProfiles` table (§11), if provided. A mesh with `JOINTS_0` and `WEIGHTS_0` MUST be instantiated by a node with skin. All nonzero joint indices MUST refer to entries in the associated skin joint array. Per-vertex influence count is 4 max in v1; weights sum to 1±0.001 and readers renormalize; zero-total weights invalid.
+
+At bind time `IBM[j] = inverse(W_joint_bind[j]) × W_mesh_bind`. At time `t`, `D[j] = inverse(W_mesh(t)) × W_joint(t) × IBM[j]`. Object-local skinned vertex: `p_s = Σ(weight[j] × D[j] × morph(p))`. World vertex `W_mesh(t) × p_s`. All matrices are column-major and transform column vectors. **Normals:** apply each joint's inverse-transpose 3×3 to morphed normal, weighted sum, normalize. A zero-length sum is invalid for a posed frame; runtimes MAY use original normal as explicitly reported fallback. No dual-quaternion skinning in v1.
+
+`rest pose` is the default local TRS stored by the nodes when no animation applies. All skin joints MUST use TRS, be invertible, have positive component scales, and be in the same scene as the skinned mesh. An exporter MUST NOT include already deformed (posed) geometry while simultaneously recording a different bind pose. The `joints` array order defines skin-local influence indices and is independent of semantic bone names. Standard vehicle and weapon articulation nodes are **not** required to be skin joints; use `componentRoles` and `target.kind=component` for these (§15, §29).
+
+

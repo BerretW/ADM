@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import argparse
 import json
 import pathlib
 import sys
@@ -6,8 +7,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "adm-standard" / "materials" / "registry.json"
-PYTHON_OUTPUT = ROOT / "adm_blender" / "core" / "material_registry_generated.py"
-TYPESCRIPT_OUTPUT = ROOT / "adm-studio" / "src" / "adm" / "materialRegistry.generated.ts"
+PYTHON_OUTPUT = ROOT / "adm_core" / "material_registry_generated.py"
 
 
 def render_python(registry):
@@ -60,14 +60,19 @@ def render_typescript(registry):
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Generate authoritative material registry consumers")
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--typescript-output", type=pathlib.Path, help="Optional consumer TypeScript registry path")
+    args = parser.parse_args()
     registry = json.loads(SOURCE.read_text(encoding="utf-8"))
     outputs = {
         PYTHON_OUTPUT: render_python(registry),
-        TYPESCRIPT_OUTPUT: render_typescript(registry),
     }
-    if "--check" in sys.argv:
+    if args.typescript_output:
+        outputs[args.typescript_output] = render_typescript(registry)
+    if args.check:
         stale = [
-            str(path.relative_to(ROOT))
+            str(path)
             for path, content in outputs.items()
             if not path.is_file() or path.read_text(encoding="utf-8") != content
         ]
@@ -76,12 +81,12 @@ def main():
                 "Generated material registries are stale; run "
                 "adm-standard/tools/build_material_registry.py: " + ", ".join(stale)
             )
-        print("PASS generated Python and TypeScript material registries are current")
+        print("PASS requested generated material registries are current")
         return
 
     for path, content in outputs.items():
         path.write_text(content, encoding="utf-8", newline="\n")
-        print("Wrote", path.relative_to(ROOT))
+        print("Wrote", path)
 
 
 if __name__ == "__main__":
