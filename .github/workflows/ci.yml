@@ -65,3 +65,27 @@ jobs:
           python adm-standard/tools/build_fixtures.py
       - name: Check fixture reproducibility
         run: git diff --exit-code -- adm-standard/fixtures
+
+  interoperability-bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.11"
+      - name: Test and export portable conformance evidence
+        run: |
+          python adm-standard/tools/test_conformance_bundle.py
+          python adm-standard/tools/export_conformance_bundle.py --check
+          python adm-standard/tools/export_conformance_bundle.py --out dist/conformance-bundle.json --zip dist/adm-conformance.zip
+          git rev-parse HEAD > dist/ADM_REVISION
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: adm-conformance-bundle
+          path: |
+            dist/conformance-bundle.json
+            dist/adm-conformance.zip
+            dist/ADM_REVISION
+          if-no-files-found: error
