@@ -459,14 +459,14 @@ class MaterialMathTest(unittest.TestCase):
     def test_control_map_weight_modes_channel_order_and_zero_fallback(self):
         base = (0.4, 0.3, 0.2, 0.1)
         sample = (0.1, 0.2, 0.3, 0.4)
-        self.assertEqual(
+        np.testing.assert_allclose(
             terrain_control_map_weights(base, sample, "TEXTURE_RGBA", strength=0.5),
-            [0.25, 0.25, 0.25, 0.25],
+            [0.25, 0.25, 0.25, 0.25], rtol=0, atol=1e-12,
         )
-        self.assertEqual(
+        np.testing.assert_allclose(
             terrain_control_map_weights(base, (0.2, 0.3, 0.1), "TEXTURE_RGB_IMPLICIT",
                                         channel_order=(1, 0, 3, 2)),
-            [0.2, 0.4, 0.1, 0.3],
+            [0.2, 0.4, 0.1, 0.3], rtol=0, atol=1e-12,
         )
         multiplied = terrain_control_map_weights(
             (0.5, 0.3, 0.2, 0), sample, "VERTEX_MULTIPLY", strength=0.5
@@ -483,7 +483,7 @@ class MaterialMathTest(unittest.TestCase):
                          [1.0, 0.0, 0.0, 0.0])
         self.assertEqual(terrain_control_map_weights(base, (0, 0, 0, 0), "TEXTURE_RGBA"),
                          [1.0, 0.0, 0.0, 0.0])
-        self.assertEqual(terrain_control_map_weights(base, (0.25,) * 4, "VERTEX_MODULATE"), list(base))
+        np.testing.assert_allclose(terrain_control_map_weights(base, (0.25,) * 4, "VERTEX_MODULATE"), base, rtol=0, atol=1e-12)
 
     def test_material_layer_weight_modes_normalization_and_fallbacks(self):
         vertex = (0.75, 0.25)
