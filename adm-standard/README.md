@@ -210,7 +210,7 @@ Run `python3 tools/test_profiles.py` alongside the existing `python3 tools/run_t
 - `proposals/animal.quadruped.v1.md` and `proposals/skeleton-profile-proposals.json`: non-normative animal profile proposals, outside ADM 1.0.
 - `SPEC_GAPS.md`: current decisions, excluded proposals and implementation/certification limitations.
 
-These tests are executed by the reference Blender toolkit (`adm_blender/tests/test_skeleton_profiles.py`, `test_skeleton_blender.py`). They are not independent certification.
+These tests are executed by the reference Blender toolkit (`tests/core/test_skeleton_profiles.py`, `test_skeleton_blender.py`). They are not independent certification.
 
 ## Shader registry
 
@@ -222,7 +222,7 @@ These tests are executed by the reference Blender toolkit (`adm_blender/tests/te
   height-blend, parallax, and POM contracts and their exact sampling algorithms.
 - `shaders/*.v1.md` contains a contract annex for each non-core profile; §8 retains the existing core and layered semantics.
 - `tools/build_shader_registry.py --check` detects drift between Blender's normative parameter tables and the generated registry.
-- `tools/test_shader_registry.py` validates IDs, parameter defaults and annex presence. `adm_blender/tests/test_shader_math.py` checks independent scalar/vector reference values.
+- `tools/test_shader_registry.py` validates IDs, parameter defaults and annex presence. `tests/core/test_shader_math.py` checks independent scalar/vector reference values.
 - Blender round-trip tests preserve the registered identities and schemas. The interactive shader uses
   static fallback preview rather than runtime rendering. This is not independent renderer conformance;
   see `SPEC_GAPS.md`.

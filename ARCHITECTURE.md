@@ -24,8 +24,7 @@ The Python `adm_core/` implementation is reusable and does not import Blender, S
 - `BerretW/ADM-WorldTile`: terrain generation/authoring, uses the pinned Python SDK, not Blender.
 - `BerretW/ADM-GoDot`: existing independent Godot integration; `ADM-RAGE-Converter` remains separate.
 
-During migration, the old product directories are retained until their standalone repos have working
-builds, test assets and CI. They are migration sources, not additional permanent authorities.
+Product sources are transferred into their own repositories. The archive branch preserves the migration snapshot and old asset directories. Pinned external evidence is recorded in docs/governance/product-revisions.json.
 The dependency direction is contract → reference SDK / independent implementations → applications.
 The standard must not require a consumer repository to define normative fields. Cross-reader tests may
 exercise products explicitly; tests are evidence, not a source of policy.

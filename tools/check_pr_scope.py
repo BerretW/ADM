@@ -9,7 +9,7 @@ import sys
 # Prefixes ending in / are directories. Other entries match exact files.
 SCOPES = {
     'standard': ('adm-standard/',),
-    'core': ('adm_core/', 'pyproject.toml'),
+    'core': ('adm_core/', 'tests/core/', 'tests/__init__.py', 'pyproject.toml'),
     'blender': ('adm_blender/', 'build.bat', 'tools/build.ps1', 'tools/stage_blender_extension.py', 'blend/'),
     'studio': ('adm-studio/',),
     'worldtile': ('appartus_world_tile/', 'tools/build_world_tile.py'),

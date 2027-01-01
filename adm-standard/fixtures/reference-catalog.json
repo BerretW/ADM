@@ -39,8 +39,8 @@
       "fixtures": [
         "adm-standard/fixtures/profiles/shader_masks_v2.adm",
         "adm-standard/fixtures/advanced-materials/manifest.json",
-        "appartus_world_tile/reference_project/advanced_material_reference.adm",
-        "adm_blender/tests/build_advanced_material_test_scene.py"
+        "https://github.com/BerretW/ADM-WorldTile/blob/c1fd1488dde3691dea174b162ed6f3b30eda7377/appartus_world_tile/reference_project/advanced_material_reference.adm",
+        "https://github.com/BerretW/ADM-Blender/blob/0afdbd227430dec56d42fe47c333e824d4d45635/adm_blender/tests/build_advanced_material_test_scene.py"
       ],
       "expectations": [
         "adm-standard/fixtures/expectations/shader_masks_v2.json",
@@ -73,15 +73,15 @@
         "adm-standard/tools/test_material_displacement.py",
         "adm-standard/tools/test_material_distance_lod.py",
         "adm-standard/tools/test_texture_role_fallback.py",
-        "adm_blender/tests/test_shader_math.py",
-        "adm_blender/tests/test_material_math.py",
-        "adm-studio/src/adm/__tests__/materialMath.test.ts",
-        "adm_blender/tests/test_draft4.py",
-        "adm_blender/tests/test_shader_preview.py",
-        "adm_blender/tests/test_gputex.py",
-        "adm_blender/tests/test_texture_formats.py",
-        "appartus_world_tile/tests/test_terrain_wizard.py",
-        "adm_blender/tests/test_advanced_reference_blender.py",
+        "tests/core/test_shader_math.py",
+        "tests/core/test_material_math.py",
+        "https://github.com/BerretW/ADM-Studio/blob/9c36b1cfa1e794c8ecfac023c2e5a30f153e75f4/adm-studio/src/adm/__tests__/materialMath.test.ts",
+        "tests/core/test_draft4.py",
+        "https://github.com/BerretW/ADM-Blender/blob/0afdbd227430dec56d42fe47c333e824d4d45635/adm_blender/tests/test_shader_preview.py",
+        "tests/core/test_gputex.py",
+        "https://github.com/BerretW/ADM-Blender/blob/0afdbd227430dec56d42fe47c333e824d4d45635/adm_blender/tests/test_texture_formats.py",
+        "https://github.com/BerretW/ADM-WorldTile/blob/c1fd1488dde3691dea174b162ed6f3b30eda7377/appartus_world_tile/tests/test_terrain_wizard.py",
+        "https://github.com/BerretW/ADM-Blender/blob/0afdbd227430dec56d42fe47c333e824d4d45635/adm_blender/tests/test_advanced_reference_blender.py",
         "adm-standard/tools/generate_advanced_material_references.py"
       ],
       "verifiedChecks": [
@@ -144,8 +144,8 @@
       "fixtures": [],
       "expectations": [],
       "referenceTests": [
-        "adm_blender/tests/test_skeleton_profiles.py",
-        "adm_blender/tests/test_skeleton_blender.py"
+        "tests/core/test_skeleton_profiles.py",
+        "https://github.com/BerretW/ADM-Blender/blob/0afdbd227430dec56d42fe47c333e824d4d45635/adm_blender/tests/test_skeleton_blender.py"
       ],
       "verifiedChecks": [
         "The reference implementation exercises skeleton profile and Blender authoring behavior."
@@ -178,8 +178,8 @@
       "expectations": [],
       "referenceTests": [
         "adm-standard/tools/run_tests.py",
-        "adm_blender/tests/test_component_animation_blender.py",
-        "adm_blender/tests/test_mixamo_animation_blender.py"
+        "https://github.com/BerretW/ADM-Blender/blob/0afdbd227430dec56d42fe47c333e824d4d45635/adm_blender/tests/test_component_animation_blender.py",
+        "https://github.com/BerretW/ADM-Blender/blob/0afdbd227430dec56d42fe47c333e824d4d45635/adm_blender/tests/test_mixamo_animation_blender.py"
       ],
       "verifiedChecks": [
         "The reference tests exercise metadata-only catalogs and selected animation import/export workflows."
@@ -209,7 +209,7 @@
       "expectations": [],
       "referenceTests": [
         "adm-standard/tools/test_profiles.py",
-        "adm_blender/tests/test_component_animation_blender.py"
+        "https://github.com/BerretW/ADM-Blender/blob/0afdbd227430dec56d42fe47c333e824d4d45635/adm_blender/tests/test_component_animation_blender.py"
       ],
       "verifiedChecks": [
         "The profile validator and Blender workflow test exercise selected vehicle roles and component tracks."
@@ -239,7 +239,7 @@
       "expectations": [],
       "referenceTests": [
         "adm-standard/tools/test_profiles.py",
-        "adm_blender/tests/test_component_animation_blender.py"
+        "https://github.com/BerretW/ADM-Blender/blob/0afdbd227430dec56d42fe47c333e824d4d45635/adm_blender/tests/test_component_animation_blender.py"
       ],
       "verifiedChecks": [
         "The profile validator exercises selected firearm and attachment structures."
@@ -269,7 +269,7 @@
       ],
       "referenceTests": [
         "adm-standard/tools/test_interactive_surfaces.py",
-        "adm_blender/tests/test_interactive_blender.py"
+        "https://github.com/BerretW/ADM-Blender/blob/0afdbd227430dec56d42fe47c333e824d4d45635/adm_blender/tests/test_interactive_blender.py"
       ],
       "verifiedChecks": [
         "Reference tests cover surface identity, UV/hit mapping, runtime color/alpha equations and fallback data."
@@ -292,14 +292,14 @@
       "id": "terrain",
       "status": "partial",
       "fixtures": [
-        "ADM/terrain_four_layer_v2.adm",
-        "appartus_world_tile/reference_project/advanced_reference.awtp"
+        "adm-standard/examples/terrain_four_layer_v2.adm",
+        "https://github.com/BerretW/ADM-WorldTile/blob/c1fd1488dde3691dea174b162ed6f3b30eda7377/appartus_world_tile/reference_project/advanced_reference.awtp"
       ],
       "expectations": [],
       "referenceTests": [
-        "adm_blender/tests/test_terrain_workflow.py",
-        "appartus_world_tile/tools/generate_reference_project.py",
-        "appartus_world_tile/tests/test_pipeline.py"
+        "https://github.com/BerretW/ADM-Blender/blob/0afdbd227430dec56d42fe47c333e824d4d45635/adm_blender/tests/test_terrain_workflow.py",
+        "https://github.com/BerretW/ADM-WorldTile/blob/c1fd1488dde3691dea174b162ed6f3b30eda7377/appartus_world_tile/tools/generate_reference_project.py",
+        "https://github.com/BerretW/ADM-WorldTile/blob/c1fd1488dde3691dea174b162ed6f3b30eda7377/appartus_world_tile/tests/test_pipeline.py"
       ],
       "verifiedChecks": [
         "The Blender terrain workflow test exercises reference implementation import/export.",
@@ -320,5 +320,6 @@
         "materials.uvBindings"
       ]
     }
-  ]
+  ],
+  "independentEvidence": "https://github.com/BerretW/ADM-Studio/blob/9c36b1cfa1e794c8ecfac023c2e5a30f153e75f4/adm-studio/src/adm/__tests__/conformance.test.ts"
 }
