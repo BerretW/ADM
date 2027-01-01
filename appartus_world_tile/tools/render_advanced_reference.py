@@ -20,10 +20,10 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "appartus_world_tile"))
 
-from adm_blender.core import constants as K, gputex  # noqa: E402
-from adm_blender.core.buffers import read_accessor_np, read_view  # noqa: E402
-from adm_blender.core.container import read_container  # noqa: E402
-from adm_blender.core.validate import validate_adm  # noqa: E402
+from adm_core import constants as K, gputex  # noqa: E402
+from adm_core.buffers import read_accessor_np, read_view  # noqa: E402
+from adm_core.container import read_container  # noqa: E402
+from adm_core.validate import validate_adm  # noqa: E402
 from awt.bake import _linear_to_srgb  # noqa: E402
 from awt.gui.material_panel import _mesh_with_tangents  # noqa: E402
 from awt.gui.preview_shader import install_layered_preview  # noqa: E402

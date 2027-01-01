@@ -16,7 +16,7 @@ function assertBlenderValid(admBytes: Uint8Array) {
     '-c',
     [
       'import sys',
-      'from adm_blender.core.validate import validate_bytes',
+      'from adm_core.validate import validate_bytes',
       'result = validate_bytes(sys.stdin.buffer.read())',
       'print("\\n".join(str(issue) for issue in result.errors))',
       'sys.exit(0 if result.ok else 1)',

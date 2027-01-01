@@ -10,8 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 REFERENCE = Path("appartus_world_tile/reference_project/advanced_material_reference.adm")
 INPUTS = (
     "LICENSE",
-    "adm_blender/__init__.py",
-    "adm_blender/core",
+    "adm_core",
     "appartus_world_tile/README.md",
     "appartus_world_tile/pyproject.toml",
     "appartus_world_tile/run_gui.bat",

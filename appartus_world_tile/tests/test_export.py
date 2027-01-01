@@ -35,7 +35,7 @@ def _read_adm(path):
 
 
 def _accessor(doc, chunks, index):
-    from adm_blender.core.buffers import read_accessor_np
+    from adm_core.buffers import read_accessor_np
 
     return np.asarray(read_accessor_np(doc, chunks, index))
 
@@ -601,7 +601,7 @@ class ExportTest(unittest.TestCase):
         self.assertFalse(os.path.exists(too_large.out_dir))
 
     def test_detail_maps_preserve_control_weights_and_physical_collision_assignments(self):
-        from adm_blender.core import gputex
+        from adm_core import gputex
 
         self.material.terrain_shader_version = "2.1.0"
         self.params.collision_max_error_m = 0.8
@@ -1264,8 +1264,8 @@ class ExportTest(unittest.TestCase):
         export_tiles(manifest, self.material, macro_settings, "selected", [tile_id])
         macro_doc, macro_chunks = _read_adm(os.path.join(macro_dir, tile_id + ".adm"))
 
-        from adm_blender.core import gputex
-        from adm_blender.core.constants import TERRAIN_MACRO_COLOR_EXT
+        from adm_core import gputex
+        from adm_core.constants import TERRAIN_MACRO_COLOR_EXT
 
         self.assertIn(TERRAIN_MACRO_COLOR_EXT, macro_doc["extensionsUsed"])
         self.assertIn(TERRAIN_MACRO_COLOR_EXT, macro_doc["extensionsRequired"])
@@ -1311,8 +1311,8 @@ class ExportTest(unittest.TestCase):
         )
 
     def test_macro_normal_export_preserves_bc5_and_collision_assignments(self):
-        from adm_blender.core import gputex
-        from adm_blender.core.constants import TERRAIN_MACRO_NORMAL_EXT
+        from adm_core import gputex
+        from adm_core.constants import TERRAIN_MACRO_NORMAL_EXT
 
         self.params.collision_max_error_m = 0.8
         self.params.collision_max_triangles_per_tile = 4096
@@ -1391,7 +1391,7 @@ class ExportTest(unittest.TestCase):
         )
 
     def test_macro_normal_png_preparation_builds_bc5_and_reconstructed_fallback(self):
-        from adm_blender.core import gputex
+        from adm_core import gputex
 
         pixels = np.full((16, 16, 3), 127, dtype=np.uint8)
         pixels[..., 0] = np.arange(16, dtype=np.uint8)[None, :] * 8 + 64
@@ -1413,7 +1413,7 @@ class ExportTest(unittest.TestCase):
         np.testing.assert_array_equal(fallback, np.rint(expected[..., :3] * 255.0).astype(np.uint8))
 
     def test_macro_normal_la_png_preserves_both_normal_channels(self):
-        from adm_blender.core import gputex
+        from adm_core import gputex
         from awt.material import normal_preview_array
 
         path = os.path.join(self.tmp.name, "macro-normal-la.png")
@@ -1475,7 +1475,7 @@ class ExportTest(unittest.TestCase):
             else:
                 self.assertTrue(np.all(physical_map[0, np.clip(sample_columns // physical_cell, 0,
                                                                physical_map.shape[1] - 1)] == 255))
-        from adm_blender.core.physical_surfaces import query_physical_material
+        from adm_core.physical_surfaces import query_physical_material
         assigned_index = doc["meshes"][collider["mesh"]]["primitives"].index(assigned[0])
         self.assertEqual(query_physical_material(doc, 0, assigned_index, 0)["id"], physical.id)
         unassigned_index = doc["meshes"][collider["mesh"]]["primitives"].index(unassigned[0])
@@ -1626,7 +1626,7 @@ class ExportTest(unittest.TestCase):
 
     def test_irregular_tile_and_mixed_lod_shader_phase_at_shared_vertices(self):
         _core()
-        from adm_blender.core.material_math import height_blend_weights
+        from adm_core.material_math import height_blend_weights
 
         material = TerrainMaterial()
         material.biomes = [Biome("mixed", surfaces=[
@@ -2450,7 +2450,7 @@ class ExportTest(unittest.TestCase):
                             for warning in migrated_result["warnings"]))
 
     def test_height_blending_is_independent_of_primitive_slot_order(self):
-        from adm_blender.core.material_math import height_blend_weights
+        from adm_core.material_math import height_blend_weights
 
         weights = np.array([[0, 102, 153, 0]], dtype=np.uint8)
         heights = [0.2, 0.3, 0.8, 0.9]
@@ -2630,7 +2630,7 @@ class ExportTest(unittest.TestCase):
         with Image.open(os.path.join(self.settings.out_dir, "textures", png[0])) as image:
             self.assertEqual(image.size, (4, 4))
         with open(os.path.join(self.settings.out_dir, "textures", dds[0]), "rb") as handle:
-            from adm_blender.core import gputex
+            from adm_core import gputex
 
             exported_bytes = handle.read()
             info = gputex.parse(exported_bytes, gputex.MIME_DDS, strict=True)
@@ -2640,7 +2640,7 @@ class ExportTest(unittest.TestCase):
 
     def test_adm_compatible_dds_is_preserved_and_roles_select_color_space_and_format(self):
         _core()
-        from adm_blender.core import gputex
+        from adm_core import gputex
 
         rgba = np.full((4, 4, 4), [150, 100, 50, 255], dtype=np.uint8)
         blob, _kind = gputex.encode(rgba, gputex.MIME_DDS, "BC1", srgb=True, mipmaps=False)
@@ -2663,7 +2663,7 @@ class ExportTest(unittest.TestCase):
 
     def test_supported_gpu_source_with_wrong_color_space_is_not_silently_converted(self):
         _core()
-        from adm_blender.core import gputex
+        from adm_core import gputex
 
         rgba = np.full((4, 4, 4), [150, 100, 50, 255], dtype=np.uint8)
         for mime, extension in ((gputex.MIME_DDS, "dds"), (gputex.MIME_KTX2, "ktx2")):
@@ -2677,8 +2677,8 @@ class ExportTest(unittest.TestCase):
 
     def test_bc5_normal_keeps_primary_and_uses_rgb_core_pbr_fallback(self):
         _core()
-        from adm_blender.core import gputex
-        from adm_blender.core.buffers import read_view
+        from adm_core import gputex
+        from adm_core.buffers import read_view
 
         pixels = np.full((4, 4, 4), [150, 100, 255, 255], dtype=np.uint8)
         blob, _ = gputex.encode(pixels, gputex.MIME_DDS, "BC5", False, mipmaps=True)
@@ -2751,7 +2751,7 @@ class ExportTest(unittest.TestCase):
 
     def test_gpu_export_configuration_preserves_sources_and_r16(self):
         _core()
-        from adm_blender.core import gputex
+        from adm_core import gputex
 
         gpu_bytes, _ = gputex.encode(np.full((4, 4, 4), 127, dtype=np.uint8),
                                      gputex.MIME_DDS, "BC7", srgb=False)
@@ -2805,7 +2805,7 @@ class ExportTest(unittest.TestCase):
 
     def test_explicit_gpu_source_conversion_rebuilds_mips_and_preserves_r16(self):
         _core()
-        from adm_blender.core import gputex
+        from adm_core import gputex
 
         values = np.array([[0, 1, 257, 65535], [16, 300, 32768, 65534]], dtype=np.uint16)
         original, _ = gputex.encode_scalar(values, gputex.MIME_DDS, "R16", mipmaps=False)
@@ -2843,7 +2843,7 @@ class ExportTest(unittest.TestCase):
 
     def test_per_map_encoding_separates_and_shares_texture_assets(self):
         _core()
-        from adm_blender.core import gputex
+        from adm_core import gputex
 
         rock = self.material.surface("rock")
         rock.metallic_map = MapSlot(self.packed, channel=0)
@@ -2898,7 +2898,7 @@ class ExportTest(unittest.TestCase):
 
     def test_per_map_bc5_encoding_uses_reconstructed_core_normal(self):
         _core()
-        from adm_blender.core import gputex
+        from adm_core import gputex
 
         for surface in self.material.surfaces:
             surface.normal = self.normal
@@ -2923,7 +2923,7 @@ class ExportTest(unittest.TestCase):
 
     def test_per_map_scalar_formats_export_the_selected_channel(self):
         _core()
-        from adm_blender.core import gputex
+        from adm_core import gputex
 
         rock = self.material.surface("rock")
         rock.metallic_map = MapSlot(self.packed, channel=0)
@@ -2981,7 +2981,7 @@ class ExportTest(unittest.TestCase):
 
     def test_scalar_gpu_textures_preserve_source_bytes_and_png_values(self):
         _core()
-        from adm_blender.core import gputex
+        from adm_core import gputex
 
         values8 = np.array([[0, 1, 25, 255], [64, 128, 192, 250],
                             [2, 3, 4, 5], [200, 201, 202, 203]], dtype=np.uint8)
@@ -3014,7 +3014,7 @@ class ExportTest(unittest.TestCase):
 
     def test_ktx2_r16_preview_and_mip_changes_are_exported(self):
         _core()
-        from adm_blender.core import gputex
+        from adm_core import gputex
 
         values = np.arange(64, dtype=np.uint16).reshape(8, 8) * 513
         blob, _ = gputex.encode_scalar(values, gputex.MIME_KTX2, "R16", mipmaps=True)
@@ -3054,7 +3054,7 @@ class ExportTest(unittest.TestCase):
 
     def test_ktx2_bc7_preview_decodes_color(self):
         _core()
-        from adm_blender.core import gputex
+        from adm_core import gputex
 
         pixels = np.full((4, 4, 4), [150, 100, 50, 255], dtype=np.uint8)
         blob, _ = gputex.encode(pixels, gputex.MIME_KTX2, "BC7", srgb=True, mipmaps=False)
@@ -3066,7 +3066,7 @@ class ExportTest(unittest.TestCase):
 
     def test_r16_png_is_exported_as_r16_dds_without_precision_loss(self):
         _core()
-        from adm_blender.core import gputex
+        from adm_core import gputex
 
         values = np.array([[0, 255, 256, 4095], [8191, 32768, 65534, 65535]], dtype=np.uint16)
         path = os.path.join(self.tmp.name, "height.png")
@@ -3085,7 +3085,7 @@ class ExportTest(unittest.TestCase):
 
     def test_r16_tiff_is_exported_as_r16_dds_without_precision_loss(self):
         _core()
-        from adm_blender.core import gputex
+        from adm_core import gputex
 
         values = np.array([[0, 1, 254, 255], [256, 32768, 65534, 65535]], dtype=np.uint16)
         path = os.path.join(self.tmp.name, "height.tiff")
@@ -3116,8 +3116,8 @@ class ExportTest(unittest.TestCase):
 
     def test_multichannel_sixteen_bit_height_png_retains_primary_and_channels(self):
         _core()
-        from adm_blender.core.buffers import read_view
-        from adm_blender.core.png import encode_png
+        from adm_core.buffers import read_view
+        from adm_core.png import encode_png
 
         values = np.array([[[0, 257, 65534, 65535], [42, 258, 12345, 60000]],
                            [[1, 259, 54321, 65535], [999, 260, 2, 40000]]], dtype=np.uint16)
@@ -3159,7 +3159,7 @@ class ExportTest(unittest.TestCase):
 
     def test_multichannel_sixteen_bit_tiff_preserves_samples_and_checks_limits(self):
         import tifffile
-        from adm_blender.core.buffers import read_view
+        from adm_core.buffers import read_view
 
         values = np.arange(3 * 4 * 4, dtype=np.uint16).reshape(3, 4, 4) * 257
         values[..., 3] = 65535
@@ -3229,7 +3229,7 @@ class ExportTest(unittest.TestCase):
 
     def test_r16_gpu_source_keeps_explicit_zero_channel_selection(self):
         _core()
-        from adm_blender.core import gputex
+        from adm_core import gputex
 
         blob, _ = gputex.encode_scalar(np.full((4, 4), 32768, dtype=np.uint16),
                                        gputex.MIME_KTX2, "R16", mipmaps=False)
@@ -3580,7 +3580,7 @@ class ExportTest(unittest.TestCase):
         from awt.adm_export import _displacement_image_samples, _png_scalar_image
         from awt.material import PreparedImage
         _core()
-        from adm_blender.core.png import _chunk
+        from adm_core.png import _chunk
 
         values = np.array([[0, 1, 32769, 65535]], dtype=np.uint16)
         image = _png_scalar_image(values, "scalar")
@@ -3613,7 +3613,7 @@ class ExportTest(unittest.TestCase):
         from awt.adm_export import _displacement_image_samples
         from awt.material import PreparedImage
         _core()
-        from adm_blender.core.png import _chunk
+        from adm_core.png import _chunk
 
         def encoded(values, color, transparent=None, interlace=False):
             height, width, channels = values.shape
@@ -3735,7 +3735,7 @@ class ExportTest(unittest.TestCase):
     def test_displacement_preflight_checks_fallback_before_writing_sidecars(self):
         from awt.adm_export import PreparedTexture, _png_scalar_image
         _core()
-        from adm_blender.core import gputex
+        from adm_core import gputex
         from awt.material import PreparedImage
         import hashlib
 

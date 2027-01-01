@@ -1598,7 +1598,7 @@ fixture.doCleanups()
         from awt.gui.preview_shader import _height_samples
 
         _core()
-        from adm_blender.core.png import _chunk
+        from adm_core.png import _chunk
         values = (np.arange(9 * 11 * 3, dtype=np.uint16) * 211).reshape(9, 11, 3)
         transparent = tuple(int(value) for value in values[3, 5])
         layouts = [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4),
@@ -1627,7 +1627,7 @@ fixture.doCleanups()
         from awt.gui.preview_shader import _height_samples
 
         _core()
-        from adm_blender.core import gputex
+        from adm_core import gputex
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, "height.dds")
             data, _ = gputex.encode_scalar(np.zeros((3, 3), dtype=np.uint16), gputex.MIME_DDS, "R16")
@@ -1663,7 +1663,7 @@ fixture.doCleanups()
         from awt.adm_export import _core
         from awt.gui.material_panel import TexturePicker
         _core()
-        from adm_blender.core import gputex
+        from adm_core import gputex
 
         with tempfile.TemporaryDirectory() as directory:
             picker = TexturePicker("Height")
@@ -1694,7 +1694,7 @@ fixture.doCleanups()
         from PIL import Image
         from awt.adm_export import _core
         _core()
-        from adm_blender.core.material_math import parallax_offset, parallax_occlusion
+        from adm_core.material_math import parallax_offset, parallax_occlusion
 
         with tempfile.TemporaryDirectory() as directory:
             albedo = os.path.join(directory, "gradient.png")
@@ -1766,8 +1766,8 @@ fixture.doCleanups()
         from awt.gui.preview_shader import _height_samples
         from awt.adm_export import _core
         _core()
-        from adm_blender.core import gputex
-        from adm_blender.core.png import encode_png
+        from adm_core import gputex
+        from adm_core.png import encode_png
 
         values = np.array([[1, 255], [1000, 65535]], dtype=np.uint16)
         with tempfile.TemporaryDirectory() as directory:
@@ -1795,7 +1795,7 @@ fixture.doCleanups()
     def test_multi_surface_height_blend_retains_r16_precision(self):
         from awt.adm_export import _core
         _core()
-        from adm_blender.core import gputex
+        from adm_core import gputex
 
         with tempfile.TemporaryDirectory() as directory:
             surfaces = []
@@ -2515,7 +2515,7 @@ fixture.doCleanups()
         from vtkmodules.vtkRenderingCore import vtkPolyDataMapper
         from awt.gui.preview_shader import install_layered_preview
         from awt.material import Surface, TerrainMaterial
-        from adm_blender.core.material_math import terrain_layer_blend_softness
+        from adm_core.material_math import terrain_layer_blend_softness
 
         def render(softness, weights=(0.25, 0.75)):
             plotter = pv.Plotter(off_screen=True, window_size=(96, 96))
@@ -2767,7 +2767,7 @@ fixture.doCleanups()
         import pyvista as pv
         from vtkmodules.vtkRenderingCore import vtkPolyDataMapper
         from awt.gui.preview_shader import install_layered_preview
-        from adm_blender.core.material_math import terrain_stochastic_taps
+        from adm_core.material_math import terrain_stochastic_taps
 
         def encode_srgb(value):
             return 12.92 * value if value <= 0.0031308 else 1.055 * value ** (1 / 2.4) - 0.055
@@ -3574,7 +3574,7 @@ fixture.doCleanups()
         from awt.adm_export import _core
         from awt.bake import _linear_to_srgb, _srgb_to_linear
         _core()
-        from adm_blender.core.material_math import height_blend_weights, parallax_offset, parallax_occlusion
+        from adm_core.material_math import height_blend_weights, parallax_offset, parallax_occlusion
 
         with tempfile.TemporaryDirectory() as directory:
             albedo = os.path.join(directory, "gradient.png")
@@ -4495,8 +4495,8 @@ fixture.doCleanups()
             self.assertGreater(np.count_nonzero(np.abs(pom - no_pom) > 5), 500)
             from awt.adm_export import _core
             _core()
-            from adm_blender.core.constants import ADM_MAGIC
-            from adm_blender.core.container import read_container, write_container
+            from adm_core.constants import ADM_MAGIC
+            from adm_core.container import read_container, write_container
             doc, chunks = read_container((path / "reference.adm").read_bytes(), ADM_MAGIC)
             doc["materials"][0]["shaderParameters"]["uv_scale"] = [2.0, 1.0, 1.0, 1.0]
             (path / "unsupported.adm").write_bytes(write_container(ADM_MAGIC, doc, chunks))
@@ -4514,9 +4514,9 @@ fixture.doCleanups()
         import pyvista as pv
         from PIL import Image
         import io
-        from adm_blender.core import constants as K, gputex
-        from adm_blender.core.buffers import read_view
-        from adm_blender.core.container import read_container
+        from adm_core import constants as K, gputex
+        from adm_core.buffers import read_view
+        from adm_core.container import read_container
 
         root = Path(__file__).resolve().parents[2]
         fixture = root / "appartus_world_tile" / "reference_project" / "advanced_material_reference.adm"
@@ -4604,7 +4604,7 @@ fixture.doCleanups()
             for pixels in (_read_rgba(path), MaterialPreview._image_array(path)):
                 np.testing.assert_array_equal(pixels[0, :, 0], [0, 128, 255])
             _core()
-            from adm_blender.core import gputex
+            from adm_core import gputex
             for mime, extension in ((gputex.MIME_DDS, ".dds"), (gputex.MIME_KTX2, ".ktx2")):
                 data, _ = gputex.encode_scalar(values, mime, "R16", mipmaps=False)
                 path = os.path.join(directory, "height" + extension)
@@ -4620,7 +4620,7 @@ fixture.doCleanups()
         import io
 
         _core()
-        from adm_blender.core import gputex
+        from adm_core import gputex
 
         pixels = np.full((4, 4, 4), [180, 95, 235, 255], dtype=np.uint8)
         with tempfile.TemporaryDirectory() as directory:

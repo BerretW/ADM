@@ -203,7 +203,7 @@ Run `python3 tools/test_profiles.py` alongside the existing `python3 tools/run_t
   added to existing physical materials without changing their physics coefficients.
 - `extensions/ADM_physical_surfaces_v1.md`: collider defaults, stable per-triangle assignments and
   reference lookup precedence.
-- `../adm_blender/core/physical_surface_registry.json`: versioned built-in physical types, subtypes,
+- `../adm_core/physical_surface_registry.json`: versioned built-in physical types, subtypes,
   tags and unknown-type fallback used by the Blender validator and authoring tools.
 - `fixtures/expectations/humanoid_sockets.expected.json`: exact registry-to-socket-name expectation used
   by the reference tests.

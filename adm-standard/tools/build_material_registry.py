@@ -6,7 +6,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "adm-standard" / "materials" / "registry.json"
-PYTHON_OUTPUT = ROOT / "adm_blender" / "core" / "material_registry_generated.py"
+PYTHON_OUTPUT = ROOT / "adm_core" / "material_registry_generated.py"
 TYPESCRIPT_OUTPUT = ROOT / "adm-studio" / "src" / "adm" / "materialRegistry.generated.ts"
 
 

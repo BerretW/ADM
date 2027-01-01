@@ -63,7 +63,7 @@ def _texture_info(path: str) -> str:
         raise ValueError(f"Texture exceeds the {MAX_TEXTURE_BYTES // (1024 * 1024)} MiB limit")
     from ..adm_export import _core
     _core()
-    from adm_blender.core import gputex
+    from adm_core import gputex
 
     mime = gputex.mime_of(raw)
     if mime:

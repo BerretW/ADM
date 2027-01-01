@@ -123,7 +123,7 @@ class TerrainSetupTest(unittest.TestCase):
         self.assertEqual(loaded.surface("grass").gpu_encodings, {"albedo": "BC7", "height": "RGBA8"})
 
     def test_macro_maps_are_packaged_and_macro_normal_bc5_bytes_are_preserved(self):
-        from adm_blender.core import gputex
+        from adm_core import gputex
 
         macro_color_path = os.path.join(self.tmp.name, "macro-color.png")
         Image.new("RGB", (8, 8), (90, 130, 170)).save(macro_color_path)

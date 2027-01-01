@@ -16,11 +16,11 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
-from adm_blender.core import constants as K
-from adm_blender.core import material_system as MS
-from adm_blender.core.buffers import BinBuilder
-from adm_blender.core.container import write_container
-from adm_blender.core.validate import validate_adm
+from adm_core import constants as K
+from adm_core import material_system as MS
+from adm_core.buffers import BinBuilder
+from adm_core.container import write_container
+from adm_core.validate import validate_adm
 
 FIXTURES_DIR = REPO / "adm-standard" / "fixtures" / "materials"
 MATRIX_PATH = REPO / "adm-standard" / "materials" / "compatibility_matrix.json"

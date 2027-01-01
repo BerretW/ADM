@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "adm-reference-core"
+version = "0.1.0.dev0"
+description = "Experimental ADM reference Python container and semantic validator"
+requires-python = ">=3.11"
+license = {file = "LICENSE"}
+
+[tool.setuptools]
+packages = ["adm_core"]
+
+[tool.setuptools.package-data]
+adm_core = ["*.json"]

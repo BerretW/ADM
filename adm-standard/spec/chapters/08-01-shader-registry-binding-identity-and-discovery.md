@@ -1,0 +1,18 @@
+### 8.1 Shader registry, binding identity and discovery
+
+**Historical republication (2026-11-15):** the repository reissued the shader registry and
+referenced contracts after earlier development definitions had changed under the same identities.
+The retained hash file records that publication point; it is historical evidence, not an immutable
+compatibility baseline.
+
+A shader is identified by an exact pair `(shader.id, shader.version)`, serialized as `"shader":{"id":"adm.pbr.metallic_roughness","version":"1.0.0"}`. `id` is a nonempty ASCII dot-qualified identifier (regex `[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+`, length 3..160 bytes), compared byte-for-byte. The `adm.` prefix is reserved for the official registry; external publishers SHOULD use reverse-DNS prefixes they control (for example `org.example.hologram`). `version` MUST be an exact SemVer 2.0.0 version without build metadata or ranges; a reader MUST NOT silently substitute another version. During development, a contract may change only with a matching development-change record and changelog entry. Increment the shader contract's major version when its meaning changes incompatibly; consumers that do not support the exact pair use the specified PBR fallback and report that status. The development process does not require keeping superseded shader definitions available. `shader` defaults to the core PBR shader. A material's `animationId`, when present, MUST match `[a-z][a-z0-9_]*` and be unique across all `materials` in one model. It is a portable animation binding key, NOT an array index or user-visible material title. Animatable shader materials MUST provide `animationId`.
+
+An official registry entry MAY include a `capability` identifier matching
+`[A-Z0-9][A-Z0-9-]*`. This metadata names the reader capability required to claim full support for
+that exact profile; it is not serialized on materials and does not remove the ordinary PBR fallback.
+Capability identifiers and their semantics are defined by the referenced profile contract.
+
+`shaderDefinitions`, optional on the `.adm` top-level, is an array of **embedded descriptive schemas** (no executable code). Each entry MUST have `{ "id":string, "version":string, "parameters":[...] }` and MAY have `"description"` and `"author"` strings. No two entries may have the same `(id,version)`. Its parameter entries MUST satisfy §8.2. An embedded definition is required for each *non-official custom shader referenced by a material*, so parsers can validate names/types and editors can expose an inspector without internet access. Official `adm.*` shader definitions MUST NOT be redefined in the file: the published registry takes precedence. An embedded custom definition describes the interface, not an interoperable rendering algorithm; custom implementations require a separately published shader contract, and otherwise conform only by rendering the PBR fallback. Missing embedded custom definition is invalid even if an application has an implementation installed.
+
+The format does not define shader lookup paths, downloads, shader binaries, shader compilers, rendering APIs, caching or resource-pack installation. The external shader registry is a public collection of versioned *specifications* defining parameter meanings and their rendering behavior. An implementation MUST either implement the exact declared shader contract or use the PBR fallback and report status `SHADER_FALLBACK`; it MUST NOT pretend that arbitrary same-named parameters give equivalent rendering. Unknown official **optional** shaders also fall back. The standard core shader is not optional. An application MUST expose a query/report interface identifying supported `(id,version)` pairs and fallback decisions.
+

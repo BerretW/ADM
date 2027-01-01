@@ -239,7 +239,7 @@ def _include_control_map_source(keys: dict[str, str], source_fp: str) -> dict[st
 
 
 def _png_scalar_image(values: np.ndarray, name: str) -> PreparedImage:
-    from adm_blender.core.png import encode_png
+    from adm_core.png import encode_png
 
     pixels = np.ascontiguousarray(values)
     if pixels.ndim != 2 or pixels.dtype not in (np.dtype(np.uint8), np.dtype(np.uint16)):
@@ -257,7 +257,7 @@ def _png_scalar_image(values: np.ndarray, name: str) -> PreparedImage:
 
 def _multichannel_tiff16(path: str, name: str) -> PreparedImage | None:
     import tifffile
-    from adm_blender.core.png import encode_png
+    from adm_core.png import encode_png
 
     if os.stat(path).st_size > MAX_TEXTURE_BYTES:
         raise ValueError(f"Texture is larger than the {MAX_TEXTURE_BYTES // (1024 * 1024)} MiB limit")
@@ -283,7 +283,7 @@ def _multichannel_tiff16(path: str, name: str) -> PreparedImage | None:
 
 
 def _bc5_fallbacks(blob: bytes, mime: str, name: str) -> tuple[PreparedImage, PreparedImage]:
-    from adm_blender.core import gputex
+    from adm_core import gputex
 
     rgba = gputex.decode(blob, mime, strict=True)[0]
     normal = gputex.reconstruct_bc5_normal(rgba.astype(np.float32) / 255.0)
@@ -292,7 +292,7 @@ def _bc5_fallbacks(blob: bytes, mime: str, name: str) -> tuple[PreparedImage, Pr
 
 def _selected_scalar_texture(rgba: np.ndarray, channel: int, kind: str, mime: str, name: str,
                              reencoded_source: bool = False) -> PreparedTexture:
-    from adm_blender.core import gputex
+    from adm_core import gputex
 
     values = np.ascontiguousarray(rgba[..., channel])
     if kind == "R16":
@@ -309,7 +309,7 @@ def prepare_adm_texture(path: str, role: str, gpu_container: str = "DDS",
                         selected_channel: int | None = None) -> PreparedTexture:
     """Prepare a texture, preserving compatible GPU sources and 16-bit data."""
     from PIL import Image
-    from adm_blender.core import gputex
+    from adm_core import gputex
 
     color_role = role in ("albedo", "macro_color", "detail_albedo")
     compression = {
@@ -466,19 +466,19 @@ def prepare_adm_texture(path: str, role: str, gpu_container: str = "DDS",
 
 
 def _core():
-    """``adm_blender.core`` from this repository (it does not need Blender)."""
+    """``adm_core`` from this repository (it does not need Blender)."""
     try:
-        from adm_blender import core  # noqa: F401
+        import adm_core  # noqa: F401
     except ImportError:
         repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        if not os.path.isdir(os.path.join(repo, "adm_blender", "core")):
-            raise ImportError("ADM export needs the adm_blender package from the ADM repository") from None
+        if not os.path.isdir(os.path.join(repo, "adm_core")):
+            raise ImportError("ADM export needs the adm_core package from the ADM repository") from None
         sys.path.insert(0, repo)
-        from adm_blender import core  # noqa: F401
-    import adm_blender.core.buffers as buffers
-    import adm_blender.core.constants as constants
-    import adm_blender.core.container as container
-    import adm_blender.core.validate as validate
+        import adm_core  # noqa: F401
+    import adm_core.buffers as buffers
+    import adm_core.constants as constants
+    import adm_core.container as container
+    import adm_core.validate as validate
 
     return buffers, constants, container, validate
 
@@ -1595,7 +1595,7 @@ def _png16_samples(image: PreparedImage, channel: int) -> np.ndarray:
 
 def _displacement_image_samples(image: PreparedImage, channel: int, level: int = 0) -> tuple[np.ndarray, float]:
     from PIL import Image
-    from adm_blender.core import gputex
+    from adm_core import gputex
 
     if image.mime in (gputex.MIME_DDS, gputex.MIME_KTX2):
         import struct
@@ -1645,7 +1645,7 @@ def _displacement_image_samples(image: PreparedImage, channel: int, level: int =
 
 def _preflight_displaced_internal_edges(manifest, tiles, settings, prepared, check_cancelled):
     from .displacement import verify_displaced_internal_edges, world_tile_uv
-    from adm_blender.core import gputex
+    from adm_core import gputex
 
     channel = settings.channel
     if prepared.channel_remapped or (channel in (1, 2) and prepared.grayscale_source):
@@ -2685,7 +2685,7 @@ def export_tiles(
             if prepared.fallback is None:
                 warnings.append(f"Texture '{path}' uses a 16-bit PNG primary to avoid precision loss.")
             elif settings.gpu_container != "DDS" or encoding != "AUTO":
-                from adm_blender.core import gputex
+                from adm_core import gputex
                 info = gputex.parse(prepared.primary.data, prepared.primary.mime, strict=True)
                 expected_mime = (gputex.MIME_DDS if settings.gpu_container == "DDS" else gputex.MIME_KTX2)
                 if (prepared.primary.mime != expected_mime or

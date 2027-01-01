@@ -1,0 +1,9 @@
+## 26. Authoring rules for Blender and other DCC exporters
+
+A Blender exporter MUST: convert from Blender Z-up to ADM Y-up (rotation `x,z,-y`), match triangle winding after conversion, convert UV to top-left V convention, export geometric data in mesh-local coordinates, freeze rest/bind and morph shape keys consistently, preserve named semantic role maps (not infer role solely from arbitrary bone names), check inverse bind matrices, write each morph target in identical vertex topology, export required clip descriptions and BCP-47 languages, expose shader registry and typed parameter controls, preserve `animationId` material bindings, validate shader-track channels and bounds, bake unsupported Blender node graphs to an explicit portable PBR fallback, avoid path-dependent external textures, and hard-fail on invalid semantic profiles.
+
+When baking animation, the exporter MUST choose either `EXACT` absolute local TRS or `SEMANTIC` reference-rest delta rotations with correct metadata. It MUST NOT put raw source absolute rotations into a SEMANTIC library. For each clip, properties assigned to bones and face morphs MUST use §15 schema and §16 basis convention. Exporters MUST validate their own generated file with an independent file-level validator before declaring success.
+
+A conforming viewer MUST: read the correct magic, parse and validate metadata and addressed chunk data without Blender dependency, render model without animation, display supported shader IDs and explicit fallback status, expose clip catalog and descriptions, bind semantic clip by profile, support morph target updates and ARKit 52 channels (for declared profile), optionally evaluate IK according to advertised profile, report unsupported optional advanced features explicitly. A preview application MAY display a simple neutral material when PBR shading is not supported but cannot claim exact PBR visual conformance.
+
+

@@ -9,7 +9,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from adm_blender.core.material_math import material_distance_lod_weights  # noqa: E402
+from adm_core.material_math import material_distance_lod_weights  # noqa: E402
 
 VECTORS = json.loads(
     (ROOT / "adm-standard" / "fixtures" / "expectations" /

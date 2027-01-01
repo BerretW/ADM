@@ -554,7 +554,7 @@ class MacroColorSettings:
                 from .adm_export import _core
 
                 _core()
-                from adm_blender.core import gputex
+                from adm_core import gputex
 
                 with open(self.path, "rb") as handle:
                     source = handle.read(MAX_TEXTURE_BYTES + 1)
@@ -655,7 +655,7 @@ class MacroNormalSettings:
             from .adm_export import _core
 
             _core()
-            from adm_blender.core import gputex
+            from adm_core import gputex
 
             with open(self.path, "rb") as handle:
                 data = handle.read(MAX_TEXTURE_BYTES + 1)
@@ -1849,7 +1849,7 @@ def prepare_texture(path: str) -> PreparedImage:
     if raw[:12] == b"\xabKTX 20\xbb\r\n\x1a\n" or raw[:4] == b"DDS ":
         from .adm_export import _core, _png_scalar_image
         _core()
-        from adm_blender.core import gputex
+        from adm_core import gputex
 
         mime = gputex.mime_of(raw)
         try:
@@ -1946,7 +1946,7 @@ def normal_preview_array(path: str) -> np.ndarray:
     if ktx_bc5 or dds_bc5:
         from .adm_export import _core
         _core()
-        from adm_blender.core import gputex
+        from adm_core import gputex
 
         rgba = np.rint(gputex.reconstruct_bc5_normal(rgba.astype(np.float32) / 255.0) * 255).astype(np.uint8)
     return rgba

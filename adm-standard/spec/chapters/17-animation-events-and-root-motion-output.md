@@ -1,0 +1,7 @@
+## 17. Animation events and root-motion output
+
+An event is `{ "time":float, "name":string,"payload"?:object }`, where time is finite in `[0,duration]`, name follows `[a-z][a-z0-9_.]*` and payload is arbitrary JSON no more than 4096 UTF-8 bytes after canonical serialization; payload does not control core animation. Events MUST be sorted by time ascending; ties sorted by name then payload canonical JSON byte order. On a continuous forward playback interval `(t0,t1]`, emit all event occurrences whose loop-mapped absolute times fall in it, ordered by occurrence time and file order. On reverse playback `(t1,t0]` emit in reverse occurrence order; a host application may opt not to dispatch reverse events but must report that behavior. At EXACT ONCE t=0 events are emitted only when playback is explicitly started (not when seeking). For REPEAT an event authored at duration MUST be considered at wrap boundary; an event at time0 at wrap is considered a *separate event*, so both may fire if both exist. PINGPONG events are emitted at each directional pass including endpoints once per turnaround, without duplicate reporting at the same absolute instant.
+
+For `rootMotion=EXTRACT`, the evaluator exposes `Δroot = inverse(R(t0))×R(t1)` computed from the root track in reference space, with loop wrap broken into consecutive segments. Root motion is **data**, not a request to move networked entities. Rotation/translation samples are communicated as double-precision host results derived from f32 source values; on-disk storage remains f32.
+
+

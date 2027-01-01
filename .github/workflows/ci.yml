@@ -75,6 +75,8 @@ jobs:
           python adm-standard/tools/test_material_displacement.py
           python adm-standard/tools/test_material_distance_lod.py
           python adm-standard/tools/test_reference_catalog.py
+      - name: Verify assembled normative specification
+        run: python adm-standard/tools/build_spec.py --check
       - name: Validate material and shader registries
         env:
           SHADER_CHANGE_BASE_REVISION: ${{ github.event.pull_request.base.sha || github.event.before }}

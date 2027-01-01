@@ -1,0 +1,1 @@
+Follow the repository-root AGENTS.md and the closest module AGENTS.md. Read ARCHITECTURE.md and CONTRIBUTING.md before editing. GitHub issues own task scope and PRs own review evidence; do not write shared AI session logs.

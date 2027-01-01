@@ -1,4 +1,8 @@
-# ADM Tools for Blender
+# ADM — Apparatus Drawable Model & Animation
+
+[Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Normative chapter sources](adm-standard/spec/) · [AI rules](AGENTS.md)
+
+## Blender tools (migration workspace)
 
 Author, import, export and validate **ADM 1.0** model assets (`.adm`) and standalone animation
 libraries (`.adm_anim`) in **Blender 5.2+**.
@@ -18,7 +22,7 @@ how CI detects and reviews shader contract changes.
 ## Install
 
 1. Download the repository and extract it.
-2. Zip **only the `adm_blender` folder**, not the whole repository.
+2. Run `python tools/stage_blender_extension.py dist/adm_blender` and zip that staged directory (which includes the canonical ADM core); or use the build script below.
 3. In Blender, choose **Edit > Preferences > Get Extensions > Install from Disk**, select that ZIP
    and enable ADM Tools.
 4. Open the **ADM** tab in the 3D View sidebar (`N`).
@@ -58,7 +62,8 @@ See the [add-on guide](adm_blender/README.md) for authoring, import/export and a
 
 | Path | Contents |
 | --- | --- |
-| [adm_blender](adm_blender/) | Blender extension and independent Python parsing/validation core |
+| [adm_blender](adm_blender/) | Blender extension (consumes the independent Python core) |
+| [adm_core](adm_core/) | Reference Python SDK independent of host tools |
 | [adm-standard](adm-standard/) | Normative ADM 1.0 specification, fixtures and reference tools |
 | [adm-studio](adm-studio/) | Independent TypeScript/React ADM 1.0 studio, container parser, validator and conformance suite |
 | [appartus_world_tile](appartus_world_tile/) | Terrain authoring, VTK preview and ADM 1.0 terrain-tile export pipeline |

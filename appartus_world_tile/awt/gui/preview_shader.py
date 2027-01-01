@@ -97,7 +97,7 @@ def _height_samples(slot: MapSlot) -> np.ndarray:
                 raise ValueError("GPU height texture exceeds the file size limit")
             from ..adm_export import _core
             _core()
-            from adm_blender.core import gputex
+            from adm_core import gputex
             try:
                 info = gputex.parse(data, gputex.mime_of(data), strict=True)
             except gputex.GpuTextureError:

@@ -1,6 +1,11 @@
-"""Blender-independent ADM 1.0 core: container I/O, binary buffers and validation.
+"""Development-only adapter for Blender's relative imports.
 
-Nothing in this package imports ``bpy`` so it can be used from the command line:
-
-    python -m adm_blender.core.validate model.adm
+The extension packager replaces this directory with the canonical adm_core
+package. In a source checkout, resolve core modules directly from adm_core.
 """
+from pathlib import Path
+
+_source = Path(__file__).resolve().parents[2] / 'adm_core'
+if not (_source / 'container.py').is_file():
+    raise ImportError('Missing ADM core: build the installable extension from the ADM checkout')
+__path__ = [str(_source)]

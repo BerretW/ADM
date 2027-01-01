@@ -6,7 +6,7 @@
 
 - Implemented optional ZSTD chunk compression (`ADM-CODEC-ZSTD-1`, `codec = 1`) across Python
   (stdlib 3.14+ `compression.zstd` or `zstandard` in `adm-standard/tools/container.py` and
-  `adm_blender/core/container.py`) and Node.js (`node:zlib` in `adm-studio/src/adm/container.ts`).
+  `adm_core/container.py`) and Node.js (`node:zlib` in `adm-studio/src/adm/container.ts`).
 - Expanded extension handling across World Tile, Blender, and ADM Studio. See the material feature
   compatibility matrix for partial and unverified renderer support.
 - Added an ADM Studio conformance report covering 32 fixture outcomes. Its numeric expectation list

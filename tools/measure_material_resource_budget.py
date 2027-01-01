@@ -21,7 +21,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
-from adm_blender.core import material_math as MM
+from adm_core import material_math as MM
 
 SUPPORTED_LAYER_COUNTS = (1, 2, 4)
 TEXTURE_SLOTS_PER_LAYER = {

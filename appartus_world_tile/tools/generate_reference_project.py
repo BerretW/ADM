@@ -13,7 +13,7 @@ from PIL import Image
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
-from adm_blender.core import gputex  # noqa: E402
+from adm_core import gputex  # noqa: E402
 from appartus_world_tile.awt.material import (  # noqa: E402
     Band,
     Biome,

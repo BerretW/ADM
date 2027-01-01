@@ -597,7 +597,7 @@ From the workspace root: `python -m unittest adm_blender.tests.test_skeleton_pro
 For optional private FBX, BLEND, ADM, and ADM_ANIM smoke tests, see the
 [external asset catalog instructions](tests/EXTERNAL_ASSETS.md).
 
-**Standalone validator (without Blender):** `python -m adm_blender.core.validate file.adm`
+**Standalone validator (without Blender):** `python -m adm_core.validate file.adm`
 
 ## License
 

@@ -2,7 +2,7 @@
 
 Usage::
 
-    python -m adm_blender.core.validate file.adm [file2.adm_anim ...]
+    python -m adm_core.validate file.adm [file2.adm_anim ...]
 
 Exit code 0 when every file is valid (warnings allowed), 1 otherwise.
 """

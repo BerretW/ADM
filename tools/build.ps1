@@ -537,9 +537,16 @@ try {
     Add-ReportLine "VERSION: $currentVersion -> $nextVersion (patch)"
 
     $buildStartedUtc = [DateTime]::UtcNow
-    Invoke-Step -Name "Build Blender extension ZIP" -Executable $blenderExe -Arguments @(
-        "--command", "extension", "build", "--source-dir", ".\adm_blender", "--output-dir", ".\dist"
-    )
+    $stagePath = Join-Path ([System.IO.Path]::GetTempPath()) ("adm-extension-" + [guid]::NewGuid().ToString())
+    try {
+        Invoke-Step -Name "Stage Blender extension and ADM core" -Executable $pythonExe -Arguments @("tools/stage_blender_extension.py", $stagePath)
+        Invoke-Step -Name "Build Blender extension ZIP" -Executable $blenderExe -Arguments @(
+            "--command", "extension", "build", "--source-dir", $stagePath, "--output-dir", ".\dist"
+        )
+    }
+    finally {
+        if (Test-Path -LiteralPath $stagePath) { Remove-Item -LiteralPath $stagePath -Recurse -Force }
+    }
     $zipPath = Join-Path $distPath "adm_tools-$nextVersion.zip"
     if (-not (Test-Path -LiteralPath $zipPath -PathType Leaf)) {
         throw "Blender completed without producing the expected package: $zipPath"

@@ -100,7 +100,7 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(first.read_bytes(), second.read_bytes())
         with zipfile.ZipFile(first) as archive:
             self.assertIsNone(archive.testzip())
-            for name in ("LICENSE", "adm_blender/core/gputex.py",
+            for name in ("LICENSE", "adm_core/gputex.py",
                          "appartus_world_tile/awt/gui/preview_shader.py",
                          "appartus_world_tile/tools/render_advanced_reference.py",
                          "appartus_world_tile/reference_project/advanced_reference.awtp",
@@ -186,7 +186,7 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(len(result["written"]), 4)
         self.assertTrue(all(os.path.isfile(os.path.join(project.export.out_dir, f"{tile}.adm"))
                             for tile in result["written"]))
-        from adm_blender.core import constants, container, gputex
+        from adm_core import constants, container, gputex
 
         formats = set()
         for tile in result["written"]:

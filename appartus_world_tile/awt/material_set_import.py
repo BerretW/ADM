@@ -226,7 +226,7 @@ def validate_material_set_files(material_set: MaterialSet, resolved: dict[str, s
     from .adm_export import _core, prepare_adm_texture
 
     _core()
-    from adm_blender.core import gputex
+    from adm_core import gputex
     if not isinstance(resolved, dict) or not set(resolved).issubset(MAP_NAMES):
         raise ValueError("Selected maps contain an unsupported material property")
     unique_paths = set(resolved.values())

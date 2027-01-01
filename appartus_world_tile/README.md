@@ -134,7 +134,7 @@ For an existing `.venv`, rerun `.venv\Scripts\python -m pip install -e ".[gui]"`
 to update dependencies. The launcher installs them only when it creates `.venv`.
 
 The first run compiles the Numba kernels (a few seconds); the compiled code is cached.
-ADM export uses `adm_blender/core` from this repository (no Blender needed), so keep the tool
+ADM export uses `adm_core` from this repository (no Blender needed), so keep the tool
 inside the ADM checkout.
 The standalone World Tile ZIP includes the required ADM core but not the example heightmaps
 under `source`; use your own heightmap with the command-line examples.
