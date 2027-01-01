@@ -154,13 +154,11 @@ def write_bundle_zip(zip_path: Path, manifest: dict[str, Any], fixtures_dir: Pat
             "conformance-bundle.json",
             format_manifest(manifest).encode("utf-8"),
         )
-        schema_path = base / "conformance-report.schema.json"
-        if schema_path.is_file():
-            _write_deterministic_zip_bytes(
-                archive,
-                "conformance-report.schema.json",
-                schema_path.read_bytes(),
-            )
+        # The report schema belongs to the tool, not the fixture directory.
+        schema_path = Path(__file__).resolve().with_name("conformance-report.schema.json")
+        _write_deterministic_zip_bytes(
+            archive, "conformance-report.schema.json", schema_path.read_bytes()
+        )
         for rel in file_entries:
             src = base / rel
             _write_deterministic_zip_bytes(archive, f"fixtures/{rel}", src.read_bytes())
